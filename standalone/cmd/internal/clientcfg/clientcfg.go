@@ -18,16 +18,18 @@ import (
 
 // Flags are the flags every client command takes.
 type Flags struct {
-	Server     string
-	Token      string
-	CAFile     string
-	Pin        string
-	ServerName string
-	LocalIP    string
-	LocalIface string
-	NoOverlay  bool
-	PortMap    bool
-	Debug      bool
+	Server           string
+	Token            string
+	CAFile           string
+	Pin              string
+	ServerName       string
+	LocalIP          string
+	LocalIface       string
+	NoOverlay        bool
+	ThirdPartySTUN   bool
+	AcceptBackground bool
+	PortMap          bool
+	Debug            bool
 }
 
 // Register adds the flags to fs.
@@ -40,6 +42,8 @@ func (f *Flags) Register(fs *flag.FlagSet) {
 	fs.StringVar(&f.LocalIP, "local-ip", "", "preferred local IP for the punched UDP socket")
 	fs.StringVar(&f.LocalIface, "local-interface", "", "preferred network interface for the punched UDP socket")
 	fs.BoolVar(&f.NoOverlay, "exclude-overlay", false, "never punch through tunnel or overlay interfaces (Tailscale, WireGuard, ZeroTier, 100.64/10)")
+	fs.BoolVar(&f.ThirdPartySTUN, "third-party-stun", false, "allow plaintext mapping queries to configured STUN servers")
+	fs.BoolVar(&f.AcceptBackground, "accept-background", false, "accept background sessions for extended reconnect attempts")
 	fs.BoolVar(&f.PortMap, "portmap", false, "ask the gateway for a port mapping (UPnP, NAT-PMP, PCP)")
 	fs.BoolVar(&f.Debug, "debug", false, "log debug events")
 }
@@ -63,6 +67,8 @@ func (f *Flags) Config(log *slog.Logger) (cfg client.Config, cleanup func(), err
 		}
 		cfg.Session.LocalAddr = ip
 	}
+	cfg.Session.ThirdPartySTUN = f.ThirdPartySTUN
+	cfg.Session.AcceptBackground = f.AcceptBackground
 	cfg.Session.LocalInterface = f.LocalIface
 	cfg.Session.ExcludeOverlay = f.NoOverlay
 	if f.PortMap {

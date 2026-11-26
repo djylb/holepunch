@@ -213,7 +213,14 @@ func TestSessionCloseUncomparableConn(t *testing.T) {
 		t.Fatal(err)
 	}
 	u := uncomparableConn{PacketConn: c}
-	s := &Session{conns: []net.PacketConn{u, u}}
+	rt := newTestRuntime(t, nil, h)
+	hs := &handSock{sock: &udpSock{conn: u, fam: protocol.FamilyUDP4}}
+	path := handPath{s: hs, c: candidate.Candidate{Family: protocol.FamilyUDP4}}
+	ho := &handoff{socks: []*handSock{hs}, primary: path, extra: []handPath{path}}
+	s := rt.session(&candidate.Action{}, ho, Diagnostics{})
+	if len(s.PacketConns()) != 1 || s.Result().ExtraPaths[0].SocketIndex != s.Result().Path.SocketIndex {
+		t.Fatal("duplicate sockets for a shared path")
+	}
 	if err := s.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
@@ -305,14 +312,14 @@ func TestDispatchDrops(t *testing.T) {
 	rt := newTestRuntime(t, fc, h)
 	s := openPrimary(t, rt)
 	from := netipAP("198.51.100.7", 4000)
-	rt.dispatch(s, []byte{1, 2, 3}, from)
-	rt.dispatch(s, append([]byte{0x40}, make([]byte, 80)...), from)
+	rt.dispatch(s, []byte{1, 2, 3}, from, nil)
+	rt.dispatch(s, append([]byte{0x40}, make([]byte, 80)...), from, nil)
 	junk := append([]byte{0x05}, make([]byte, 80)...)
-	rt.dispatch(s, junk, from)
+	rt.dispatch(s, junk, from, nil)
 	// a packet of this session's own role is a reflection: role drop
 	h1 := udpwire.Header{Type: udpwire.TPunch, Role: udpwire.RoleInitiator, Seq: 9, Cand: 1}
 	own, _ := rt.codec.Seal(nil, &h1, nil, 0)
-	rt.dispatch(s, own, from)
+	rt.dispatch(s, own, from, nil)
 	c := rt.fam(protocol.FamilyUDP4).cnt.snapshot()
 	for _, k := range []string{protocol.DropShort, protocol.DropForeign, protocol.DropAuth, protocol.DropRole} {
 		if c.Drops[k] != 1 {
@@ -323,7 +330,7 @@ func TestDispatchDrops(t *testing.T) {
 		t.Fatalf("rx %d", c.RxPackets)
 	}
 	// STUN goes to the prober only
-	rt.dispatch(s, []byte{0, 1, 0, 0, 0x21, 0x12, 0xA4, 0x42, 0, 0, 0, 0}, from)
+	rt.dispatch(s, []byte{0, 1, 0, 0, 0x21, 0x12, 0xA4, 0x42, 0, 0, 0, 0}, from, nil)
 	// ICMP becomes round evidence once punching
 	rt.punch.activate()
 	rt.punch.newRound(1, []protocol.Family{protocol.FamilyUDP4})
@@ -335,7 +342,7 @@ func TestDispatchDrops(t *testing.T) {
 	for range preRateBurst {
 		s.preRateAllow(fc.Now())
 	}
-	rt.dispatch(s, junk, from)
+	rt.dispatch(s, junk, from, nil)
 	if rt.fam(protocol.FamilyUDP4).cnt.drops[dropRate].Load() != 1 {
 		t.Fatal("rate drop")
 	}
@@ -564,3 +571,49 @@ type panicConn struct{ net.PacketConn }
 func (panicConn) LocalAddr() net.Addr                   { panic("local addr") }
 func (panicConn) SetReadBuffer(int) error               { panic("read buffer") }
 func (panicConn) SyscallConn() (syscall.RawConn, error) { panic("syscall conn") }
+
+func TestSessionConfirmTransport(t *testing.T) {
+	_, h := simHost(t)
+	pc, err := h.ListenPacket(context.Background(), "udp4", netip.AddrPort{}, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = pc.Close() }()
+	primary := Path{Conn: pc, Kind: protocol.PathLAN}
+	extra := Path{Conn: pc, Kind: protocol.PathPublic}
+	mk := func() *Session {
+		return &Session{conns: []net.PacketConn{pc}, result: Result{Path: primary, ExtraPaths: []Path{extra}}}
+	}
+	s := mk()
+	if s.Result().Transport != nil || s.ConfirmTransport(Path{SocketIndex: 1}) {
+		t.Fatal("unexpected transport evidence")
+	}
+	var writers sync.WaitGroup
+	var count atomic.Int32
+	for range 16 {
+		writers.Go(func() {
+			if s.ConfirmTransport(extra) {
+				count.Add(1)
+			}
+			if r := s.Result(); r.Transport != nil {
+				r.Transport.PathIndex = -1
+			}
+		})
+	}
+	writers.Wait()
+	got := s.Result().Transport
+	if count.Load() != 1 || got == nil || got.PathIndex != 1 || got.At.IsZero() {
+		t.Fatalf("accepted %d, confirmation %+v", count.Load(), got)
+	}
+	s.Detach()
+	if s.ConfirmTransport(primary) || *s.Result().Transport != *got {
+		t.Fatal("detach changed confirmation")
+	}
+	for _, end := range []func(*Session){func(s *Session) { s.Detach() }, func(s *Session) { _ = s.Close() }} {
+		closed := mk()
+		end(closed)
+		if closed.ConfirmTransport(primary) || closed.Result().Transport != nil {
+			t.Fatal("accepted report after ownership ended")
+		}
+	}
+}

@@ -550,31 +550,31 @@ func TestMergeWarm(t *testing.T) {
 	eim.Observe(key, learned, true)
 	res := run("w1", 1, eim, srcA, true)
 	tr := res.View.Families[0].Traits
-	if !res.Warm || tr.Mapping != protocol.MapEIM || tr.MappingConf != protocol.ConfHigh || tr.Filtering != protocol.FiltEIF ||
+	if !res.Warm[0] || tr.Mapping != protocol.MapEIM || tr.MappingConf != protocol.ConfHigh || tr.Filtering != protocol.FiltEIF ||
 		tr.Observed != srcA || res.Raw.Families[0].Traits.Mapping != protocol.MapUnknown {
 		t.Fatalf("warm %v view %+v raw %+v", res.Warm, tr, res.Raw.Families[0].Traits)
 	}
-	if res := run("w2", 2, eim, netip.AddrPortFrom(srcA.Addr(), 41234), true); res.Warm {
+	if res := run("w2", 2, eim, netip.AddrPortFrom(srcA.Addr(), 41234), true); res.Warm[0] {
 		t.Fatalf("a preserving NAT at another port: %+v", res.View.Families[0].Traits)
 	}
-	if res := run("w3", 3, eim, srcA, false); res.Warm || res.View.Families[0].Traits.Mapping != protocol.MapUnknown {
+	if res := run("w3", 3, eim, srcA, false); res.Warm[0] || res.View.Families[0].Traits.Mapping != protocol.MapUnknown {
 		t.Fatalf("without Warm: %+v", res.View.Families[0].Traits)
 	}
 	apdm := NewTraitsMemory(TraitsMemoryConfig{Clock: r.clk})
 	symm := learned
 	symm.Mapping, symm.PortAlloc = protocol.MapAPDM, protocol.AllocRandom
 	apdm.Observe(key, symm, true)
-	if res := run("w4", 4, apdm, srcA, true); res.Warm {
+	if res := run("w4", 4, apdm, srcA, true); res.Warm[0] {
 		t.Fatalf("a remembered APDM: %+v", res.View.Families[0].Traits)
 	}
 	adm := NewTraitsMemory(TraitsMemoryConfig{Clock: r.clk})
 	dep := learned
 	dep.Mapping = protocol.MapADM
 	adm.Observe(key, dep, true)
-	if res := run("w6", 6, adm, srcA, true); res.Warm {
+	if res := run("w6", 6, adm, srcA, true); res.Warm[0] {
 		t.Fatalf("a remembered ADM: %+v", res.View.Families[0].Traits)
 	}
-	if res := run("w5", 5, NewTraitsMemory(TraitsMemoryConfig{Clock: r.clk}), srcA, true); res.Warm {
+	if res := run("w5", 5, NewTraitsMemory(TraitsMemoryConfig{Clock: r.clk}), srcA, true); res.Warm[0] {
 		t.Fatal("warm without a memo")
 	}
 }

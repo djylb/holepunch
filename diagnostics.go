@@ -109,7 +109,6 @@ func familyHints(self, peer protocol.Traits) []Hint {
 type Counters struct {
 	TxPackets        int            // initiated packets (bounded by MaxPackets)
 	TxByStage        map[string]int // direct, predict, random, birthday, warmup (low TTL), reply, handshake, handover, probe
-	TxOpeners        int            // datagrams of any stage that opened their flow as a STUN-wrapped opener
 	RxPackets        int            // datagrams read
 	RxVerified       int            // peer packets that passed AEAD, role and replay checks
 	Drops            map[string]int
@@ -205,7 +204,6 @@ func dropOf(e udpwire.DecodeError) (dropKind, bool) {
 type famCounters struct {
 	tx             atomic.Int64
 	byStage        [numTxStages]atomic.Int64
-	openers        atomic.Int64
 	rx             atomic.Int64
 	verified       atomic.Int64
 	drops          [numDrops]atomic.Int64
@@ -223,7 +221,6 @@ func (c *famCounters) snapshot() Counters {
 	out := Counters{
 		TxPackets:      int(c.tx.Load()),
 		TxByStage:      map[string]int{},
-		TxOpeners:      int(c.openers.Load()),
 		RxPackets:      int(c.rx.Load()),
 		RxVerified:     int(c.verified.Load()),
 		Drops:          map[string]int{},
@@ -252,7 +249,6 @@ func sumCounters(parts ...Counters) Counters {
 	}
 	for _, p := range parts {
 		out.TxPackets += p.TxPackets
-		out.TxOpeners += p.TxOpeners
 		out.RxPackets += p.RxPackets
 		out.RxVerified += p.RxVerified
 		out.TokenMismatch += p.TokenMismatch

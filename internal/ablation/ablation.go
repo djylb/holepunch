@@ -41,12 +41,6 @@ type Set struct {
 	// NoPrediction: punch observed/direct targets only; no prediction,
 	// random ports or birthday (reported only, not gated).
 	NoPrediction bool
-	// NoOpener: every datagram leaves as a bare sealed packet; no flow
-	// starts with a STUN-wrapped opener. It is no control-link mechanism —
-	// the opener needs no control link — and so not one of the Singles: it
-	// shows what the opener is worth on a network that classifies outbound
-	// flows. Ordinary hole punching has no opener, so Plain sets it.
-	NoOpener bool
 	// NoEagerGo: round 1 always waits for both punch_ready, even when
 	// neither side prepares anything for it. It changes the latency, never
 	// the outcome, and so is not one of the Singles either.
@@ -72,7 +66,6 @@ func (s Set) switches() [12]struct {
 		{"NoMemory", s.NoMemory},
 		{"NoEarlyAbort", s.NoEarlyAbort},
 		{"NoPrediction", s.NoPrediction},
-		{"NoOpener", s.NoOpener},
 		{"NoEagerGo", s.NoEagerGo},
 	}
 }
@@ -90,13 +83,12 @@ func Plain() Set {
 		NoMemory:        true,
 		NoEarlyAbort:    true,
 		NoPrediction:    true,
-		NoOpener:        true,
 		NoEagerGo:       true,
 	}
 }
 
 // Singles returns the ten single-switch ablations of the control-link
-// mechanisms in declaration order; NoOpener is not one of them.
+// mechanisms in declaration order.
 func Singles() []Set {
 	return []Set{
 		{SinglePortProbe: true},

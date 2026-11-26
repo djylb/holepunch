@@ -154,7 +154,7 @@ func runEndToEnd(t *testing.T, f protocol.Family, ip netip.Addr) {
 	res := rt.p.Run(ctx)
 	tr := res.Traits
 	if res.Failure != "" || tr.NoNAT != protocol.TriTrue || tr.Mapping != protocol.MapEIM || tr.MappingConf != protocol.ConfHigh ||
-		tr.Filtering != protocol.FiltEIF || tr.Samples != 3 || tr.Observed != primary.Local() {
+		tr.Filtering != protocol.FiltNotPDF || tr.Samples != 3 || tr.Observed != primary.Local() {
 		t.Fatalf("result %+v", res)
 	}
 	if res.Sent.Primary != 3 || res.Sent.Second != 0 || res.Clock.RTTMs == 0 {
@@ -182,7 +182,7 @@ func runEndToEnd(t *testing.T, f protocol.Family, ip netip.Addr) {
 		t.Fatalf("diag %+v view %+v", diag, view)
 	}
 	fv := view.Families[0]
-	if fv.Traits.Provisional || fv.Traits.Mapping != protocol.MapEIM || fv.Traits.Filtering != protocol.FiltEIF || fv.Traits.Samples != 3 {
+	if fv.Traits.Provisional || fv.Traits.Mapping != protocol.MapEIM || fv.Traits.Filtering != protocol.FiltNotPDF || fv.Traits.Samples != 3 {
 		t.Fatalf("server traits %+v", fv.Traits)
 	}
 	want := protocol.Endpoint{Addr: primary.Local(), Source: protocol.EndpointServer, Socket: primary.id, Verified: true}

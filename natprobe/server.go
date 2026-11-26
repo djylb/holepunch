@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/djylb/holepunch/internal/life"
+	"github.com/djylb/holepunch/internal/ratelimit"
 	"github.com/djylb/holepunch/protocol"
 )
 
@@ -33,7 +34,7 @@ const (
 type Server struct {
 	cfg ServerConfig
 	reg *Registry
-	src *sourceLimiter
+	src *ratelimit.Prefixes
 
 	mu        sync.Mutex
 	state     serverState
@@ -60,7 +61,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Server{cfg: cfg, reg: cfg.Registry, src: newSourceLimiter(cfg.SourceRate, cfg.SourceTableSize)}, nil
+	return &Server{cfg: cfg, reg: cfg.Registry, src: ratelimit.NewPrefixes(cfg.SourceRate, cfg.SourceTableSize)}, nil
 }
 
 // Start binds every listener and every extra and alt pool socket

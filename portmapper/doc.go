@@ -28,9 +28,10 @@
 //
 // The gateway lookup reads the operating system's routing table — Linux
 // /proc/net/route, the darwin and BSD routing table through sysctl
-// (NET_RT_DUMP, parsed here), Windows GetIpForwardTable — unless Config.Gateway
-// replaces it. It runs at most once at a time per Mapper and its result is
-// cached; a gateway that answers nothing is looked up again by the next Map.
+// (NET_RT_DUMP), Windows GetIpForwardTable — unless Config.Gateway replaces
+// it. The gateway must serve the interface of the local source address.
+// Concurrent calls for that source share the lookup and its cached result.
+// The next Map refreshes an entry when the gateway has stopped answering.
 // A lookup that fails — Android may refuse /proc/net/route to ordinary apps
 // — makes Map return ErrNoGateway: port mapping is off for that session and
 // hole punching goes on without it.

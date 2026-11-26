@@ -4,9 +4,7 @@ import (
 	"math"
 	"math/rand/v2"
 	"net/netip"
-	"runtime"
 	"testing"
-	"time"
 
 	"github.com/djylb/holepunch/internal/nat"
 )
@@ -75,30 +73,6 @@ func TestSlotsPerRoleConfigurable(t *testing.T) {
 	}
 	if s := rs.upsert(200, 0, 0, src, 1, 0, 100, rng); s != nil {
 		t.Fatal("slot past the bound accepted")
-	}
-}
-
-// The source limiter allocates nothing up front for its bound: a large
-// table costs what a small one does until sources arrive.
-func TestSourceLimiterLazy(t *testing.T) {
-	small := testing.AllocsPerRun(5, func() { runtime.KeepAlive(newSourceLimiter(Rate{PerSec: 1, Burst: 1}, srcShards)) })
-	large := testing.AllocsPerRun(5, func() { runtime.KeepAlive(newSourceLimiter(Rate{PerSec: 1, Burst: 1}, 1<<24)) })
-	if large > small {
-		t.Fatalf("construction allocates %v at size 16, %v at 1<<24", small, large)
-	}
-	l := newSourceLimiter(Rate{PerSec: 1, Burst: 1}, 1<<24)
-	if l == nil {
-		t.Fatal("no limiter for a positive rate")
-	}
-	for i := range 1000 {
-		l.allow(addrN(i), int64(time.Hour))
-	}
-	held := 0
-	for i := range l.shards {
-		held += cap(l.shards[i].nodes)
-	}
-	if held > 4*1000 {
-		t.Fatalf("%d nodes held for 1000 sources", held)
 	}
 }
 

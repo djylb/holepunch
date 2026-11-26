@@ -1,6 +1,8 @@
 package holepunch
 
 import (
+	"fmt"
+	"log/slog"
 	"net/netip"
 	"time"
 
@@ -19,6 +21,7 @@ type handoff struct {
 
 // handSock is one socket to hand over.
 type handSock struct {
+	index   int // index in Session.PacketConns after failed extra sockets are removed
 	sock    *udpSock
 	mapping *releaseCloser
 	info    *protocol.PortMappingInfo
@@ -173,19 +176,41 @@ func (rt *runtime) joinReads(ho *handoff) *failure {
 // restore clears the sockets' deadlines and restores their TTL: the
 // library's last touch of each (finish step 4).
 func (ho *handoff) restore(rt *runtime, f **failure) {
-	for _, hs := range ho.socks {
+	for i, hs := range ho.socks {
 		if hs.lost {
 			continue
 		}
 		s := hs.sock
+		var failureHere *failure
 		rt.step("finish.restore", func() {
-			_ = s.conn.SetReadDeadline(time.Time{})
-			_ = s.conn.SetWriteDeadline(time.Time{})
-			if s.curHop != 0 {
-				_ = s.hop.set(0)
+			if err := s.restore(); err != nil {
+				failureHere = fail(protocol.ReasonInternal, "restore_"+string(s.fam), err)
 			}
-		}, f)
+		}, &failureHere)
+		if failureHere != nil {
+			if i == 0 {
+				*f = failureHere
+				return
+			}
+			rt.log(slog.LevelWarn, "holepunch: dropped extra path socket", "family", s.fam, "err", failureHere.err)
+			rt.lose(hs)
+		}
 	}
+}
+
+func (s *udpSock) restore() error {
+	if err := s.conn.SetReadDeadline(time.Time{}); err != nil {
+		return fmt.Errorf("%s clear read deadline: %w", s.fam, err)
+	}
+	if err := s.conn.SetWriteDeadline(time.Time{}); err != nil {
+		return fmt.Errorf("%s clear write deadline: %w", s.fam, err)
+	}
+	if s.curHop != 0 {
+		if err := s.hop.set(0); err != nil {
+			return fmt.Errorf("%s restore hop limit: %w", s.fam, err)
+		}
+	}
+	return nil
 }
 
 // lose closes an extra path's socket that cannot be handed over, and its
@@ -208,12 +233,10 @@ func (rt *runtime) closeAll(ho *handoff) {
 
 func (rt *runtime) closeHanded(hs *handSock) {
 	var f *failure
-	rt.step("finish.closewinner", func() {
-		_ = hs.sock.conn.Close()
-		if hs.mapping != nil {
-			_ = hs.mapping.Close()
-		}
-	}, &f)
+	if hs.mapping != nil {
+		rt.step("finish.releasemapping", func() { _ = hs.mapping.Close() }, &f)
+	}
+	rt.step("finish.closewinner", func() { _ = hs.sock.conn.Close() }, &f)
 }
 
 // paths returns the extra paths whose sockets are handed over.

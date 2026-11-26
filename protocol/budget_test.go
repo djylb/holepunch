@@ -55,7 +55,7 @@ func TestBudgetConstants(t *testing.T) {
 		{BirthdayOff, 0, BirthdaySpec{}, false},
 		{BirthdayConservative, 1, BirthdaySpec{OneSidedSockets: 32, OneSidedTargets: 384, Class: BudgetHeavy}, true},
 		{BirthdayBalanced, 2, BirthdaySpec{OneSidedSockets: 64, OneSidedTargets: 768, Class: BudgetExtreme, RequiresExtreme: true}, true},
-		{BirthdayAggressive, 3, BirthdaySpec{OneSidedSockets: 128, OneSidedTargets: 1000, TwoSidedSockets: 16, TwoSidedTargets: 256, Class: BudgetExtreme, RequiresExtreme: true, MinHandshakeMs: 30000}, true},
+		{BirthdayAggressive, 3, BirthdaySpec{OneSidedSockets: 64, OneSidedTargets: 768, TwoSidedSockets: 16, TwoSidedTargets: 256, Class: BudgetExtreme, RequiresExtreme: true, MinHandshakeMs: 30000}, true},
 	} {
 		spec, ok := tc.tier.Spec()
 		if tc.tier.Rank() != tc.rank || spec != tc.spec || ok != tc.ok || !tc.tier.Valid() {
@@ -383,8 +383,8 @@ func TestTraitsPredicates(t *testing.T) {
 // protocol → std + internal/wiretype + internal/netaddr;
 // internal/controlwire → std + internal/wiretype + internal/life +
 // internal/faultinject; internal/life → std + internal/trunc;
-// internal/wiretype, internal/trunc, internal/netaddr and the standalone
-// tool packages (stun, udpsock, hostaddr) → std.
+// internal/wiretype, internal/trunc, internal/netaddr, internal/ratelimit
+// and udpsock → std; hostaddr → std + internal/life; stun → std + internal/life + internal/ratelimit.
 func TestDependencyRules(t *testing.T) {
 	const module = "github.com/djylb/holepunch"
 	allowed := map[string][]string{
@@ -394,9 +394,10 @@ func TestDependencyRules(t *testing.T) {
 		"internal/life":        {module + "/internal/trunc"},
 		"internal/trunc":       nil,
 		"internal/netaddr":     nil,
-		"stun":                 nil,
+		"stun":                 {module + "/internal/ratelimit", module + "/internal/life"},
+		"internal/ratelimit":   nil,
 		"udpsock":              nil,
-		"hostaddr":             nil,
+		"hostaddr":             {module + "/internal/life"},
 	}
 	for dir, extra := range allowed {
 		files, err := filepath.Glob(filepath.Join("..", dir, "*.go"))

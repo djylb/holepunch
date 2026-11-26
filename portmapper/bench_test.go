@@ -39,15 +39,3 @@ func BenchmarkPCPCodec(b *testing.B) {
 		}
 	}
 }
-
-func BenchmarkParseProcNetRoute(b *testing.B) {
-	table := []byte("Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n" +
-		"eth0\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0\n" +
-		"eth0\t00000000\t" + procRouteHex("192.168.1.1") + "\t0003\t0\t0\t100\t00000000\t0\t0\t0\n")
-	b.ReportAllocs()
-	for b.Loop() {
-		if _, err := parseProcNetRoute(table); err != nil {
-			b.Fatal(err)
-		}
-	}
-}

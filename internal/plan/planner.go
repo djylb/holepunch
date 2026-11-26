@@ -130,7 +130,9 @@ func newInput(in api.RoundInput) input {
 	for _, f := range in.Class.Families {
 		i := slices.IndexFunc(all, func(fp familyPlan) bool { return fp.Family == f })
 		if i >= 0 && !slices.ContainsFunc(fams, func(fp familyPlan) bool { return fp.Family == f }) {
-			fams = append(fams, all[i])
+			fp := all[i]
+			fp.From = max(0, in.FamilyFrom[f.Index()])
+			fams = append(fams, fp)
 		}
 	}
 	return input{RoundInput: in, fams: fams}

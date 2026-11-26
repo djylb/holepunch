@@ -3,7 +3,10 @@ package coord
 import (
 	"crypto/sha256"
 	"fmt"
+	"hash/maphash"
+	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -92,8 +95,11 @@ const (
 // entry idle the longest; when every entry is held, NewSession is refused
 // with ErrBusy (dimension "keys").
 type limiter struct {
-	lim      Limits
-	idleKeep time.Duration
+	dest               map[uint64]*bucket
+	seed               maphash.Seed
+	destinationLimited atomic.Int64
+	lim                Limits
+	idleKeep           time.Duration
 
 	mu      sync.Mutex
 	active  int
@@ -172,7 +178,7 @@ type quota struct {
 const keyIdleKeep = 2 * time.Minute
 
 func newLimiter(lim Limits, now time.Time) *limiter {
-	return &limiter{lim: lim, newRate: newBucket(lim.NewSessions, now), idleKeep: keyIdleKeep,
+	return &limiter{dest: make(map[uint64]*bucket), seed: maphash.MakeSeed(), lim: lim, newRate: newBucket(lim.NewSessions, now), idleKeep: keyIdleKeep,
 		keys: make(map[limitKey]*keyEntry)}
 }
 
@@ -426,4 +432,56 @@ func (l *limiter) keyStats() (entries, active, evicted, full int64) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return int64(len(l.keys)), int64(len(l.keys) - l.idle.n), l.evicted, l.full
+}
+
+// grantDestinations reserves n packets for each distinct destination IP in
+// one grant. All ports of an IP share a bucket across sessions. Secretly
+// hashed slots bound memory without letting address churn reset a bucket.
+// A collision shares the smaller remaining allowance.
+func (l *limiter) grantDestinations(now time.Time, ips map[netip.Addr]struct{}, n int) bool {
+	ok, _ := l.withDestinationGrant(now, ips, n, nil)
+	return ok
+}
+
+// withDestinationGrant charges the buckets only if the nonblocking queue
+// operation succeeds. Admission and charging are atomic across sessions.
+func (l *limiter) withDestinationGrant(now time.Time, ips map[netip.Addr]struct{}, n int, enqueue func() error) (bool, error) {
+	if l.lim.DestinationPacketsPerMinute <= 0 || n == 0 {
+		if enqueue != nil {
+			return true, enqueue()
+		}
+		return true, nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	slots := make(map[uint64]struct{}, len(ips))
+	for ip := range ips {
+		slot := maphash.Comparable(l.seed, ip.Unmap()) % uint64(l.lim.MaxKeys)
+		b := l.dest[slot]
+		if b == nil {
+			next := allowance(l.lim.DestinationPacketsPerMinute, time.Minute, now)
+			b = &next
+			l.dest[slot] = b
+		}
+		// Concurrent sessions can reach this lock in the opposite order
+		// from their clock samples. A stale sample must not reset a bucket.
+		at := now
+		if at.Before(b.last) {
+			at = b.last
+		}
+		if ok, _ := b.check(at, float64(n)); !ok {
+			l.destinationLimited.Add(1)
+			return false, nil
+		}
+		slots[slot] = struct{}{}
+	}
+	if enqueue != nil {
+		if err := enqueue(); err != nil {
+			return true, err
+		}
+	}
+	for slot := range slots {
+		l.dest[slot].tokens -= float64(n)
+	}
+	return true, nil
 }

@@ -55,32 +55,19 @@ func (p PadPolicy) clamp() (PadPolicy, error) {
 
 // ReplyLengths returns the plaintext lengths of natprobe's replies to a probe
 // whose datagram is reqWire bytes long.
-// second reports that the probe asked for an extra or alt reply and the quota
-// allows one; wrapped that the probe came as an opener, so that every reply
-// goes out as one too and costs up to 35 bytes more.
-// Lengths are in [minimum legal, request] so that reply bytes never exceed
-// request bytes; with w the per-reply opener cost (0 or 35):
-//
-//   - reqWire − w < 83, or reqWire above the longest valid probe (1069, or
-//     MaxWrapped for an opener): no reply, (0, 0);
-//   - ack only: ack wire length uniform in [83, min(reqWire − w, 1053)];
-//   - two replies, when second and reqWire − 2w ≥ 156: total T uniform in
-//     [156, reqWire − 2w], ack uniform in [83, T − 73], second = T − ack.
-//
+// When second is true and the request can pay for both replies, the ack and
+// extra or alternate reply share a random total bounded by reqWire. Otherwise
+// the ack alone may use up to reqWire bytes. Invalid lengths earn no reply.
 // A zero secondPlain means only the ack is sent, so the ack must not claim
 // EXTRA_SENT or ALT_SENT. A nil r uses the math/rand/v2 global source.
-func ReplyLengths(reqWire int, second, wrapped bool, r *rand.Rand) (ackPlain, secondPlain int) {
-	maxReq, w := maxProbePacket, 0
-	if wrapped {
-		maxReq, w = MaxWrapped, maxWrapOverhead
-	}
-	if reqWire-w < minAckWire || reqWire > maxReq {
+func ReplyLengths(reqWire int, second bool, r *rand.Rand) (ackPlain, secondPlain int) {
+	if reqWire < minAckWire || reqWire > maxProbePacket {
 		return 0, 0
 	}
-	if !second || reqWire-2*w < minPairWire {
-		return uniform(r, minAckWire, min(reqWire-w, maxPeerPacket)) - replyOverhead, 0
+	if !second || reqWire < minPairWire {
+		return uniform(r, minAckWire, min(reqWire, maxPeerPacket)) - replyOverhead, 0
 	}
-	total := uniform(r, minPairWire, reqWire-2*w)
+	total := uniform(r, minPairWire, reqWire)
 	ack := uniform(r, minAckWire, total-minExtraWire)
 	return ack - replyOverhead, total - ack - replyOverhead
 }

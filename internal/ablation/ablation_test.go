@@ -21,7 +21,7 @@ var (
 		"SinglePortProbe", "NoRTTAlign", "NoRoleAssign", "NoAssistRelay", "NoSandwich",
 		"NoRefresh", "NoRounds", "NoMemory", "NoEarlyAbort", "NoPrediction",
 	}
-	allSwitches = append(append([]string(nil), specSwitches...), "NoOpener", "NoEagerGo")
+	allSwitches = append(append([]string(nil), specSwitches...), "NoEagerGo")
 )
 
 func TestSetMatchesSpec(t *testing.T) {
@@ -73,14 +73,13 @@ func TestString(t *testing.T) {
 		ablation.Plain():                 "plain",
 		{NoRounds: true, NoMemory: true}: "NoRounds+NoMemory",
 		{SinglePortProbe: true}:          "SinglePortProbe",
-		{NoOpener: true}:                 "NoOpener",
 	} {
 		if got := s.String(); got != want {
 			t.Errorf("String = %q, want %q", got, want)
 		}
 	}
 	every := ablation.Plain()
-	every.NoOpener, every.NoEagerGo = false, false
+	every.NoEagerGo = false
 	if got, want := every.String(), strings.Join(specSwitches, "+"); got != want {
 		t.Errorf("String = %q, want %q", got, want)
 	}

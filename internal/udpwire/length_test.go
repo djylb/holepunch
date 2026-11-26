@@ -40,56 +40,35 @@ func TestNewPadPolicy(t *testing.T) {
 }
 
 // TestReplyLengths checks the reply length rules: no reply below 83 bytes,
-// never more reply bytes than request bytes — counting the opener of a wrapped
-// probe's replies — each reply within the envelope S maximum, minimum legal
+// never more reply bytes than request bytes, each reply within the envelope S maximum, minimum legal
 // lengths respected, and ≥ 90 % of the possible lengths used.
 func TestReplyLengths(t *testing.T) {
 	r := newRand(5)
 	for _, req := range []int{0, minAckWire - 1, maxProbePacket + 1, 1 << 20} {
 		for _, second := range []bool{false, true} {
-			if a, b := ReplyLengths(req, second, false, r); a != 0 || b != 0 {
+			if a, b := ReplyLengths(req, second, r); a != 0 || b != 0 {
 				t.Errorf("ReplyLengths(%d, %v) = %d, %d; want no reply", req, second, a, b)
 			}
 		}
 	}
-	for _, req := range []int{0, minAckWire + maxWrapOverhead - 1, MaxWrapped + 1} {
-		if a, b := ReplyLengths(req, true, true, r); a != 0 || b != 0 {
-			t.Errorf("wrapped ReplyLengths(%d) = %d, %d; want no reply", req, a, b)
-		}
-	}
-	for _, wrapped := range []bool{false, true} {
-		cost := func(plain int) int { return plain + replyOverhead }
-		hi := maxProbePacket
-		if wrapped {
-			cost = func(plain int) int { n := plain + replyOverhead; return n + wrapOverhead + (4-n%4)%4 }
-			hi = MaxWrapped
-		}
-		for req := minAckWire; req <= hi; req++ {
-			for _, second := range []bool{false, true} {
-				for range 20 {
-					ack, sec := ReplyLengths(req, second, wrapped, r)
-					if ack == 0 {
-						if !wrapped || req >= minAckWire+maxWrapOverhead {
-							t.Fatalf("req %d wrapped %v: no reply", req, wrapped)
-						}
-						continue
+	for req := minAckWire; req <= maxProbePacket; req++ {
+		for _, second := range []bool{false, true} {
+			for range 20 {
+				ack, sec := ReplyLengths(req, second, r)
+				if ack < MinAckPlaintext || ack+replyOverhead > maxPeerPacket {
+					t.Fatalf("req %d: ack plaintext %d", req, ack)
+				}
+				total := ack + replyOverhead
+				if second && req >= minPairWire {
+					if sec < MinExtraPlaintext || sec+replyOverhead > maxPeerPacket {
+						t.Fatalf("req %d: second plaintext %d", req, sec)
 					}
-					if ack < MinAckPlaintext || ack+replyOverhead > maxPeerPacket {
-						t.Fatalf("req %d: ack plaintext %d", req, ack)
-					}
-					total := cost(ack)
-					switch {
-					case sec > 0:
-						if !second || sec < MinExtraPlaintext || sec+replyOverhead > maxPeerPacket {
-							t.Fatalf("req %d: second plaintext %d", req, sec)
-						}
-						total += cost(sec)
-					case second && !wrapped && req >= minPairWire:
-						t.Fatalf("req %d: no second reply", req)
-					}
-					if total > req {
-						t.Fatalf("req %d wrapped %v: replies total %d bytes", req, wrapped, total)
-					}
+					total += sec + replyOverhead
+				} else if sec != 0 {
+					t.Fatalf("req %d: unexpected second reply", req)
+				}
+				if total > req {
+					t.Fatalf("req %d: replies total %d bytes", req, total)
 				}
 			}
 		}
@@ -99,9 +78,9 @@ func TestReplyLengths(t *testing.T) {
 	for _, req := range []int{minPairWire, 189, 269, maxPeerPacket, maxProbePacket} {
 		acks, totals := map[int]bool{}, map[int]bool{}
 		for range 200 * req {
-			a, _ := ReplyLengths(req, false, false, r)
+			a, _ := ReplyLengths(req, false, r)
 			acks[a+replyOverhead] = true
-			a, b := ReplyLengths(req, true, false, r)
+			a, b := ReplyLengths(req, true, r)
 			totals[a+b+2*replyOverhead] = true
 		}
 		if want := min(req, maxPeerPacket) - minAckWire + 1; len(acks) < want*9/10 {
@@ -111,13 +90,13 @@ func TestReplyLengths(t *testing.T) {
 			t.Errorf("req %d: %d of %d two-reply totals", req, len(totals), want)
 		}
 	}
-	if a, _ := ReplyLengths(200, false, false, nil); a < MinAckPlaintext {
+	if a, _ := ReplyLengths(200, false, nil); a < MinAckPlaintext {
 		t.Errorf("nil rand: %d", a)
 	}
 	// Replies at the computed lengths always seal.
 	srv := newCodec(t, RoleServer)
 	for _, req := range []int{minAckWire, minPairWire, maxProbePacket} {
-		ack, sec := ReplyLengths(req, true, false, r)
+		ack, sec := ReplyLengths(req, true, r)
 		h, tl := headerFor(srv, TProbeAck), tlvsFor(TProbeAck)
 		if _, err := srv.Seal(nil, &h, &tl, ack); err != nil {
 			t.Errorf("req %d: ack: %v", req, err)

@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/djylb/holepunch/hostaddr"
 	"github.com/djylb/holepunch/internal/life"
 	"github.com/djylb/holepunch/internal/testkit"
 	"github.com/djylb/holepunch/protocol"
@@ -358,7 +359,7 @@ func TestMapUserCodePanics(t *testing.T) {
 		}
 	})
 	t.Run("Config.Gateway", func(t *testing.T) {
-		m := newTestMapper(t, Config{Gateway: func(context.Context) (netip.Addr, error) { panic("hook") }}, testEnv{})
+		m := newTestMapper(t, Config{Gateway: func(context.Context, netip.Addr) (netip.Addr, error) { panic("hook") }}, testEnv{})
 		_, _, err := m.Map(context.Background(), listenLoopback(t), protocol.PortMappingPolicy{})
 		var perr *life.PanicError
 		if !errors.Is(err, ErrNoGateway) || !errors.As(err, &perr) {
@@ -371,7 +372,7 @@ func TestMapUserCodePanics(t *testing.T) {
 	t.Run("Config.Gateway error", func(t *testing.T) {
 		// The lookup goroutine wraps the error outside the recover boundary;
 		// fmt contains the panic of its Error method.
-		m := newTestMapper(t, Config{Gateway: func(context.Context) (netip.Addr, error) { return netip.Addr{}, panicError{} }}, testEnv{})
+		m := newTestMapper(t, Config{Gateway: func(context.Context, netip.Addr) (netip.Addr, error) { return netip.Addr{}, panicError{} }}, testEnv{})
 		_, _, err := m.Map(context.Background(), listenLoopback(t), protocol.PortMappingPolicy{})
 		if !errors.Is(err, ErrNoGateway) || !errors.Is(err, panicError{}) {
 			t.Fatalf("Map() error = %v, want ErrNoGateway wrapping the gateway error", err)
@@ -504,13 +505,13 @@ func TestMapOutboundAddressFailures(t *testing.T) {
 }
 
 func TestMapNoGateway(t *testing.T) {
-	noRoute := func(context.Context) (netip.Addr, error) { return netip.Addr{}, errNoDefaultRoute }
+	noRoute := func(context.Context, netip.Addr) (netip.Addr, error) { return netip.Addr{}, hostaddr.ErrNoDefaultRoute }
 	m := newTestMapper(t, Config{Gateway: noRoute}, testEnv{})
 	// Without a gateway PCP and NAT-PMP are not tried, and UPnP finds no
 	// device without multicast.
 	for _, p := range []protocol.PortMappingPolicy{{}, policy(0, protocol.PortMapPCP, protocol.PortMapNATPMP)} {
 		_, _, err := m.Map(context.Background(), listenLoopback(t), p)
-		if !errors.Is(err, ErrNoGateway) || !errors.Is(err, errNoDefaultRoute) {
+		if !errors.Is(err, ErrNoGateway) || !errors.Is(err, hostaddr.ErrNoDefaultRoute) {
 			t.Fatalf("Map(%+v) error = %v, want ErrNoGateway", p, err)
 		}
 	}

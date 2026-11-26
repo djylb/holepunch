@@ -1,6 +1,6 @@
 //go:build darwin || netbsd
 
-package portmapper
+package hostaddr
 
 import (
 	"runtime"

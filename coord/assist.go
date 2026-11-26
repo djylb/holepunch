@@ -135,7 +135,20 @@ func (s *Session) sendTargetsLocked(p int, a protocol.Assist, now time.Duration)
 		st.ctr.AssistDropped++
 		return busyError("packets", time.Second)
 	}
-	if err := l.send(out); err != nil {
+	ips := make(map[netip.Addr]struct{})
+	for _, t := range out.Targets {
+		ips[t.Addr()] = struct{}{}
+	}
+	if out.Window != nil {
+		ips[out.Window.IP] = struct{}{}
+	}
+
+	ok, err := s.c.limiter.withDestinationGrant(s.at(now), ips, n*protocol.PushPackets, func() error { return l.send(out) })
+	if !ok {
+		st.ctr.AssistDropped++
+		return busyError("destination_packets", time.Minute)
+	}
+	if err != nil {
 		st.ctr.AssistDropped++
 		return busyError("link", time.Second)
 	}
@@ -334,6 +347,10 @@ func (s *Session) takeDriftLocked(drift [2][]nat.Drift) {
 			if st.rounds.drifted == nil {
 				st.rounds.drifted = map[netip.AddrPort]bool{}
 			}
+			if st.adm.endpoints[r] == nil {
+				st.adm.endpoints[r] = make(map[netip.AddrPort]bool)
+			}
+			st.adm.endpoints[r][a] = true
 			st.rounds.drifted[a] = true
 			st.rounds.pending[1-r] = append(st.rounds.pending[1-r], protocol.Assist{Family: fam, Source: protocol.TargetsDrift,
 				Targets: []netip.AddrPort{a}})

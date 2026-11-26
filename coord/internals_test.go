@@ -115,7 +115,7 @@ func TestEncodeFailureIsInternal(t *testing.T) {
 	r := newRig(t)
 	p := r.pair(SessionOptions{})
 	p.s.mu.Lock()
-	fx := p.s.sendMarkedLocked(0, protocol.Ping{Seq: 0}, &p.s.st.links[0].markPing[0])
+	fx := p.s.sendMarkedLocked(0, protocol.Ping{Seq: 0}, &p.s.st.links[0].markPing[0], nil)
 	p.s.mu.Unlock()
 	if fx.term == nil || fx.term.code != protocol.ReasonInternal {
 		t.Fatalf("effects %+v", fx)

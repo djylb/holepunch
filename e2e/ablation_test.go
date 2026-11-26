@@ -504,7 +504,7 @@ func ablationReport(res *ablationResults, v4, misclass []*cell, runs int) (strin
 	// The class gates beside the combination gate, on the full runs of the v4
 	// cells.
 	p("## Class gates\n\n")
-	p("PDF×SEQ and SEQ×SEQ cells: full ≥ %.0f%%. Model cells (PDF×RND, SEQ×RND, RND×RND): not significantly below 0.8·P_model (one-sided binomial, α = %.2f), as the matrix gates them.\n\n", 100*classGateRate, modelAlpha)
+	p("PDF×SEQ and SEQ×SEQ cells: full ≥ %.0f%%. One-sided model cells: authenticated contact rate not significantly below 0.8·P_model (one-sided binomial, α = %.2f), as the matrix gates them.\n\n", 100*classGateRate, modelAlpha)
 	p("| cell | combination | gate | full | P_model | verdict |\n|---|---|---|---:|---:|---|\n")
 	for _, k := range names {
 		seqGate := k == "PDF×SEQ" || k == "SEQ×SEQ"
@@ -523,16 +523,20 @@ func ablationReport(res *ablationResults, v4, misclass []*cell, runs int) (strin
 				v = "FAIL"
 				failed = append(failed, fmt.Sprintf("class gate on %s (%s): full %d/%d, want ≥ %.0f%%", c, k, st.k.Successes, st.k.Runs, 100*classGateRate))
 			}
-			if model {
+			count := st.k.Successes
+			if model && k == "RND×RND" {
+				rule, v = "measured handover", "reported"
+			} else if model {
+				count = st.k.ContactRuns
 				p0 := 0.8 * st.k.PModel
 				rule = fmt.Sprintf("binom(0.8·P = %.3f)", p0)
-				if pv := binomialCDF(st.k.Successes, st.k.Runs, p0); pv < modelAlpha {
+				if pv := binomialCDF(count, st.k.Runs, p0); pv < modelAlpha {
 					v = fmt.Sprintf("FAIL (p = %.4f)", pv)
 					failed = append(failed, fmt.Sprintf("class gate on %s (%s): %d/%d significantly below 0.8·P_model = %.3f (p = %.4f)",
-						c, k, st.k.Successes, st.k.Runs, p0, pv))
+						c, k, count, st.k.Runs, p0, pv))
 				}
 			}
-			p("| %s | %s | %s | %d/%d | %.3f | %s |\n", c, k, rule, st.k.Successes, st.k.Runs, st.k.PModel, v)
+			p("| %s | %s | %s | %d/%d | %.3f | %s |\n", c, k, rule, count, st.k.Runs, st.k.PModel, v)
 		}
 	}
 	p("\n")

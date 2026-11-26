@@ -99,3 +99,105 @@ func TestWarmStates(t *testing.T) {
 		t.Fatalf("an early report not asked for: %+v", res)
 	}
 }
+
+// The second family is measured only after both clients have received go 1.
+// A final report alone cannot register a new target: both cookies must match.
+func TestWarmFamilyAfterGo(t *testing.T) {
+	t.Run("verified", func(t *testing.T) { warmFamilyAfterGo(t, true) })
+	t.Run("missing cookie", func(t *testing.T) { warmFamilyAfterGo(t, false) })
+}
+
+func warmFamilyAfterGo(t *testing.T, verified bool) {
+	t.Helper()
+	n := nattest.NewNetwork()
+	defer func() { _ = n.Close() }()
+	server := n.PublicHost()
+	reg := natprobe.NewRegistry(natprobe.RegistryConfig{})
+	srv, err := natprobe.NewServer(natprobe.ServerConfig{Registry: reg, PortCount: 2, Listen: server.Listen,
+		Groups: []natprobe.ObserverGroup{{Bind: server.Addrs()[0]}, {Bind: server.Addrs()[1]}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = srv.Close() }()
+	mem := natprobe.NewTraitsMemory(natprobe.TraitsMemoryConfig{})
+	hosts := [2]*nattest.Host{n.PublicHost(), n.PublicHost()}
+	keys := [2]string{"initiator", "responder"}
+	u4, u6 := protocol.FamilyUDP4, protocol.FamilyUDP6
+	for i, h := range hosts {
+		ip := h.Addrs()[0]
+		mem.Observe(natprobe.TraitsKey{ClientKey: keys[i], Family: u4, PublicIP: ip, LocalIP: ip},
+			protocol.Traits{Family: u4, Mapping: protocol.MapEIM, MappingConf: protocol.ConfHigh, CrossIP: true,
+				PortAlloc: protocol.AllocPreserving, PortAllocConf: protocol.ConfHigh}, true)
+	}
+	r := newRig(t, withRegistry(reg), func(c *Config) {
+		c.TraitsMemory = mem
+		c.DefaultProbe = protocol.ProbeSpec{Observers: append(srv.Observers(u4), srv.Observers(u6)...)}
+	})
+	p := r.pair(SessionOptions{ClientKeys: keys})
+	var clients [2]*udpClient
+	var reps [2]protocol.ProbeReport
+	for i := range clients {
+		clients[i] = newUDPClient(t, hosts[i], p.starts[i])
+		reps[i] = clients[i].familyReport(p.starts[i], u4)
+		send(t, p.cl[i], early(reps[i]))
+	}
+	for i := range clients {
+		sum := expect[protocol.ProbeSummary](t, p.cl[i])
+		if len(sum.Pair.SharedFamilies) != 1 || sum.Pair.SharedFamilies[0] != u4 {
+			t.Fatal(sum.Pair)
+		}
+		send(t, p.cl[i], simclient.Ready(sum, roleOf(i), 3))
+		expect[protocol.PunchGo](t, p.cl[i])
+	}
+	for i := range clients {
+		v6 := clients[i].familyReport(p.starts[i], u6)
+		if !verified && i == 1 {
+			for _, socket := range v6.Families[0].Sockets {
+				for j := range socket.Rows {
+					socket.Rows[j].Cookie = 0
+				}
+			}
+		}
+		reps[i].Families = append(reps[i].Families, v6.Families...)
+		reps[i].Caps.Families = append(reps[i].Caps.Families, v6.Caps.Families...)
+		send(t, p.cl[i], &reps[i])
+	}
+	testkit.WaitFor(t, "both late reports merged by cookie", func() bool {
+		p.s.mu.Lock()
+		defer p.s.mu.Unlock()
+		for i := range 2 {
+			if _, ok := familyView(p.s.st.plan.rawViews[i], u6); !ok {
+				return false
+			}
+		}
+		return true
+	})
+	gos := p.endRound(1, [2]simclient.Outcome{fired(2), fired(2)})
+	for i, g := range gos {
+		if g == nil || g.Plan == nil {
+			t.Fatal("no round 2")
+		}
+		want := reps[1-i].Families[1].Sockets[0].Local
+		found := false
+		for _, side := range g.Plan.Sides {
+			if side.Family != u6 {
+				continue
+			}
+			for _, st := range side.Stages {
+				for _, a := range st.Targets {
+					if a == want {
+						found = true
+					}
+				}
+			}
+		}
+		if found != verified || (g.AddFamily != nil) != verified {
+			t.Fatalf("round %d, target %v, verified=%v, add=%+v: %+v", g.Round, want, verified, g.AddFamily, g.Plan)
+		}
+	}
+	p.s.Abort(protocol.ReasonCanceled, "")
+	r.wait(p.s)
+}

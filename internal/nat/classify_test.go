@@ -358,6 +358,12 @@ func TestFiltering(t *testing.T) {
 	f.t.AddFilter(FilterEvidence{Socket: v4S, Observer: 1, ExtraDeclared: 1, ExtraSeen: 1})
 	f.t.AddFilter(FilterEvidence{Socket: v4P, Observer: 30, ExtraDeclared: 1, ExtraSeen: 1})
 	wantFiltering(t, f.t.Classify(), protocol.FiltUnknown, protocol.ConfNone)
+	// A later successful test from another port supersedes negative evidence from loss.
+	f = eim()
+	f.filter(0, 1, 0, 0, 0)
+	wantFiltering(t, f.t.Classify(), protocol.FiltPDF, protocol.ConfMedium)
+	f.filter(0, 1, 1, 0, 0)
+	wantFiltering(t, f.t.Classify(), protocol.FiltNotPDF, protocol.ConfHigh)
 }
 
 // IPv6, with and without NAT.
@@ -394,12 +400,12 @@ func TestIPv6(t *testing.T) {
 	if tr.NoNAT != protocol.TriUnknown || tr.Mapping != protocol.MapAPDM {
 		t.Fatalf("traits %+v", tr)
 	}
-	// NoNAT + NotPDF = open (EIF)
+	// The firewall may admit another port only after contact with its IP.
 	tb := table("[2001:db8:1::5]:6000", "[2001:db8:1::5]:6000", "[2001:db8:1::5]:6000")
 	tb.AddFilter(FilterEvidence{Socket: p6, Observer: 1, ExtraDeclared: 1, ExtraSeen: 1})
 	tr = tb.Classify()
-	wantFiltering(t, tr, protocol.FiltEIF, protocol.ConfHigh)
-	if DisplayName(tr) != "v6:Public" || Fingerprint(tr) != "v6|NONAT|EIF" {
+	wantFiltering(t, tr, protocol.FiltNotPDF, protocol.ConfHigh)
+	if DisplayName(tr) != "v6:Public+Firewall" || Fingerprint(tr) != "v6|NONAT|NOTPDF" {
 		t.Fatalf("name %q fingerprint %q", DisplayName(tr), Fingerprint(tr))
 	}
 }

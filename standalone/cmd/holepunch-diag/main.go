@@ -18,6 +18,7 @@ import (
 	"github.com/djylb/holepunch/standalone/cmd/internal/cli"
 	"github.com/djylb/holepunch/standalone/cmd/internal/clientcfg"
 	"github.com/djylb/holepunch/standalone/internal/life"
+	"github.com/djylb/holepunch/standalone/proto"
 )
 
 // mode is the transport both sides offer, so that the server pairs them.
@@ -71,7 +72,7 @@ func runEcho(args []string) error {
 	return c.Serve(ctx, client.Registration{HostID: id, TransportMode: mode}, func(ctx context.Context, s *client.Session) {
 		report(os.Stdout, s)
 		n := echo(ctx, s)
-		_ = s.ReportTransport(n > 0, fmt.Sprintf("echoed %d datagrams", n))
+		_ = s.ReportTransport(proto.TransportDiagnostic, fmt.Sprintf("echoed %d datagrams", n))
 		fmt.Printf("session %s: echoed %d datagrams\n", s.ID(), n)
 	})
 }

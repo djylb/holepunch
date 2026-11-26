@@ -76,8 +76,9 @@ type worldConfig struct {
 	seed int64
 	// timeouts are the coordinator's protocol timeouts; zero takes the
 	// suite's shortened ones (e2eTimeouts).
-	timeouts protocol.Timeouts
-	serverV6 bool // the server also observes IPv6
+	timeouts       protocol.Timeouts
+	secondObserver bool // second public IPv4 observer group
+	serverV6       bool // the server also observes IPv6
 	// defaultTimeouts replaces the timeouts with the library's defaults,
 	// and the suite's BindTimeout with the coordinator's, for the
 	// default-timeout comparison: round 3 and beyond, and the
@@ -185,7 +186,19 @@ func newWorld(t testing.TB, cfg worldConfig) *world {
 	for _, a := range w.server.Addrs() {
 		groups = append(groups, natprobe.ObserverGroup{Bind: a})
 	}
-	probe, err := natprobe.NewServer(natprobe.ServerConfig{Registry: w.reg, Groups: groups, Listen: w.server.Listen})
+	listen := w.server.Listen
+	if cfg.secondObserver {
+		extra := w.n.PublicHost()
+		ip := extra.Addrs()[0]
+		groups = append(groups, natprobe.ObserverGroup{Bind: ip})
+		listen = func(network string, addr netip.AddrPort) (net.PacketConn, error) {
+			if addr.Addr() == ip {
+				return extra.Listen(network, addr)
+			}
+			return w.server.Listen(network, addr)
+		}
+	}
+	probe, err := natprobe.NewServer(natprobe.ServerConfig{Registry: w.reg, Groups: groups, Listen: listen})
 	if err != nil {
 		t.Fatalf("natprobe: %v", err)
 	}

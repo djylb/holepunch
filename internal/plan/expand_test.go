@@ -204,7 +204,7 @@ func TestRangeCapacityClosedForm(t *testing.T) {
 			listed = append(listed, uint16(p))
 		}
 	}
-	if got := sensitiveUserPorts(); !slices.Equal(got[:], listed) {
+	if got := sensitiveUserPorts(); !slices.Equal(got, listed) {
 		t.Fatalf("sensitiveUserPorts %v, SensitivePort above 1023 %v", got, listed)
 	}
 	allows := []map[uint16]struct{}{nil, {1900: {}, 5353: {}}, {11211: {}, 40000: {}, 80: {}}}

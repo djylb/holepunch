@@ -5,6 +5,7 @@ import (
 	"slices"
 
 	"github.com/djylb/holepunch/internal/netaddr"
+	engine "github.com/djylb/holepunch/internal/plan"
 	"github.com/djylb/holepunch/protocol"
 )
 
@@ -27,37 +28,47 @@ const (
 // a peer behind the same public IP may aim at.
 func (ad *admission) index(views [2]protocol.PeerView) {
 	for r := range views {
+		ad.endpoints[r] = make(map[netip.AddrPort]bool)
+		ad.reported[r] = make(map[protocol.Family][]netip.Addr)
 		ad.verified[r] = map[protocol.Family][]netip.Addr{}
 		ad.lan[r] = map[protocol.Family][]netip.Addr{}
 		ad.overlay[r] = map[protocol.Family][]netip.Addr{}
 		ad.upstream[r] = map[protocol.Family][]netip.AddrPort{}
 		for _, fv := range views[r].Families {
-			unverified, reported := ad.pair.Unverified[fv.Family], 0
-			for _, e := range fv.Endpoints {
-				ip := e.Addr.Addr()
-				switch {
-				case e.Source == protocol.EndpointOverlay:
-					if len(ad.overlay[r][fv.Family]) < protocol.MaxOverlayTargets && !slices.Contains(ad.overlay[r][fv.Family], ip) {
-						ad.overlay[r][fv.Family] = append(ad.overlay[r][fv.Family], ip)
-					}
-				case e.Verified:
-					if !slices.Contains(ad.verified[r][fv.Family], ip) {
-						ad.verified[r][fv.Family] = append(ad.verified[r][fv.Family], ip)
-					}
-				case unverified && netaddr.Public(ip):
-					if reported < protocol.MaxReportedIPs && !slices.Contains(ad.verified[r][fv.Family], ip) {
-						ad.verified[r][fv.Family] = append(ad.verified[r][fv.Family], ip)
-						reported++
-					}
-				case !netaddr.Private(ip):
-				case e.Source == protocol.EndpointLAN:
-					if len(ad.lan[r][fv.Family]) < protocol.MaxLANTargets && !slices.Contains(ad.lan[r][fv.Family], ip) {
-						ad.lan[r][fv.Family] = append(ad.lan[r][fv.Family], ip)
-					}
-				case e.Source == protocol.EndpointPortmap:
-					ad.addUpstream(r, fv.Family, e.Addr)
-				}
+			if !slices.Contains(ad.pair.SharedFamilies, fv.Family) {
+				continue
 			}
+			ad.indexFamily(r, fv)
+		}
+	}
+}
+
+func (ad *admission) indexFamily(r int, fv protocol.FamilyView) {
+	unverified, reported := ad.pair.Unverified[fv.Family], 0
+	for _, e := range fv.Endpoints {
+		ad.endpoints[r][e.Addr] = true
+		ip := e.Addr.Addr()
+		switch {
+		case e.Source == protocol.EndpointOverlay:
+			if len(ad.overlay[r][fv.Family]) < protocol.MaxOverlayTargets && !slices.Contains(ad.overlay[r][fv.Family], ip) {
+				ad.overlay[r][fv.Family] = append(ad.overlay[r][fv.Family], ip)
+			}
+		case e.Verified:
+			if !slices.Contains(ad.verified[r][fv.Family], ip) {
+				ad.verified[r][fv.Family] = append(ad.verified[r][fv.Family], ip)
+			}
+		case unverified && netaddr.Public(ip):
+			if reported < protocol.MaxReportedIPs && !slices.Contains(ad.reported[r][fv.Family], ip) {
+				ad.reported[r][fv.Family] = append(ad.reported[r][fv.Family], ip)
+				reported++
+			}
+		case !netaddr.Private(ip):
+		case e.Source == protocol.EndpointLAN:
+			if len(ad.lan[r][fv.Family]) < protocol.MaxLANTargets && !slices.Contains(ad.lan[r][fv.Family], ip) {
+				ad.lan[r][fv.Family] = append(ad.lan[r][fv.Family], ip)
+			}
+		case e.Source == protocol.EndpointPortmap:
+			ad.addUpstream(r, fv.Family, e.Addr)
 		}
 	}
 }
@@ -82,20 +93,23 @@ func (ad *admission) addUpstream(r int, fam protocol.Family, a netip.AddrPort) {
 // peer behind the same public IP (an upstream-LAN candidate).
 func (ad *admission) admitDirect(p int, fam protocol.Family, a netip.AddrPort) (admitVerdict, string) {
 	ip := a.Addr()
+	knownIP := slices.Contains(ad.verified[p][fam], ip)
+	facts := engine.TargetFacts{KnownEndpoint: ad.endpoints[p][a], Verified: knownIP, Reported: slices.Contains(ad.reported[p][fam], ip),
+		Overlay: ad.pair.SharedOverlay[fam] && slices.Contains(ad.overlay[p][fam], ip),
+		LAN:     ad.pair.LikelySameLAN[fam] && slices.Contains(ad.lan[p][fam], ip) || ad.pair.SamePublicIP[fam] && slices.Contains(ad.upstream[p][fam], a)}
+	_, rule := engine.DirectTarget(fam, a, facts)
 	switch {
-	case !fam.UsableTarget(a):
-		return admitRejected, "invalid"
-	case slices.Contains(ad.verified[p][fam], ip):
+	case rule != "":
+		return admitRejected, rule
+	case facts.Verified:
 		return admitPublic, ""
-	case ad.pair.SharedOverlay[fam] && slices.Contains(ad.overlay[p][fam], ip):
+	case facts.Overlay:
 		return admitOverlay, ""
-	case !netaddr.Private(ip):
-		return admitRejected, "unverified"
-	case ad.pair.LikelySameLAN[fam] && slices.Contains(ad.lan[p][fam], ip),
-		ad.pair.SamePublicIP[fam] && slices.Contains(ad.upstream[p][fam], a):
+	case facts.LAN:
 		return admitLAN, ""
+	default:
+		return admitPublic, ""
 	}
-	return admitRejected, "not_same_lan"
 }
 
 // admitIP reports whether ip, a predict, random, fresh or window IP, may be
@@ -103,15 +117,10 @@ func (ad *admission) admitDirect(p int, fam protocol.Family, a netip.AddrPort) (
 // in a verified family, and not a private one — a client sprays no LAN
 // address, verified or not.
 func (ad *admission) admitIP(p int, fam protocol.Family, ip netip.Addr) (bool, string) {
-	switch {
-	case ad.pair.Unverified[fam]:
+	if ad.pair.Unverified[fam] {
 		return false, "unverified_family"
-	case netaddr.Private(ip):
-		return false, "private_ip"
-	case fam.Matches(ip) && slices.Contains(ad.verified[p][fam], ip):
-		return true, ""
 	}
-	return false, "unverified_ip"
+	return engine.PortSearchTarget(fam, ip, ad.knownIP(p, fam, ip))
 }
 
 // knownIP reports whether ip is a verified IP of side r for fam.

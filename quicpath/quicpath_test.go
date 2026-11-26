@@ -1,14 +1,19 @@
 package quicpath_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net"
+	"net/netip"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/quic-go/quic-go"
 
+	"github.com/djylb/holepunch"
 	"github.com/djylb/holepunch/nattest"
 	"github.com/djylb/holepunch/quicpath"
 )
@@ -35,6 +40,9 @@ func TestPipe(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	if !p.sess[0].ConfirmTransport(dial.conn.Path()) || p.sess[0].Result().Transport.PathIndex != 0 {
+		t.Fatal("authenticated application round trip was not recorded")
+	}
 	first := dial.conn.Close()
 	if again := dial.conn.Close(); !errors.Is(again, first) {
 		t.Fatalf("second Close %v, first %v", again, first)
@@ -88,9 +96,17 @@ func TestPinMismatch(t *testing.T) {
 			} else if impostor == 1 && time.Since(start) > time.Second {
 				t.Fatalf("dial to an impostor took %v: %v", time.Since(start), err)
 			}
-			if a := <-done; a.err == nil {
+			a := <-done
+			if a.err == nil {
 				_ = a.conn.Close()
 				t.Fatal("responder accepted")
+			}
+			for _, failure := range []error{err, a.err} {
+				if pending, ok := errors.AsType[*quicpath.CleanupPendingError](failure); ok {
+					if err := pending.Wait(); err != nil {
+						t.Fatal(err)
+					}
+				}
 			}
 			// The failures left the sessions open.
 			for i, s := range failed {
@@ -299,5 +315,193 @@ func TestMultiPath(t *testing.T) {
 	}
 	if n := hosts[0].OpenSockets(); n != 0 {
 		t.Fatalf("%d sockets open after Endpoint.Close", n)
+	}
+}
+
+func TestPanicRefusesOneHandshake(t *testing.T) {
+	p := newPinned(t)
+	var calls atomic.Int32
+	conf := &quic.Config{GetConfigForClient: func(*quic.ClientInfo) (*quic.Config, error) {
+		if calls.Add(1) == 1 {
+			panic("temporary failure")
+		}
+		return &quic.Config{}, nil
+	}}
+	dial, acc := p.connect(t, p.ids, conf)
+	if dial.err != nil || acc.err != nil || calls.Load() < 2 {
+		t.Fatalf("dial %v accept %v config calls %d", dial.err, acc.err, calls.Load())
+	}
+}
+
+func TestConnectUsesConfirmedBackup(t *testing.T) {
+	w := newWorld(t)
+	cfg := nattest.PortRestricted()
+	cfg.Hairpin = true
+	nat := w.n.NAT(cfg)
+	p := &pinned{w: w, hosts: [2]*nattest.Host{nat.Host(), nat.Host()}, ids: [2]*quicpath.Identity{identity(t), identity(t)}}
+	p.sess = w.punch(t, [2]side{{p.hosts[0], p.ids[0].TransportData()}, {p.hosts[1], p.ids[1].TransportData()}}, 2)
+	primary := p.sess[1].Result().Path.RemoteAddr
+	conf := &quic.Config{GetConfigForClient: func(info *quic.ClientInfo) (*quic.Config, error) {
+		if info.RemoteAddr.(*net.UDPAddr).AddrPort() == primary {
+			return nil, errors.New("primary unavailable")
+		}
+		return &quic.Config{}, nil
+	}}
+	dial, acc := p.connect(t, p.ids, conf)
+	if dial.err != nil || acc.err != nil {
+		t.Fatalf("dial %v accept %v", dial.err, acc.err)
+	}
+	if acc.conn.Path().RemoteAddr == primary {
+		t.Fatal("used refused primary")
+	}
+}
+
+type delayedCleanupNetwork struct {
+	holepunch.Network
+	gate *cleanupGate
+}
+
+type cleanupGate struct {
+	panicOnInterrupt bool
+	clearErr         error
+	ready            chan struct{}
+	readOnce         sync.Once
+	armed            atomic.Bool
+	entered          chan struct{}
+	resume           chan struct{}
+}
+
+func (n delayedCleanupNetwork) ListenPacket(ctx context.Context, network string, addr netip.AddrPort, purpose string) (net.PacketConn, error) {
+	c, err := n.Network.ListenPacket(ctx, network, addr, purpose)
+	if err != nil {
+		return nil, err
+	}
+	return delayedCleanupConn{PacketConn: c, gate: n.gate}, nil
+}
+
+type delayedCleanupConn struct {
+	net.PacketConn
+	gate *cleanupGate
+}
+
+func (c delayedCleanupConn) ReadFrom(b []byte) (int, net.Addr, error) {
+	if c.gate.armed.Load() {
+		c.gate.readOnce.Do(func() { close(c.gate.ready) })
+	}
+	return c.PacketConn.ReadFrom(b)
+}
+
+func (c delayedCleanupConn) SetReadDeadline(at time.Time) error {
+	if !at.IsZero() && !at.After(time.Now()) && c.gate.armed.CompareAndSwap(true, false) {
+		close(c.gate.entered)
+		<-c.gate.resume
+		if c.gate.panicOnInterrupt {
+			panic("injected cleanup failure")
+		}
+	}
+	if at.IsZero() && c.gate.clearErr != nil {
+		select {
+		case <-c.gate.entered:
+			return c.gate.clearErr
+		default:
+		}
+	}
+	return c.PacketConn.SetReadDeadline(at)
+}
+
+func TestConvenienceCancelDuringCleanup(t *testing.T) {
+	clearErr := errors.New("cannot clear read deadline")
+	for _, tc := range []struct {
+		name             string
+		side             int
+		panicOnInterrupt bool
+		clearErr         error
+	}{
+		{name: "dial"},
+		{name: "accept", side: 1},
+		{name: "interrupt panic", side: 1, panicOnInterrupt: true},
+		{name: "clear error", side: 1, clearErr: clearErr},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newWorld(t)
+			gate := &cleanupGate{ready: make(chan struct{}), entered: make(chan struct{}), resume: make(chan struct{}), panicOnInterrupt: tc.panicOnInterrupt, clearErr: tc.clearErr}
+			release := sync.OnceFunc(func() { close(gate.resume) })
+			defer release()
+			w.wrapNetwork = func(n holepunch.Network) holepunch.Network { return delayedCleanupNetwork{n, gate} }
+			id := identity(t)
+			sides := [2]side{{w.n.PublicHost(netip.IPv4Unspecified()), id.TransportData()}, {w.n.PublicHost(netip.IPv4Unspecified()), id.TransportData()}}
+			sessions := w.punch(t, sides, 1)
+			s := sessions[tc.side]
+			open := quicpath.Dial
+			if tc.side == 1 {
+				open = quicpath.Accept
+			}
+			tlsConf, err := id.TLSConfig(s.Result())
+			if err != nil {
+				t.Fatal(err)
+			}
+			gate.armed.Store(true)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			returned := make(chan error, 1)
+			go func() { _, err := open(ctx, s, tlsConf, nil); returned <- err }()
+			select {
+			case <-gate.ready:
+				cancel()
+			case <-time.After(2 * time.Second):
+				t.Fatal("QUIC did not start reading")
+			}
+			select {
+			case <-gate.entered:
+			case <-time.After(2 * time.Second):
+				t.Fatal("cleanup did not reach the barrier")
+			}
+			select {
+			case err := <-returned:
+				pending, ok := errors.AsType[*quicpath.CleanupPendingError](err)
+				if !ok || !errors.Is(err, context.Canceled) {
+					t.Fatalf("unexpected cleanup error %v", err)
+				}
+				select {
+				case <-pending.Done():
+					t.Fatal("returned socket ownership while cleanup blocked")
+				default:
+				}
+				release()
+				select {
+				case <-pending.Done():
+				case <-time.After(time.Second):
+					t.Fatal("socket ownership was not returned")
+				}
+				err = pending.Wait()
+				if tc.panicOnInterrupt || tc.clearErr != nil {
+					if !errors.Is(err, quicpath.ErrCleanupFailed) || tc.clearErr != nil && !errors.Is(err, tc.clearErr) {
+						t.Fatalf("cleanup result %v", err)
+					}
+					if n := sides[tc.side].host.OpenSockets(); n != 0 {
+						t.Fatalf("discarded session still has %d open sockets", n)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := s.PacketConn().SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+					t.Fatal(err)
+				}
+				peer := sessions[1-tc.side]
+				msg := []byte("reused socket")
+				if _, err := peer.PacketConn().WriteTo(msg, net.UDPAddrFromAddrPort(peer.Result().Path.RemoteAddr)); err != nil {
+					t.Fatal(err)
+				}
+				buf := make([]byte, len(msg))
+				n, _, err := s.FilterResidual(s.PacketConn()).ReadFrom(buf)
+				if err != nil || !bytes.Equal(buf[:n], msg) {
+					t.Fatalf("read after cleanup %q, %v", buf[:n], err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("blocked socket cleanup held the caller past its deadline")
+			}
+		})
 	}
 }

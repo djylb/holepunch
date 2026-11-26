@@ -756,3 +756,44 @@ func TestControlBackpressure(t *testing.T) {
 		t.Fatalf("took %v", d)
 	}
 }
+
+// Family updates follow the round that introduces them. A later go repeats
+// the update and replaying the first go cannot roll admission back.
+func TestLateFamilyGoOrder(t *testing.T) {
+	ct := newControl(nil)
+	ct.sessionID = "test"
+	ct.seenSummary = true
+	addr := netip.MustParseAddrPort(silentPeer)
+	self, peer := fakePeer(silentPeer), fakePeer(netip.AddrPortFrom(addr.Addr().Next(), addr.Port()).String())
+	send := func(round uint8, valid bool) {
+		rp := directPlan(int(round), protocol.RoleInitiator, [2]protocol.PeerView{self, peer})
+		add := protocol.FamilyAddition{Self: self.Families[0], Peer: peer.Families[0].Clone()}
+		add.Peer.Endpoints[0].Verified = valid
+		g := protocol.PunchGo{SessionID: ct.sessionID, Round: round, WindowMs: rp.WindowMs, Plan: &rp, AddFamily: &add}
+		frame, err := msgframe.Encode(g)
+		if !valid || round == 1 {
+			if err == nil {
+				t.Fatalf("accepted invalid update in round %d", round)
+			}
+			return
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		ct.onGo(frame)
+	}
+	send(1, true)
+	send(2, false)
+	send(3, true)
+	send(2, true)
+	send(3, true)
+	got := <-ct.goCh
+	if got.msg.Round != 3 || got.msg.AddFamily == nil || len(ct.goCh) != 0 {
+		t.Fatalf("go mailbox after reordered additions %+v", got.msg)
+	}
+	ct.confirmed = true
+	send(4, true)
+	if len(ct.goCh) != 0 {
+		t.Fatal("queued a family update after confirmation")
+	}
+}

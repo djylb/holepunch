@@ -1,10 +1,10 @@
 package holepunch
 
 import (
+	"cmp"
 	"errors"
 	"net"
 	"net/netip"
-	"slices"
 	"time"
 
 	"github.com/djylb/holepunch/internal/candidate"
@@ -53,6 +53,9 @@ var errFinishing = errors.New("holepunch: session finishing")
 // socket that fails step 1 or 3 is closed and that path dropped; the session
 // goes on with the others.
 func (rt *runtime) finish(win *candidate.Action, cause error) (*Session, error) {
+	if rt.probes != nil {
+		_ = rt.probes.Close(joinBound)
+	}
 	var f *failure
 	var ho *handoff
 	failPhase := rt.phases.current()
@@ -155,25 +158,28 @@ func (rt *runtime) finish(win *candidate.Action, cause error) (*Session, error) 
 // Close, and the codec of the residual filter, bound to every confirmed
 // remote.
 func (rt *runtime) session(win *candidate.Action, ho *handoff, diag Diagnostics) *Session {
-	s := &Session{diag: diag, conns: []net.PacketConn{ho.primary.s.sock.conn}, codec: rt.codec}
+	s := &Session{diag: diag, codec: rt.codec}
+	s.conns = make([]net.PacketConn, 0, len(ho.socks))
+	for _, hs := range ho.socks {
+		if hs.lost {
+			continue
+		}
+		hs.index = len(s.conns)
+		s.conns = append(s.conns, hs.sock.conn)
+		if hs.mapping != nil {
+			s.releases = append(s.releases, hs.mapping.Close)
+		}
+	}
 	paths := ho.paths()
 	peers := append(make([]netip.AddrPort, 0, 1+len(paths)), win.Remote)
 	res := rt.result(ho.primary)
 	for i, p := range paths {
-		if !slices.ContainsFunc(s.conns, func(c net.PacketConn) bool { return sameConn(c, p.s.sock.conn) }) {
-			s.conns = append(s.conns, p.s.sock.conn)
-		}
 		peers = append(peers, p.c.Remote)
 		info := rt.pathInfo(p.c, win.Epoch) // what confirmedPaths reported, recomputed when it did not run
 		if i < len(rt.extraPaths) {
 			info = rt.extraPaths[i]
 		}
 		res.ExtraPaths = append(res.ExtraPaths, rt.path(info, p))
-	}
-	for _, hs := range ho.socks {
-		if !hs.lost && hs.mapping != nil {
-			s.releases = append(s.releases, hs.mapping.Close)
-		}
 	}
 	s.result = res
 	rt.codec.BindPeers(peers...)
@@ -195,7 +201,7 @@ func (rt *runtime) step(name string, fn func(), f **failure) {
 func (rt *runtime) newError(f *failure, phase Phase, diag *Diagnostics) *Error {
 	e := &Error{
 		Reason: f.reason, Phase: phase, LastEvent: rt.phases.lastEvent(), AbortedBy: f.abortedBy,
-		Detail: trunc.String(f.detail, protocol.MaxDetail), RetryAfter: f.retryAfter, Advice: rt.summary.Plan.Advice, Diagnostics: diag, Err: f.err,
+		Detail: trunc.String(f.detail, protocol.MaxDetail), RetryAfter: f.retryAfter, Advice: cmp.Or(f.advice, rt.summary.Plan.Advice), PairClass: cmp.Or(f.pairClass, rt.summary.Plan.PairClass), Diagnostics: diag, Err: f.err,
 	}
 	if !rt.firstGoAt.IsZero() {
 		e.Round = int(rt.currentRound())

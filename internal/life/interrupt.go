@@ -28,12 +28,18 @@ type Deadliner interface {
 // It returns the error (or recovered panic) from clearing the deadline.
 // Panics raised by c inside the interrupt are recovered.
 func InterruptRead(ctx context.Context, c Deadliner) (restore func() error) {
+	return InterruptDeadline(ctx, c.SetReadDeadline)
+}
+
+// InterruptDeadline interrupts the operations covered by set and restores the zero deadline.
+// Its restore function has the ordering and error semantics of InterruptRead.
+func InterruptDeadline(ctx context.Context, set func(time.Time) error) func() error {
 	done := make(chan struct{})
 	stop := context.AfterFunc(ctx, func() {
 		defer close(done)
 		// time.Unix(1, 0) is in the past regardless of the wall clock and
 		// cannot become "not yet reached" through clock adjustments.
-		_ = Safe("interrupt-read", func() { _ = c.SetReadDeadline(time.Unix(1, 0)) })
+		_ = Safe("interrupt-read", func() { _ = set(time.Unix(1, 0)) })
 	})
 	var (
 		once sync.Once
@@ -46,7 +52,7 @@ func InterruptRead(ctx context.Context, c Deadliner) (restore func() error) {
 			if !stop() {
 				<-done
 			}
-			if perr := Safe("restore-read", func() { err = c.SetReadDeadline(time.Time{}) }); perr != nil {
+			if perr := Safe("restore-read", func() { err = set(time.Time{}) }); perr != nil {
 				err = perr
 			}
 		})

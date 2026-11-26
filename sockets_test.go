@@ -134,3 +134,20 @@ func (r refuseBinds) ListenPacket(ctx context.Context, network string, laddr net
 	}
 	return r.Network.ListenPacket(ctx, network, laddr, purpose)
 }
+
+func TestFitRoundSocketLimits(t *testing.T) {
+	// Two slots are free. IPv4 can reuse one ordinary extra socket and
+	// has only one new wire index. IPv6 can use the remaining slot.
+	p := &socketPool{limit: 5, all: make([]*udpSock, 3),
+		nextIndex: [2]uint8{nat.IndexLastExtra, nat.IndexFirstExtra}}
+	p.extras[0] = make([]*udpSock, 1)
+	rp := protocol.RoundPlan{Sides: []protocol.FamilySide{
+		{Family: protocol.FamilyUDP4, Sockets: 4, Stages: []protocol.Stage{{Kind: protocol.StageFresh, Count: 1}}},
+		{Family: protocol.FamilyUDP6, Sockets: 3, OpenPerSec: 1},
+	}}
+	why := p.fitRound(&rp)
+	if rp.Sides[0].Sockets != 3 || rp.Sides[0].FreshSockets() != 0 || rp.Sides[1].Sockets != 2 ||
+		why != [2]protocol.SocketLimit{protocol.SocketLimitIndex | protocol.SocketLimitBudget, protocol.SocketLimitBudget} {
+		t.Fatalf("sockets %v, reasons %v", rp.Sides, why)
+	}
+}

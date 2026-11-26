@@ -14,7 +14,10 @@ import (
 func ExampleWatch() {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	hostaddr.Watch(ctx, 0, func(now []hostaddr.Addr) {
+	err := hostaddr.Watch(ctx, 0, func(now []hostaddr.Addr) {
 		fmt.Println("network changed:", len(now), "usable addresses")
 	})
+	if err != nil {
+		fmt.Println(err)
+	}
 }

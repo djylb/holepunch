@@ -3,7 +3,10 @@ package coord
 import (
 	"encoding/json"
 	"errors"
+	"net"
 	"net/netip"
+
+	"github.com/djylb/holepunch/internal/controlwire"
 	"strings"
 	"testing"
 
@@ -196,7 +199,7 @@ func TestInjectBounds(t *testing.T) {
 	p := r.pair(SessionOptions{})
 	p.punching()
 	p.s.mu.Lock()
-	p.s.st.adm.pair.Unverified = nil // as with a registry: a window needs a verified family
+	verifyResponder(&p.s.st.adm)
 	p.s.mu.Unlock()
 	bad := protocol.Assist{Family: protocol.FamilyUDP4, Targets: []netip.AddrPort{pubR}, Meta: map[string]string{"": "x"}}
 	if err := p.s.Inject(protocol.RoleInitiator, bad); !invalidArgument(err) {
@@ -242,7 +245,7 @@ func TestSandwichEvents(t *testing.T) {
 	p.punching()
 	p.s.mu.Lock()
 	p.s.st.rounds.cur.sandwich[1][0] = true // the responder runs the sandwich probe in IPv4
-	p.s.st.adm.pair.Unverified = nil        // as with a registry: a window needs a verified family
+	verifyResponder(&p.s.st.adm)
 	p.s.mu.Unlock()
 	ip := pubR.Addr()
 	ev := func(role protocol.Role, round, phase uint8, port uint16) nat.SandwichEvent {
@@ -275,7 +278,7 @@ func TestSandwichPerFamily(t *testing.T) {
 	p.punching()
 	p.s.mu.Lock()
 	p.s.st.rounds.cur.sandwich[1] = [2]bool{true, true}
-	p.s.st.adm.pair.Unverified = nil
+	verifyResponder(&p.s.st.adm)
 	p.s.mu.Unlock()
 	v4, v6 := pubR.Addr(), netip.MustParseAddr("2001:db8::77")
 	for _, e := range []struct {
@@ -350,7 +353,7 @@ func TestSandwichAdjacent(t *testing.T) {
 	p.punching()
 	p.s.mu.Lock()
 	p.s.st.rounds.cur.sandwich[1][0] = true
-	p.s.st.adm.pair.Unverified = nil
+	verifyResponder(&p.s.st.adm)
 	p.s.mu.Unlock()
 	for phase, port := range map[uint8]uint16{nat.SandwichBefore: 500, nat.SandwichAfter: 501} {
 		p.s.onSandwich(nat.SandwichEvent{Role: protocol.RoleResponder, Round: 1, Phase: phase,
@@ -427,5 +430,44 @@ func TestDriftVerification(t *testing.T) {
 	}
 	if !st.adm.knownIP(0, u4, moved.Addr()) || st.adm.knownIP(0, u4, cgn.Addr()) {
 		t.Fatalf("verified %v", st.adm.verified[0][u4])
+	}
+}
+
+// verifyResponder gives the simulated responder a cookie-verified mapping.
+func verifyResponder(ad *admission) {
+	ad.pair.Unverified = nil
+	ad.verified[1][protocol.FamilyUDP4] = []netip.Addr{pubR.Addr()}
+}
+
+func TestFailedAssistPreservesDestinationQuota(t *testing.T) {
+	r := newRig(t, func(c *Config) { c.Limits.DestinationPacketsPerMinute = protocol.PushPackets })
+	left, right := net.Pipe()
+	defer func() { _ = right.Close() }()
+	conn, err := controlwire.NewConn(left, controlwire.ConnOptions{Side: controlwire.SideServer})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s := r.session(SessionOptions{})
+	a := protocol.Assist{Family: protocol.FamilyUDP4, Source: protocol.TargetsInject, Targets: []netip.AddrPort{pubR}}
+	// Simulate a link whose writer has stopped before the session sees its loss.
+	s.mu.Lock()
+	old := s.st.state
+	s.st.state = StatePunching
+	s.st.rounds.round = 1
+	s.st.links[0] = &link{conn: conn}
+	s.st.adm.verified[1] = map[protocol.Family][]netip.Addr{protocol.FamilyUDP4: {pubR.Addr()}}
+	err = s.sendTargetsLocked(0, a, 0)
+	s.st.links[0] = nil
+	s.st.state = old
+	s.mu.Unlock()
+	if !errors.Is(err, ErrBusy) || !strings.Contains(err.Error(), "link") {
+		t.Fatalf("assist error %v", err)
+	}
+	other := r.session(SessionOptions{})
+	if !other.c.limiter.grantDestinations(r.clk.Now(), map[netip.Addr]struct{}{pubR.Addr(): {}}, protocol.PushPackets) {
+		t.Fatal("failed enqueue consumed the next session's grant")
 	}
 }

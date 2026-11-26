@@ -99,7 +99,7 @@ func TestPortMapperWithoutGateway(t *testing.T) {
 	pr := runPair(t, w, [2]*nattest.NATConfig{prc(), prc()}, ps, func(i int, o *Options) {
 		m := portmapper.New(portmapper.Config{
 			Network: o.Network,
-			Gateway: func(context.Context) (netip.Addr, error) {
+			Gateway: func(context.Context, netip.Addr) (netip.Addr, error) {
 				return netip.Addr{}, &fs.PathError{Op: "open", Path: "/proc/net/route", Err: fs.ErrPermission}
 			},
 		})

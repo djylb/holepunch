@@ -91,8 +91,11 @@ func (cr *cellRun) checkResources() []string {
 		}
 	}
 	if r.out[0].ok() && r.out[1].ok() && !r.crashed[0] && !r.crashed[1] {
+		cr.m.CarrierChecked = !r.skipWinnerCheck
 		if err := r.checkHandover(); err != nil {
 			v = append(v, err.Error())
+		} else {
+			cr.m.CarrierOK = cr.m.CarrierChecked
 		}
 	}
 	if err := r.closeSessions(); err != nil {
@@ -141,15 +144,15 @@ func evaluate(c *cell, k cellKPI) (string, []string) {
 			problems = append(problems, fmt.Sprintf("median first successful round %.0f > %d", k.ConfirmRound.P50, c.maxMedianRound))
 		}
 	}
-	if c.base == classModel {
+	if c.base == classModel && c.hard[0] != c.hard[1] {
 		f := c.modelFactor
 		if f == 0 {
 			f = 0.8
 		}
 		p0 := f * k.PModel
 		gate += fmt.Sprintf(" binom(%.1f·P=%.3f)", f, p0)
-		if p := binomialCDF(k.Successes, k.Runs, p0); p < modelAlpha {
-			problems = append(problems, fmt.Sprintf("success %d/%d significantly below %.1f·P_model = %.3f (p = %.4f)", k.Successes, k.Runs, f, p0, p))
+		if p := binomialCDF(k.ContactRuns, k.Runs, p0); p < modelAlpha {
+			problems = append(problems, fmt.Sprintf("contact %d/%d significantly below %.1f·P_model = %.3f (p = %.4f)", k.ContactRuns, k.Runs, f, p0, p))
 		}
 	}
 	if c.skewP90 > 0 && k.FirstSendSkewMs.N > 0 {

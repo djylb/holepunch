@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/djylb/holepunch/internal/nat"
+	"github.com/djylb/holepunch/internal/ratelimit"
 	"github.com/djylb/holepunch/protocol"
 )
 
@@ -26,20 +27,20 @@ func BenchmarkSourceLimiter(b *testing.B) {
 		b.Run(fmt.Sprint("new/n=", n), func(b *testing.B) {
 			b.ReportAllocs()
 			for range b.N {
-				runtime.KeepAlive(newSourceLimiter(Rate{PerSec: 1e9, Burst: 1e9}, n)) // keeps it on the heap
+				runtime.KeepAlive(ratelimit.NewPrefixes(Rate{PerSec: 1e9, Burst: 1e9}, n)) // keeps it on the heap
 			}
 		})
 		b.Run(fmt.Sprint("allow/n=", n), func(b *testing.B) {
-			l := newSourceLimiter(Rate{PerSec: 1e9, Burst: 1e9}, n)
+			l := ratelimit.NewPrefixes(Rate{PerSec: 1e9, Burst: 1e9}, n)
 			addrs := make([]netip.Addr, n)
 			for i := range addrs {
 				addrs[i] = addrN(i)
-				l.allow(addrs[i], 0)
+				l.Allow(addrs[i], 0)
 			}
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := range b.N {
-				l.allow(addrs[i%n], int64(i))
+				l.Allow(addrs[i%n], int64(i))
 			}
 		})
 	}

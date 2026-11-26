@@ -48,8 +48,8 @@ type Conn struct {
 // QUIC returns the QUIC connection, for streams and datagrams.
 func (c *Conn) QUIC() *quic.Conn { return c.qc }
 
-// Path returns the path the pipe runs on.
-func (c *Conn) Path() holepunch.Path { return c.path }
+// Path returns a snapshot of the path the pipe runs on.
+func (c *Conn) Path() holepunch.Path { return c.path.Clone() }
 
 // Done returns a channel that is closed when the pipe dies, for whatever
 // reason (Err).
@@ -88,6 +88,8 @@ func classify(cause error) error {
 		ae *quic.ApplicationError
 		te *quic.TransportError
 		it *quic.IdleTimeoutError
+		ht *quic.HandshakeTimeoutError
+		vn *quic.VersionNegotiationError
 		sr *quic.StatelessResetError
 	)
 	switch {
@@ -99,6 +101,8 @@ func classify(cause error) error {
 		return fmt.Errorf("%w: %w", ErrClosed, cause)
 	case errors.As(cause, &ae), errors.As(cause, &te) && te.Remote, errors.As(cause, &sr):
 		return fmt.Errorf("%w: %w", ErrPeerClosed, cause)
+	case errors.As(cause, &ht), errors.As(cause, &vn):
+		return cause
 	case te == nil && errors.Is(cause, net.ErrClosed): // quic-go's own errors match net.ErrClosed too
 		return fmt.Errorf("%w: %w", ErrClosed, cause)
 	default:

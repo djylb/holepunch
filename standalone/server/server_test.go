@@ -320,7 +320,7 @@ func TestHeartbeats(t *testing.T) {
 		c.Heartbeat = time.Second
 		c.OnTransport = func(rep TransportReport) {
 			reports <- rep
-			if !rep.OK {
+			if rep.State == proto.TransportFailed {
 				panic("report boom")
 			}
 		}
@@ -331,12 +331,12 @@ func TestHeartbeats(t *testing.T) {
 	}
 	send(t, hl, &proto.Heartbeat{})
 	expect[*proto.Heartbeat](t, hl)
-	send(t, hl, &proto.Transport{SessionID: "s1", OK: true, Detail: "quic"})
+	send(t, hl, &proto.Transport{SessionID: "s1", State: proto.TransportAuthenticated, Detail: "quic"})
 	// The link's last frame is sent after start: the server cannot drop the
 	// link before three intervals have passed since.
 	start := time.Now()
-	send(t, hl, &proto.Transport{SessionID: "s2"})
-	for _, want := range []TransportReport{{"office", "s1", true, "quic"}, {"office", "s2", false, ""}} {
+	send(t, hl, &proto.Transport{SessionID: "s2", State: proto.TransportFailed})
+	for _, want := range []TransportReport{{"office", "s1", proto.TransportAuthenticated, "quic"}, {"office", "s2", proto.TransportFailed, ""}} {
 		select {
 		case got := <-reports:
 			if got != want {

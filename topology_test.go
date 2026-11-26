@@ -27,6 +27,7 @@ func TestDualStackUnverifiedV6(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)
 	ps := &pairScript{w: w, timeouts: testTimeouts()}
+	ps.mutateStart = func(_ int, s *protocol.PunchStart) { s.Probe.Siblings = 1 }
 	ps.pair = func(p *protocol.PairFacts, views *[2]protocol.PeerView, reports [2]protocol.ProbeReport) {
 		p.SharedFamilies = []protocol.Family{protocol.FamilyUDP6, protocol.FamilyUDP4}
 		p.Unverified = map[protocol.Family]bool{protocol.FamilyUDP6: true}
@@ -56,8 +57,10 @@ func TestDualStackUnverifiedV6(t *testing.T) {
 				{Family: protocol.FamilyUDP4, Role: protocol.SideReplyOnly, Sockets: 1, Stages: []protocol.Stage{{Kind: protocol.StageReplyOnly}}},
 			}}
 	}
-	hosts := [2]*nattest.Host{w.n.PublicHost(), w.n.PublicHost()}
-	pr := runPairHosts(t, w, hosts, ps, nil)
+	// Each host has a second IPv4 interface competing for its second socket.
+	addresses := []netip.Addr{netip.IPv4Unspecified(), netip.IPv6Unspecified(), netip.IPv4Unspecified()}
+	hosts := [2]*nattest.Host{w.n.PublicHost(addresses...), w.n.PublicHost(addresses...)}
+	pr := runPairHosts(t, w, hosts, ps, func(_ int, o *Options) { o.Policy = &protocol.Policy{Budget: protocol.Budget{MaxSockets: 2}} })
 	defer pr.closeAll()
 	wantSuccess(t, pr)
 	for i, r := range pr.res {

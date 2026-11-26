@@ -49,7 +49,8 @@ type ProbeSpec struct {
 	SecondSocket bool             `json:"second_socket"`         // probe a second socket when APDM is suspected
 	Siblings     uint8            `json:"siblings"`              // sibling interfaces to probe, clamped to 2
 	// Warm asks for an early probe_report as soon as the primary socket of
-	// every probed family has an answer: the server may plan on it and the
+	// one family has an answer, extended as the other family answers. The
+	// server may plan on it and the
 	// NAT traits it remembers of this client, while probing goes on to the
 	// final report.
 	Warm bool `json:"warm,omitempty"`
@@ -392,26 +393,46 @@ type FamilyReady struct {
 	PortMap  *PortMapReport `json:"port_map,omitempty"` // port mapping finished after probe_report
 }
 
+// SocketLimit identifies the resources that reduced a family socket request.
+type SocketLimit uint8
+
+// Socket limits may apply together.
+const (
+	SocketLimitClass  SocketLimit = 1 << iota // per-round class or protocol ceiling
+	SocketLimitBudget                         // session socket budget or remaining slots
+	SocketLimitIndex                          // remaining wire indexes in the family
+)
+
 // FamilyOutcome is one family of round_result.
 type FamilyOutcome struct {
-	Remap         *Remap           `json:"remap,omitempty"` // the primary socket's new mapping, re-observed this round
-	Family        Family           `json:"family"`
-	SeenFrom      []netip.AddrPort `json:"seen_from,omitempty"` // peer sources seen this round, <= 4
-	Sent          uint32           `json:"sent"`
-	Recv          uint32           `json:"recv"`
-	DistinctPorts uint16           `json:"distinct_ports"`
-	ICMPUnreach   uint16           `json:"icmp_unreach,omitempty"`
-	BindFailed    uint16           `json:"bind_failed,omitempty"`
-	Rejected      uint16           `json:"rejected,omitempty"` // targets admission refused this round
-	Hit           bool             `json:"hit"`                // a peer success was received
-	PeerSeenUs    bool             `json:"peer_seen_us"`       // a peer_seen about us arrived this round
-	BudgetHit     bool             `json:"budget_hit,omitempty"`
-	Drift         bool             `json:"drift,omitempty"`
+	SocketLimit     SocketLimit      `json:"socket_limit,omitempty"`
+	DistinctTargets uint16           `json:"distinct_targets,omitempty"` // distinct destination address/port pairs written this round
+	NewDestinations uint16           `json:"new_destinations,omitempty"` // first successful writes to public socket/destination pairs
+	Reserved        uint32           `json:"reserved,omitempty"`         // initiated packets charged against the round
+	Attempted       uint32           `json:"attempted,omitempty"`        // initiated datagram writes attempted
+	FirstWriteMs    uint32           `json:"first_write_ms,omitempty"`   // go read to first successful initiated write; meaningful with Sent > 0
+	SocketsUsed     uint16           `json:"sockets_used,omitempty"`     // sockets available for stages, including fresh and paced binds
+	Remap           *Remap           `json:"remap,omitempty"`            // the primary socket's new mapping, re-observed this round
+	Family          Family           `json:"family"`
+	SeenFrom        []netip.AddrPort `json:"seen_from,omitempty"` // peer sources seen this round, <= 4
+	Sent            uint32           `json:"sent"`
+	Recv            uint32           `json:"recv"`
+	DistinctPorts   uint16           `json:"distinct_ports"`
+	ICMPUnreach     uint16           `json:"icmp_unreach,omitempty"`
+	BindFailed      uint16           `json:"bind_failed,omitempty"`
+	Rejected        uint16           `json:"rejected,omitempty"` // targets admission refused this round
+	Hit             bool             `json:"hit"`                // a peer success was received
+	PeerSeenUs      bool             `json:"peer_seen_us"`       // a peer_seen about us arrived this round
+	BudgetHit       bool             `json:"budget_hit,omitempty"`
+	Drift           bool             `json:"drift,omitempty"`
 	// Halted: the side stopped initiating in this family for the rest of
 	// the round on a spike of write or bind failures, as the slow birthday
 	// of a Background session does.
 	Halted bool `json:"halted,omitempty"`
 }
+
+// Contact reports whether this side received an authenticated peer packet.
+func (f FamilyOutcome) Contact() bool { return f.Hit || len(f.SeenFrom) > 0 }
 
 // Remap is a new mapping of a family's primary socket that the client
 // re-observed in a round without contact: observer

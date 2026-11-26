@@ -31,29 +31,39 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+
+	fmtkpi "github.com/djylb/holepunch/e2e/internal/kpi"
 )
 
 // kpi is the subset of a cell's kpi.json that the summaries use.
 type kpi struct {
-	Cell        string         `json:"cell"`
-	Group       string         `json:"group"`
-	Class       string         `json:"class"`
-	Ablation    string         `json:"ablation"`
-	Runs        int            `json:"runs"`
-	Successes   int            `json:"successes"`
-	SuccessRate float64        `json:"success_rate"`
-	ConfirmMs   quantiles      `json:"confirm_ms"`
-	Packets     quantiles      `json:"packets_per_side"`
-	Rounds      quantiles      `json:"rounds"`
-	Skew        quantiles      `json:"first_send_skew_ms"`
-	Failures    map[string]int `json:"failure_codes"`
-	Gate        string         `json:"gate"`
-	Pass        bool           `json:"pass"`
-	Problems    []string       `json:"problems"`
+	RoundCosts         map[string]fmtkpi.RoundCost `json:"round_costs"`
+	CarrierChecks      int                         `json:"carrier_checks"`
+	CarrierSuccesses   int                         `json:"carrier_successes"`
+	CarrierRate95      *[2]float64                 `json:"carrier_check_rate_95ci"`
+	ContactRuns        int                         `json:"contact_runs"`
+	SuccessRate95      *[2]float64                 `json:"success_rate_95ci"`
+	PeakSocketsPerSide uint64                      `json:"peak_sockets_per_side"`
+	Cell               string                      `json:"cell"`
+	Group              string                      `json:"group"`
+	Class              string                      `json:"class"`
+	Ablation           string                      `json:"ablation"`
+	Runs               int                         `json:"runs"`
+	Successes          int                         `json:"successes"`
+	SuccessRate        float64                     `json:"success_rate"`
+	ConfirmMs          quantiles                   `json:"confirm_ms"`
+	Packets            quantiles                   `json:"packets_per_side"`
+	Rounds             quantiles                   `json:"rounds"`
+	Skew               quantiles                   `json:"first_send_skew_ms"`
+	Failures           map[string]int              `json:"failure_codes"`
+	Gate               string                      `json:"gate"`
+	Pass               bool                        `json:"pass"`
+	Problems           []string                    `json:"problems"`
 	// The escalation sequences (TestBackgroundEscalation); EventualDirectRate
 	// is nil for a matrix cell.
 	EventualDirectRate *float64 `json:"eventual_direct_rate"`
@@ -264,15 +274,22 @@ type agg struct {
 	sum     float64
 }
 
+func percentInterval(bounds *[2]float64) string {
+	if bounds == nil {
+		return "—"
+	}
+	return fmt.Sprintf("%.1f–%.1f%%", 100*bounds[0], 100*bounds[1])
+}
+
 // render writes the Markdown summary; write errors are left to the caller's
 // writer (a bufio.Writer keeps the first).
 func render(w io.Writer, cells []kpi, base map[string]baselineCell) {
 	p := func(format string, args ...any) { _, _ = fmt.Fprintf(w, format, args...) }
-	p("# e2e KPI summary\n\n## Cells\n\n| cell | class | runs | success | confirm p50/p95 ms | packets/side p50/max | rounds max | skew p90 ms | failures | gate | pass |")
+	p("# e2e KPI summary\n\n## Cells\n\n| cell | class | runs | handovers | 95%% interval | contact runs | carrier successes/checks | peak sockets/side | confirm p50/p95 ms | packets/side p50/max | rounds max | skew p90 ms | failures | gate | pass |")
 	if base != nil {
 		p(" Δ success vs baseline |")
 	}
-	p("\n|---|---|---:|---:|---|---|---:|---:|---|---|---|")
+	p("\n|---|---|---:|---:|---|---:|---:|---:|---|---|---:|---:|---|---|---|")
 	if base != nil {
 		p("---:|")
 	}
@@ -288,7 +305,11 @@ func render(w io.Writer, cells []kpi, base map[string]baselineCell) {
 		if !k.Pass {
 			pass = "**no**"
 		}
-		p("| %s | %s | %d | %d/%d | %.0f/%.0f | %.0f/%.0f | %.0f | %.0f | %s | %s | %s |", key(k), k.Class, k.Runs, k.Successes, k.Runs,
+		carrier := fmt.Sprintf("%d/%d", k.CarrierSuccesses, k.CarrierChecks)
+		if k.CarrierRate95 != nil {
+			carrier += " (" + percentInterval(k.CarrierRate95) + ")"
+		}
+		p("| %s | %s | %d | %d/%d | %s | %d | %s | %d | %.0f/%.0f | %.0f/%.0f | %.0f | %.0f | %s | %s | %s |", key(k), k.Class, k.Runs, k.Successes, k.Runs, percentInterval(k.SuccessRate95), k.ContactRuns, carrier, k.PeakSocketsPerSide,
 			k.ConfirmMs.P50, k.ConfirmMs.P95, k.Packets.P50, k.Packets.Max, k.Rounds.Max, k.Skew.P90, strings.Join(fails, " "), k.Gate, pass)
 		if base != nil {
 			if b, ok := base[key(k)]; ok {
@@ -309,6 +330,22 @@ func render(w io.Writer, cells []kpi, base map[string]baselineCell) {
 		groups[g].sum += k.SuccessRate
 		if k.Pass {
 			groups[g].pass++
+		}
+	}
+	printed := false
+	for _, k := range cells {
+		if len(k.RoundCosts) == 0 {
+			continue
+		}
+		if !printed {
+			p("\n## Round cost and primary-path verification\n\n")
+			p("| cell | round/variant | reached | reported UDP writes | max round sockets/side | sessions confirmed in this round with verified primary-path data exchange |\n")
+			p("|---|---|---:|---:|---:|---:|\n")
+			printed = true
+		}
+		for _, r := range slices.Sorted(maps.Keys(k.RoundCosts)) {
+			v := k.RoundCosts[r]
+			p("| %s | %s | %d | %d | %d | %d |\n", key(k), r, v.Reached, v.ReportedWrites, v.MaxSockets, v.CarrierSuccesses)
 		}
 	}
 	p("\n## Groups\n\n| group | cells | passed | mean success |\n|---|---:|---:|---:|\n")

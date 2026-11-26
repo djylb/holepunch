@@ -4,6 +4,7 @@ import (
 	"context"
 	crand "crypto/rand"
 	"errors"
+	"io"
 	"math"
 	"math/rand/v2"
 	"net"
@@ -15,6 +16,7 @@ import (
 	"github.com/djylb/holepunch/internal/life"
 	"github.com/djylb/holepunch/internal/nat"
 	"github.com/djylb/holepunch/internal/netaddr"
+	"github.com/djylb/holepunch/internal/ratelimit"
 	"github.com/djylb/holepunch/internal/udpwire"
 	"github.com/djylb/holepunch/protocol"
 	"github.com/djylb/holepunch/udpsock"
@@ -52,7 +54,6 @@ type reader struct {
 	soob  [udpsock.ControlSize]byte // the source of a reply
 	plain [udpwire.MaxPlaintext + udpwire.TagSize]byte
 	wbuf  [udpwire.PeerOuterSize + udpwire.MaxPlaintext + udpwire.TagSize]byte
-	obuf  [udpwire.MaxWrapped]byte // a reply in the opener form
 }
 
 func newReader(s *Server, l *listener, st *readerStats) *reader {
@@ -76,6 +77,9 @@ func (rd *reader) loop(ctx context.Context) {
 	failures := 0
 	for {
 		n, src, dst, err := rd.read()
+		if n < 0 || n > len(rd.buf) {
+			n, err = 0, io.ErrUnexpectedEOF
+		}
 		if err != nil {
 			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) || rd.l.dead.Load() {
 				return
@@ -121,6 +125,9 @@ func (rd *reader) read() (n int, src netip.AddrPort, dst netip.Addr, err error) 
 	}
 	n, oobn, _, src, err := rd.l.msg.ReadMsgUDPAddrPort(rd.buf[:], rd.oob[:])
 	if err == nil {
+		if oobn < 0 || oobn > len(rd.oob) {
+			return 0, src, dst, io.ErrUnexpectedEOF
+		}
 		dst, _ = udpsock.DstAddr(rd.oob[:oobn])
 	}
 	return n, src, dst, err
@@ -142,11 +149,7 @@ func pause(ctx context.Context, d time.Duration) bool {
 // opener form unwrapped, precheck, source rate, route unmasking and
 // lookup (an unknown route is never decrypted), AEAD, role and observer,
 // session rate, lifetime budget and replay, the slot, then replies to the
-// source only, never more bytes than received. A probe that came as an
-// opener opened a new flow of the client's, so the replies leave as
-// openers too — the ack on the reverse of that flow, an extra or alt
-// reply from a socket that has not sent to this client before — without
-// any per-flow state on the server.
+// source only, never more bytes than received.
 func (rd *reader) process(pkt []byte, src netip.AddrPort, dst netip.Addr) {
 	st, l := rd.st, rd.l
 	st.packetsIn.Add(1)
@@ -159,7 +162,6 @@ func (rd *reader) process(pkt []byte, src netip.AddrPort, dst netip.Addr) {
 		st.foreign.Add(1) // no address a reply could go to
 		return
 	}
-	size := len(pkt)
 	wrapped := udpwire.Wrapped(pkt)
 	if wrapped {
 		inner, e := udpwire.Unwrap(pkt)
@@ -186,7 +188,7 @@ func (rd *reader) process(pkt []byte, src netip.AddrPort, dst netip.Addr) {
 	reg := rd.s.reg
 	now := reg.now()
 	mono := reg.mono(now)
-	if !rd.s.src.allow(src.Addr(), mono) {
+	if !rd.s.src.Allow(src.Addr(), mono) {
 		st.rateSrc.Add(1)
 		return
 	}
@@ -217,7 +219,7 @@ func (rd *reader) process(pkt []byte, src netip.AddrPort, dst netip.Addr) {
 		st.badObserver.Add(1)
 		return
 	}
-	plan, verdict := rd.admit(e, h, src, now, mono, size, wrapped)
+	plan, verdict := rd.admit(e, h, src, now, mono, len(pkt))
 	if verdict != nil {
 		verdict.Add(1)
 		return
@@ -247,15 +249,14 @@ type replyPlan struct {
 	cookie             uint32
 	sendExtra, sendAlt bool
 	quota              bool
-	wrap               bool // every reply leaves as an opener
 }
 
 // admit applies the (session, role) limits to an authentic probe whose
-// datagram was size bytes — an opener when wrapped — and, when it is
+// sealed probe was size bytes and, when it is
 // accepted, records it in its slot and plans the replies. It returns the
 // counter of the limit that refused the probe, or nil. Sealing and sending
 // happen after the role lock is released.
-func (rd *reader) admit(e *entry, h *udpwire.Header, src netip.AddrPort, now time.Time, mono int64, size int, wrapped bool) (replyPlan, *atomic.Uint64) {
+func (rd *reader) admit(e *entry, h *udpwire.Header, src netip.AddrPort, now time.Time, mono int64, size int) (replyPlan, *atomic.Uint64) {
 	st, l, cfg := rd.st, rd.l, &rd.s.reg.cfg
 	ms := uint32(min(max(now.Sub(e.created)/time.Millisecond, 0), math.MaxUint32))
 	altPool := rd.s.altPools[l.fam.Index()]
@@ -265,7 +266,7 @@ func (rd *reader) admit(e *entry, h *udpwire.Header, src netip.AddrPort, now tim
 	switch {
 	case rs.unannounced(uint8(h.Aux)):
 		return replyPlan{}, &st.badObserver
-	case !gcra(&rs.tat, mono, cfg.SessionRate):
+	case !ratelimit.Allow(&rs.tat, mono, cfg.SessionRate):
 		return replyPlan{}, &st.rateSession
 	case rs.accepted >= cfg.ProbeBudgetPerRole:
 		return replyPlan{}, &st.budget
@@ -277,8 +278,7 @@ func (rd *reader) admit(e *entry, h *udpwire.Header, src netip.AddrPort, now tim
 	wantExtra := h.FA && !rd.s.cfg.NoExtraReply && rs.extraLeft > 0 && l.pool.usable()
 	wantAlt := h.FB && !l.alt && altPool.usable() && rs.altLeft > 0
 	var p replyPlan
-	p.wrap = wrapped
-	p.ackLen, p.secLen = udpwire.ReplyLengths(size, wantExtra || wantAlt, wrapped, rd.rng)
+	p.ackLen, p.secLen = udpwire.ReplyLengths(size, wantExtra || wantAlt, rd.rng)
 	p.sendExtra, p.sendAlt = wantExtra && p.secLen > 0, wantAlt && p.secLen > 0
 	if p.sendExtra {
 		rs.extraLeft--
@@ -333,9 +333,6 @@ func (rd *reader) reply(e *entry, h *udpwire.Header, src netip.AddrPort, dst net
 		st.writeErrs.Add(1)
 		return
 	}
-	if p.wrap {
-		ack = e.codec.Wrap(rd.obuf[:0], ack)
-	}
 	if _, err := rd.write(l.conn, l.msg, ack, from, src); err != nil {
 		st.writeErrs.Add(1)
 	} else {
@@ -356,9 +353,6 @@ func (rd *reader) reply(e *entry, h *udpwire.Header, src netip.AddrPort, dst net
 	if err != nil {
 		st.writeErrs.Add(1)
 		return
-	}
-	if p.wrap {
-		x = e.codec.Wrap(rd.obuf[:0], x)
 	}
 	if p.sendAlt {
 		xmsg = nil // the alt socket is bound to its own address

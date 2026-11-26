@@ -9,6 +9,7 @@ import (
 	"github.com/djylb/holepunch/internal/candidate"
 	"github.com/djylb/holepunch/internal/faultinject"
 	"github.com/djylb/holepunch/internal/netaddr"
+	"github.com/djylb/holepunch/internal/plan"
 	"github.com/djylb/holepunch/internal/udpwire"
 	"github.com/djylb/holepunch/protocol"
 )
@@ -89,7 +90,7 @@ const maxRoundTargetsPerAssist = 16
 // assist and in later plans. rejected counts the targets and window ports
 // admission refused.
 func (rt *runtime) peerTargets(a protocol.Assist) (out []extraTarget, rejected int) {
-	w := rt.fam(a.Family).worker
+	w := rt.fam(a.Family).worker.Load()
 	if w == nil {
 		return nil, 0
 	}
@@ -154,6 +155,9 @@ func (rt *runtime) followUp(fam protocol.Family, sockID uint8, target netip.Addr
 		var meter *roundMeter
 		for _, fr := range run.fams {
 			if fr.w.fam == fam {
+				if _, ok := plan.DestinationIPs(fr.side.Stages)[target.Addr()]; !ok {
+					return
+				}
 				meter = fr.meter
 			}
 		}

@@ -52,24 +52,26 @@ func (rt *runtime) prepare(sum stamped[protocol.ProbeSummary]) error {
 	}
 	for _, f := range s.Pair.SharedFamilies {
 		fs := rt.fam(f)
-		if fs.primary == nil || !fs.probed && !s.Pair.Unverified[f] {
+		fs.mu.Lock()
+		probed := fs.probed
+		fs.mu.Unlock()
+		if fs.primary == nil || !probed && !s.Pair.Unverified[f] {
 			continue
 		}
-		fs.worker = newWorker(rt, fs, &s)
-		rt.workers = append(rt.workers, fs.worker)
+		rt.installWorker(fs, &s)
 	}
 	if len(rt.workers) == 0 {
 		return fail(protocol.ReasonNoCommonFamily, "", nil)
 	}
 
-	r1, changed := rt.clampRound(s.Plan.Round1)
+	r1, changed, _ := rt.clampRound(s.Plan.Round1)
 	clamped = clamped || changed
 	rt.pg = life.New(rt.g.Context())
 	rt.startPunching()
 
 	var fams []protocol.FamilyReady
 	for _, side := range r1.Sides {
-		w := rt.fam(side.Family).worker
+		w := rt.fam(side.Family).worker.Load()
 		if w == nil {
 			continue
 		}
@@ -104,6 +106,14 @@ func (rt *runtime) prepare(sum stamped[protocol.ProbeSummary]) error {
 	rt.phases.advance(protocol.PhaseReady, stageReadySent, rt.readyAt)
 	rt.progress(progressEvent{stage: stageReadySent, status: protocol.StatusInfo})
 	return nil
+}
+
+// installWorker publishes the family's immutable admission view to the socket
+// readers. Only the orchestrator installs workers and iterates rt.workers.
+func (rt *runtime) installWorker(fs *famState, s *protocol.ProbeSummary) {
+	w := newWorker(rt, fs, s)
+	fs.worker.Store(w)
+	rt.workers = append(rt.workers, w)
 }
 
 // countRejected counts the targets of a side that admission refuses.

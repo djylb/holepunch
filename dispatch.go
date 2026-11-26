@@ -34,46 +34,55 @@ func (s *seqWindow) accept(seq uint32) bool {
 	return s.w.Accept(seq)
 }
 
+// peerPayload locates the bounded peer ciphertext in either wire format.
+func peerPayload(pkt []byte) ([]byte, udpwire.DecodeError) {
+	if udpwire.Wrapped(pkt) {
+		inner, d := udpwire.Unwrap(pkt)
+		if d != udpwire.OK {
+			return nil, udpwire.Precheck(pkt, udpwire.MinPeerPacket)
+		}
+		pkt = inner
+	}
+	return pkt, udpwire.Precheck(pkt, udpwire.MinPeerPacket)
+}
+
 // dispatch handles one datagram of socket s: a
 // datagram in the STUN range is an opener, whose packet goes on, or
 // a STUN server's answer for the prober; then length and first byte, the
 // pre-AEAD rate limit, AEAD, role, replay, and the per-type handling. Failed
 // packets are counted and never answered.
-func (rt *runtime) dispatch(s *udpSock, pkt []byte, from netip.AddrPort) {
+func (rt *runtime) dispatch(s *udpSock, pkt []byte, from netip.AddrPort, opened *openedPacket) {
 	fs := rt.fam(s.fam)
 	fs.cnt.rx.Add(1)
 	at := rt.clk.Now()
 	pr := fs.prober.Load()
-	if udpwire.Wrapped(pkt) {
-		inner, d := udpwire.Unwrap(pkt)
-		switch {
-		case d == udpwire.OK:
-			pkt = inner
-		case probe.IsSTUN(pkt):
-			if pr != nil {
-				pr.DeliverSTUN(s.id, from, pkt, at)
+	if opened == nil {
+		inner, d := peerPayload(pkt)
+		if d != udpwire.OK {
+			if probe.IsSTUN(pkt) {
+				if pr != nil {
+					pr.DeliverSTUN(s.id, from, pkt, at)
+				}
+				return
 			}
-			return
-		default:
-			rt.undecoded(s, from, at, udpwire.Precheck(pkt, udpwire.MinPeerPacket))
+			rt.undecoded(s, from, at, d)
 			return
 		}
+		// A shared socket only decrypts on its physical reader. A packet
+		// aimed at an already handed-over address may have skipped classification.
+		if _, shared := s.conn.(*sharedConn); shared || !s.preRateAllow(at) {
+			fs.cnt.drop(dropRate)
+			return
+		}
+		opened = &openedPacket{}
+		opened.err = rt.codec.Open(inner, nil, &opened.h, &opened.t)
 	}
-	if d := udpwire.Precheck(pkt, udpwire.MinPeerPacket); d != udpwire.OK {
-		rt.undecoded(s, from, at, d)
+	if opened.err != udpwire.OK {
+		rt.undecoded(s, from, at, opened.err)
 		return
 	}
-	if !s.preRateAllow(at) {
-		fs.cnt.drop(dropRate)
-		return
-	}
-	var h udpwire.Header
-	var t udpwire.TLVs
-	if d := rt.codec.Open(pkt, nil, &h, &t); d != udpwire.OK {
-		rt.undecoded(s, from, at, d)
-		return
-	}
-	if d := rt.codec.CheckRole(&h); d != udpwire.OK {
+	h, t := &opened.h, &opened.t
+	if d := rt.codec.CheckRole(h); d != udpwire.OK {
 		if k, ok := dropOf(d); ok {
 			fs.cnt.drop(k)
 		}
@@ -85,22 +94,22 @@ func (rt *runtime) dispatch(s *udpSock, pkt []byte, from netip.AddrPort) {
 			fs.cnt.drop(dropReplay)
 			return
 		}
-		if rt.reobserved(s, from, &h, &t) {
+		if rt.reobserved(s, from, h, t) {
 			return
 		}
 		if pr != nil {
-			pr.Deliver(s.id, from, &h, &t, at)
+			pr.Deliver(s.id, from, h, t, at)
 		}
 	case udpwire.THairpin:
 		if pr != nil {
-			pr.Deliver(s.id, from, &h, &t, at)
+			pr.Deliver(s.id, from, h, t, at)
 		}
 	default:
 		if !rt.peerWin.accept(h.Seq) {
 			fs.cnt.drop(dropReplay)
 			return
 		}
-		rt.onPeerPacket(s, from, &h, &t, at)
+		rt.onPeerPacket(s, from, h, t, at)
 	}
 }
 
@@ -128,7 +137,7 @@ func (rt *runtime) undecoded(s *udpSock, from netip.AddrPort, at time.Time, d ud
 		return
 	}
 	if d == udpwire.ErrAuth && !st.isConfirmed() {
-		if w := fs.worker; w != nil && w.verifiedIP(from.Addr()) {
+		if w := fs.worker.Load(); w != nil && w.verifiedIP(from.Addr()) {
 			fs.cnt.tokenMismatch.Add(1)
 		}
 	}
@@ -150,6 +159,10 @@ func (rt *runtime) onPeerPacket(s *udpSock, from netip.AddrPort, h *udpwire.Head
 		return
 	}
 	fs := rt.fam(s.fam)
+	w := fs.worker.Load()
+	if w == nil {
+		return
+	}
 	fs.cnt.verified.Add(1)
 	pa := st.notePeer(s.fam, s.local, from, h.Type == udpwire.TSuccess)
 	if pa.first {
@@ -173,7 +186,7 @@ func (rt *runtime) onPeerPacket(s *udpSock, from netip.AddrPort, h *udpwire.Head
 	switch {
 	case pa.known:
 		ev.ckind = pa.kind
-	case fs.worker != nil && fs.worker.overlay[from.Addr()]:
+	case w.overlay[from.Addr()]:
 		// A peer-reflexive source on the peer's overlay: the path runs
 		// through the tunnel and ranks as one.
 		ev.ckind = candidate.KindOverlay
@@ -219,7 +232,7 @@ func (rt *runtime) rttSample(echoTS uint32) time.Duration {
 // source we saw (OBSERVED).
 func (rt *runtime) replySuccess(s *udpSock, to netip.AddrPort, req *udpwire.Header) {
 	fs := rt.fam(s.fam)
-	if w := fs.worker; w != nil && !w.verified[to.Addr()] {
+	if w := fs.worker.Load(); w != nil && !w.verified[to.Addr()] {
 		fs.cnt.replyUnlisted.Add(1)
 	}
 	h := udpwire.Header{Type: udpwire.TSuccess, Round: req.Round, Cand: req.Cand, EchoSeq: req.Seq, EchoTS: req.TS}
@@ -246,7 +259,7 @@ func (rt *runtime) noteICMP(s *udpSock) {
 // has not been heard 200 ms later, a follow-up of three punches on the
 // exact (socket, target) pair that got through.
 func (rt *runtime) onPeerSeen(a protocol.Assist, at time.Time) {
-	w := rt.fam(a.Family).worker
+	w := rt.fam(a.Family).worker.Load()
 	if w == nil {
 		return
 	}

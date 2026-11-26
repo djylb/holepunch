@@ -398,11 +398,17 @@ func summarize(r any) (s string) {
 // deadline; it is idempotent, and returns the error (or recovered panic)
 // from clearing the deadline.
 func InterruptRead(ctx context.Context, c interface{ SetReadDeadline(t time.Time) error }) (restore func() error) {
+	return Interrupt(ctx, c.SetReadDeadline)
+}
+
+// Interrupt runs setDeadline with a past time when ctx ends. Its restore
+// waits for that call before clearing the same deadline.
+func Interrupt(ctx context.Context, setDeadline func(time.Time) error) (restore func() error) {
 	done := make(chan struct{})
 	stop := context.AfterFunc(ctx, func() {
 		defer close(done)
 		// time.Unix(1, 0) is in the past whatever the wall clock says.
-		_ = Safe("interrupt-read", func() { _ = c.SetReadDeadline(time.Unix(1, 0)) })
+		_ = Safe("interrupt-read", func() { _ = setDeadline(time.Unix(1, 0)) })
 	})
 	var (
 		once sync.Once
@@ -414,7 +420,7 @@ func InterruptRead(ctx context.Context, c interface{ SetReadDeadline(t time.Time
 			if !stop() {
 				<-done
 			}
-			if perr := Safe("restore-read", func() { err = c.SetReadDeadline(time.Time{}) }); perr != nil {
+			if perr := Safe("restore-read", func() { err = setDeadline(time.Time{}) }); perr != nil {
 				err = perr
 			}
 		})

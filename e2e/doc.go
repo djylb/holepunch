@@ -39,9 +39,6 @@
 //     consecutive sessions of one NAT pair.
 //   - TestMultiPath: two confirmed paths handed over on both sides, each
 //     carrying datagrams afterwards.
-//   - TestClassifierOpener: the flow opener behind an outbound protocol
-//     classifier, with it and without it (ablation NoOpener), written to
-//     classifier_report.md.
 //   - TestAblation: the ablation, written to ablation_report.md: the
 //     combination gate, full at least 13 points above Plain over the 15
 //     combinations of profile classes (the 49 ordered IPv4 cells are

@@ -126,7 +126,7 @@ func (s *Server) serveHost(st *stream, m *proto.Register) {
 				return
 			}
 		case *proto.Transport:
-			s.onTransport(TransportReport{HostID: h.ID(), SessionID: m.SessionID, OK: m.OK, Detail: m.Detail})
+			s.onTransport(TransportReport{HostID: h.ID(), SessionID: m.SessionID, State: m.State, Detail: m.Detail})
 		default:
 			s.log.Debug("host link protocol error", "host", h.ID(), "type", m.Type())
 			return

@@ -215,8 +215,8 @@ func testWorker(t *testing.T, rt *runtime, sum protocol.ProbeSummary) *worker {
 	fs := rt.fam(protocol.FamilyUDP4)
 	s := openPrimary(t, rt)
 	fs.primary = s
-	fs.worker = newWorker(rt, fs, &sum)
-	return fs.worker
+	fs.worker.Store(newWorker(rt, fs, &sum))
+	return fs.worker.Load()
 }
 
 // TestPathKindPortmapAndLAN checks the other path kinds: a peer endpoint

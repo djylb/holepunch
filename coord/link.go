@@ -28,11 +28,12 @@ type link struct {
 	quit chan struct{} // closed by close; releases a reader blocked on in
 
 	// Write instants of the frames that carry RTT samples, stored by
-	// the writing goroutine right before the frame is written, as session
+	// the writing goroutine after the full frame is written, as session
 	// time in ns plus one (0: not written).
 	markStart   atomic.Int64
 	markSummary atomic.Int64
 	markGo      [protocol.MaxRound + 1]atomic.Int64
+	goTiming    [protocol.MaxRound + 1]controlwire.WriteTiming
 	markPing    [pingsPerLink + 1]atomic.Int64
 	once        sync.Once
 
@@ -85,17 +86,6 @@ func (l *link) send(m protocol.Message) error {
 		return err
 	}
 	return l.conn.Send(f)
-}
-
-// sendMarked queues the encoded frame f and records its write instant in
-// mark: the builder runs on the writing goroutine right before the frame is
-// written (t_flushed of the RTT sample), with the time of the session clock.
-func (l *link) sendMarked(f controlwire.Frame, mark *atomic.Int64, epoch time.Time) error {
-	payload := f.Payload
-	return l.conn.SendFunc(f.Type, func(now time.Time) ([]byte, error) {
-		mark.Store(int64(now.Sub(epoch)) + 1)
-		return payload, nil
-	})
 }
 
 // sentAt is the session time a mark recorded; ok is false before the frame

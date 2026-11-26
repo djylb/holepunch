@@ -90,7 +90,7 @@ func (rt *runtime) reobserved(s *udpSock, from netip.AddrPort, h *udpwire.Header
 	if h.Type != udpwire.TProbeAck || !rt.punch.isActive() {
 		return false
 	}
-	w := rt.fam(s.fam).worker
+	w := rt.fam(s.fam).worker.Load()
 	if w == nil || s != w.primary {
 		return false
 	}

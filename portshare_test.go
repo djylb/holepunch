@@ -11,11 +11,13 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/djylb/holepunch/internal/udpwire"
 	"github.com/djylb/holepunch/nattest"
 	"github.com/djylb/holepunch/protocol"
+	"github.com/djylb/holepunch/stun"
 )
 
 const testPinnedPort = 41641
@@ -28,7 +30,7 @@ func shareHosts(t *testing.T) (h, peer *nattest.Host) {
 	return n.PublicHost(netip.MustParseAddr("198.51.100.1")), n.PublicHost(netip.MustParseAddr("198.51.100.2"))
 }
 
-func joinT(t *testing.T, sp *SharedPorts, h *nattest.Host, accept func([]byte) bool) *sharedConn {
+func joinT(t *testing.T, sp *SharedPorts, h *nattest.Host, accept packetDecoder) *sharedConn {
 	t.Helper()
 	c, err := sp.join(context.Background(), h, "udp4", netip.AddrPortFrom(netip.Addr{}, testPinnedPort), accept)
 	if err != nil {
@@ -77,8 +79,13 @@ func trimHP(b []byte) []byte {
 }
 
 // tagged classifies the hp datagrams whose tag starts with p.
-func tagged(p string) func([]byte) bool {
-	return func(b []byte) bool { return strings.HasPrefix(string(trimHP(b)), p) && len(b) == udpwire.MinPeerPacket }
+func tagged(p string) packetDecoder {
+	return func(b []byte, _ *openedPacket) udpwire.DecodeError {
+		if strings.HasPrefix(string(trimHP(b)), p) && len(b) == udpwire.MinPeerPacket {
+			return udpwire.OK
+		}
+		return udpwire.ErrAuth
+	}
 }
 
 // TestSharedPortsOneBind: members share one bind; the last close releases
@@ -449,26 +456,30 @@ func TestSharedPortsJoinWhileClosing(t *testing.T) {
 // TestSharedPortsReadError: a read error ends the members' reads and
 // closes the socket, so the next session binds the port anew.
 func TestSharedPortsReadError(t *testing.T) {
-	h, _ := shareHosts(t)
-	n := newHookNet(h)
-	close(n.release)
-	var sp SharedPorts
-	laddr := netip.AddrPortFrom(netip.Addr{}, testPinnedPort)
-	a, err := sp.join(context.Background(), n, "udp4", laddr, nil)
-	if err != nil {
-		t.Fatal(err)
+	for _, boom := range []error{errors.New("boom"), net.ErrClosed} {
+		t.Run(boom.Error(), func(t *testing.T) {
+			h, _ := shareHosts(t)
+			n := newHookNet(h)
+			close(n.release)
+			var sp SharedPorts
+			laddr := netip.AddrPortFrom(netip.Addr{}, testPinnedPort)
+			a, err := sp.join(context.Background(), n, "udp4", laddr, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = a.Close() }()
+			_ = a.SetReadDeadline(time.Now().Add(time.Second))
+			n.readFail <- boom
+			if _, _, err := a.ReadFrom(make([]byte, 8)); !errors.Is(err, boom) {
+				t.Fatalf("read err = %v", err)
+			}
+			b, err := sp.join(context.Background(), n, "udp4", laddr, nil)
+			if err != nil {
+				t.Fatalf("join after the read error: %v", err)
+			}
+			_ = b.Close()
+		})
 	}
-	defer func() { _ = a.Close() }()
-	boom := errors.New("boom")
-	n.readFail <- boom
-	if _, _, err := a.ReadFrom(make([]byte, 8)); !errors.Is(err, boom) {
-		t.Fatalf("read err = %v", err)
-	}
-	b, err := sp.join(context.Background(), n, "udp4", laddr, nil)
-	if err != nil {
-		t.Fatalf("join after the read error: %v", err)
-	}
-	_ = b.Close()
 }
 
 // TestSharedPortsCanceledJoin: a join with a canceled context leaves no
@@ -503,5 +514,277 @@ func TestSharedConnWriteDeadline(t *testing.T) {
 	_ = a.SetWriteDeadline(time.Time{})
 	if _, err := a.WriteToUDPAddrPort([]byte("x"), netip.MustParseAddrPort("198.51.100.2:9")); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestSharedHandoffDatagram(t *testing.T) {
+	var sp SharedPorts
+	peer := listenLoopback(t, protocol.FamilyUDP4)
+	ap := peer.LocalAddr().(*net.UDPAddr).AddrPort()
+	c, err := sp.join(t.Context(), SystemNetwork(), "udp4", netip.AddrPortFrom(ap.Addr(), 0), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Close() }()
+	if !c.claim([]netip.AddrPort{ap}) {
+		t.Fatal("claim failed")
+	}
+	want := bytes.Repeat([]byte("XYZ"), 1024)
+	if _, err := peer.WriteTo(want, c.LocalAddr()); err != nil {
+		t.Fatal(err)
+	}
+	_ = c.SetReadDeadline(time.Now().Add(time.Second))
+	buf := make([]byte, 4096)
+	n, _, err := c.ReadFrom(buf)
+	if err != nil || !bytes.Equal(want, buf[:n]) {
+		t.Fatalf("read %d bytes, want %d: %v", n, len(want), err)
+	}
+}
+
+// pipeWriter lets synctest suspend the physical write until its deadline
+// changes or the peer reads.
+type pipeWriter struct {
+	net.PacketConn
+	pipe net.Conn
+}
+
+func (c pipeWriter) WriteTo(p []byte, _ net.Addr) (int, error) { return c.pipe.Write(p) }
+func (c pipeWriter) SetWriteDeadline(d time.Time) error        { return c.pipe.SetWriteDeadline(d) }
+
+func TestSharedWriteDeadlineChanges(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		raw, remote := net.Pipe()
+		defer func() { _ = raw.Close() }()
+		defer func() { _ = remote.Close() }()
+		sh := &portShare{conn: pipeWriter{pipe: raw}, turn: make(chan struct{}, 1)}
+		active, queued := sh.add(nil), sh.add(nil)
+		dest := netip.AddrPortFrom(netip.IPv4Unspecified(), 1)
+		write := func(c *sharedConn) <-chan error {
+			done := make(chan error, 1)
+			go func() { _, err := c.WriteToUDPAddrPort([]byte("x"), dest); done <- err }()
+			synctest.Wait()
+			return done
+		}
+		activeDone := write(active)
+		queuedDone := write(queued)
+		_ = queued.SetWriteDeadline(time.Now())
+		if err := <-queuedDone; !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("queued: %v", err)
+		}
+		_ = queued.SetWriteDeadline(time.Time{})
+		queuedDone = write(queued)
+		for _, c := range []*sharedConn{active, queued} {
+			_ = c.SetWriteDeadline(time.Now().Add(time.Second))
+			_ = c.SetWriteDeadline(time.Now().Add(time.Hour))
+			_ = c.SetWriteDeadline(time.Time{})
+		}
+		time.Sleep(2 * time.Hour)
+		for _, done := range []<-chan error{activeDone, queuedDone} {
+			select {
+			case err := <-done:
+				t.Fatalf("deadline cleared: %v", err)
+			default:
+			}
+		}
+		_ = active.Close()
+		if err := <-activeDone; !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("active: %v", err)
+		}
+		var buf [1]byte
+		if _, err := remote.Read(buf[:]); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-queuedDone; err != nil {
+			t.Fatalf("other writer: %v", err)
+		}
+	})
+}
+
+func TestSharedClassificationFairness(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sh := &portShare{sp: new(SharedPorts), classify: newBucket(1, 1)}
+		sh.add(tagged("A"))
+		b := sh.add(tagged("B"))
+		src := netip.AddrPortFrom(netip.IPv4Unspecified(), 1)
+		for range 2 {
+			sh.route(hp("B"), src)
+			time.Sleep(time.Second)
+		}
+		if len(b.q) != 1 {
+			t.Fatal("member starved")
+		}
+		if _, _, err := b.ReadFromUDPAddrPort(make([]byte, 64)); err != nil {
+			t.Fatal(err)
+		}
+		st := sh.sp.Stats()
+		if st.ClassifierAttempts != 2 || st.Authenticated != 1 || st.Datagrams != 2 || st.ClassificationLimited != 1 ||
+			st.AttemptHistogram[1] != 2 || st.AuthenticatedReads != 1 || st.DeliveryTime != time.Second {
+			t.Fatalf("stats %+v", st)
+		}
+	})
+}
+
+// Two peers behind the same address retain separate ownership by port.
+func TestSharedSameIPDistinctPorts(t *testing.T) {
+	sh := &portShare{sp: new(SharedPorts), owners: make(map[netip.AddrPort]*sharedConn)}
+	a, b := sh.add(nil), sh.add(nil)
+	ip := netip.IPv6Loopback()
+	p, q := netip.AddrPortFrom(ip, 1), netip.AddrPortFrom(ip, 2)
+	if !a.claim([]netip.AddrPort{p}) || !b.claim([]netip.AddrPort{q}) || b.claim([]netip.AddrPort{q, p}) {
+		t.Fatal("claims lost endpoint identity")
+	}
+	sh.route([]byte("a"), p)
+	sh.route([]byte("b"), q)
+	for i, c := range []*sharedConn{a, b} {
+		select {
+		case item := <-c.q:
+			if string(item.buf) != string(byte('a'+i)) {
+				t.Fatalf("member %d read %q", i, item.buf)
+			}
+		default:
+			t.Fatalf("member %d dropped datagram", i)
+		}
+	}
+}
+
+// Exhausting the physical reader's trial budget must not turn one packet
+// into an independent AEAD trial at every punching writer of that source.
+func TestSharedClassifyExhaustedWriters(t *testing.T) {
+	_, host := simHost(t)
+	rt := newTestRuntime(t, fakeClock(t), host)
+	from := netip.AddrPortFrom(netip.IPv6Loopback(), 1)
+	sh := &portShare{sp: new(SharedPorts), classify: newBucket(1, 1)}
+	for range 4 {
+		c := sh.add(sharedDecoder(rt.codec))
+		c.noteWrote(from)
+	}
+	sh.route(hp("junk"), from)
+	if got := sh.sp.Stats().ClassifierAttempts; got != 1 {
+		t.Fatalf("trials %d", got)
+	}
+	for _, c := range sh.punching {
+		if len(c.q) > 0 {
+			t.Fatal("classification exhausted, sealed packet handed to a punching writer")
+		}
+	}
+}
+
+func TestSharedWritersUsePhysicalClassification(t *testing.T) {
+	_, host := simHost(t)
+	rt := newTestRuntime(t, fakeClock(t), host)
+	sh := &portShare{sp: new(SharedPorts), classify: newBucket(1, 10)}
+	a, b := sh.add(sharedDecoder(rt.codec)), sh.add(sharedDecoder(rt.codec))
+	from := netip.AddrPortFrom(netip.IPv6Loopback(), 1)
+	for _, c := range []*sharedConn{a, b} {
+		c.noteWrote(from)
+	}
+
+	// When every classifier rejects the shape, each writer still receives
+	// upper-layer evidence with the physical reader's error.
+	sh.route(hp("foreign"), from)
+	// A single authenticated reflection is rejected by the role check in
+	// precisely one member, even with the member's own AEAD bucket empty.
+	h := udpwire.Header{Type: udpwire.TPunch, Role: rt.codec.Role(), Seq: 1, Cand: 1}
+	msg, err := rt.codec.Seal(nil, &h, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sh.route(msg, from)
+	cnt := &rt.fam(protocol.FamilyUDP6).cnt
+	for _, c := range []*sharedConn{a, b} {
+		c.deliver(receivedDatagram{err: net.ErrClosed})
+		s := udpSock{fam: protocol.FamilyUDP6, conn: c, rate: newBucket(1, 0), readDone: make(chan struct{})}
+		s.readLoop(rt, cnt)
+	}
+	if cnt.drops[dropAuth].Load() != 2 || cnt.drops[dropRole].Load() != 1 || cnt.drops[dropRate].Load() != 0 {
+		t.Fatalf("member classification lost: %+v", cnt.snapshot().Drops)
+	}
+	if got := sh.sp.Stats().ClassifierAttempts; got != 3 {
+		t.Fatalf("trials=%d, want 3", got)
+	}
+
+	// A standard STUN response from the same server goes to each interested
+	// prober without costing a classifier token.
+	stunReply := stun.AppendBindingResponse(nil, stun.NewTransactionID(), from)
+	sh.route(stunReply, from)
+	for _, c := range []*sharedConn{a, b} {
+		select {
+		case d := <-c.q:
+			if !bytes.Equal(d.buf, stunReply) || d.opened != nil {
+				t.Fatal("STUN response misclassified")
+			}
+		default:
+			t.Fatal("missing STUN response")
+		}
+	}
+}
+
+func TestSharedQueuedSourceAfterClaim(t *testing.T) {
+	h, _ := shareHosts(t)
+	var sp SharedPorts
+	c := joinT(t, &sp, h, nil)
+	defer func() { _ = c.Close() }()
+	peer := netip.AddrPortFrom(netip.IPv4Unspecified().Next(), 1)
+	other := netip.AddrPortFrom(peer.Addr(), 2)
+	c.sh.route([]byte("queued"), other)
+	if !c.claim([]netip.AddrPort{peer}) {
+		t.Fatal("claim failed")
+	}
+	c.deliver(receivedDatagram{buf: []byte("late snapshot"), from: other})
+	c.sh.route([]byte("peer"), peer)
+	if data, from := readT(t, c); data != "peer" || from != peer {
+		t.Fatalf("received %q from %v", data, from)
+	}
+}
+
+type deadlineHook struct {
+	net.PacketConn
+	set func(time.Time) error
+}
+
+func (c deadlineHook) SetWriteDeadline(at time.Time) error { return c.set(at) }
+func TestSharedReentrantWriteDeadline(t *testing.T) {
+	c := &sharedConn{closed: make(chan struct{}), wdWait: newDeadline(), sh: &portShare{}}
+	next := time.Now().Add(time.Hour)
+	var applied time.Time
+	c.sh.conn = deadlineHook{set: func(at time.Time) error {
+		if !c.wdMu.TryLock() {
+			return errors.New("member locked during callback")
+		}
+		c.wdMu.Unlock()
+		if !at.Equal(next) {
+			if err := c.SetWriteDeadline(next); err != nil {
+				return err
+			}
+		}
+		applied = at
+		return nil
+	}}
+	if err := c.beginWrite(); err != nil {
+		t.Fatal(err)
+	}
+	c.endWrite()
+	if !applied.Equal(next) {
+		t.Fatalf("applied %v, want %v", applied, next)
+	}
+}
+
+func TestSharedCloseDeadlinePanic(t *testing.T) {
+	sh := &portShare{conn: deadlineHook{set: func(at time.Time) error {
+		if !at.IsZero() {
+			panic("deadline")
+		}
+		return nil
+	}}}
+	c, other := sh.add(nil), sh.add(nil)
+	if err := c.beginWrite(); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Close(); err == nil {
+		t.Fatal("close lost the deadline panic")
+	}
+	c.endWrite()
+	if len(sh.members) != 1 || sh.members[0] != other {
+		t.Fatal("closed member still registered")
 	}
 }

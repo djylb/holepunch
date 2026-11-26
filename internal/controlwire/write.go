@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sync/atomic"
 	"time"
 
 	"github.com/djylb/holepunch/internal/faultinject"
@@ -21,7 +22,10 @@ type outFrame struct {
 	key      string                              // SendCoalesced key
 	seq      uint64                              // enqueue order, for Flush
 	deadline time.Time                           // WriteFrame: absolute deadline
-	done     chan error                          // WriteFrame: completion (buffered, written once)
+	written  *atomic.Int64
+	timing   *WriteTiming
+	epoch    time.Time
+	done     chan error // WriteFrame: completion (buffered, written once)
 }
 
 // Send queues f without blocking; the writing goroutine writes it with a
@@ -38,6 +42,34 @@ func (c *Conn) Send(f Frame) error {
 		return err
 	}
 	return c.enqueue(&outFrame{typ: f.Type, payload: f.Payload}, false)
+}
+
+// WriteTiming records one frame's actual queue admission and full write on
+// the system clock. Using the native monotonic clock at both boundaries
+// measures the socket delay independently of the protocol clock.
+type WriteTiming struct {
+	queued, written atomic.Pointer[time.Time]
+}
+
+// Times returns a snapshot. An event that has not happened has a zero time.
+func (t *WriteTiming) Times() (queued, written time.Time) {
+	if at := t.written.Load(); at != nil {
+		written = *at
+	}
+	if at := t.queued.Load(); at != nil {
+		queued = *at
+	}
+	return queued, written
+}
+
+// SendMarked queues f and records its completed write as elapsed nanoseconds
+// since epoch plus one on the injected protocol clock. An optional timing records
+// the native queue and write instants. Failed writes leave both write marks unset.
+func (c *Conn) SendMarked(f Frame, epoch time.Time, written *atomic.Int64, timing *WriteTiming) error {
+	if err := c.checkSend(f.Type, len(f.Payload)); err != nil {
+		return err
+	}
+	return c.enqueue(&outFrame{typ: f.Type, payload: f.Payload, epoch: epoch, written: written, timing: timing}, false)
 }
 
 // SendCoalesced is Send, except that a queued frame of the same type and key
@@ -205,6 +237,10 @@ func (c *Conn) enqueue(f *outFrame, coalesce bool) error {
 	c.seq++
 	f.seq = c.seq
 	c.queues[p] = append(q, f)
+	if f.timing != nil {
+		now := time.Now()
+		f.timing.queued.Store(&now)
+	}
 	c.qcond.Signal()
 	return nil
 }
@@ -442,6 +478,10 @@ func (c *Conn) writeOut(f *outFrame) bool {
 		}
 	})
 
+	if f.timing != nil && perr == nil && werr == nil && n == len(buf) {
+		now := time.Now()
+		f.timing.written.Store(&now)
+	}
 	c.dmu.Lock()
 	c.writing = false
 	switch {
@@ -467,6 +507,9 @@ func (c *Conn) writeOut(f *outFrame) bool {
 		c.failWrite(werr)
 		c.endFlight(f, werr, true)
 		return false
+	}
+	if f.written != nil {
+		f.written.Store(int64(c.now().Sub(f.epoch)) + 1)
 	}
 	c.framesOut.Add(1)
 	c.endFlight(f, nil, false)

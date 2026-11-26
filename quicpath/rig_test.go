@@ -29,9 +29,10 @@ const alpn = "quicpath-test"
 // world is a simulated Internet with a holepunch server (natprobe and a
 // coordinator) on a public host. The test's cleanup closes everything.
 type world struct {
-	n      *nattest.Network
-	server *nattest.Host
-	co     *coord.Coordinator
+	wrapNetwork func(holepunch.Network) holepunch.Network
+	n           *nattest.Network
+	server      *nattest.Host
+	co          *coord.Coordinator
 }
 
 func newWorld(t *testing.T) *world {
@@ -91,9 +92,13 @@ func (w *world) punch(t *testing.T, sides [2]side, maxPaths int) [2]*holepunch.S
 			t.Fatal(err)
 		}
 		wg.Go(func() {
+			var network holepunch.Network = sides[i].host
+			if w.wrapNetwork != nil {
+				network = w.wrapNetwork(network)
+			}
 			out[i], errs[i] = holepunch.Punch(ctx, clientEnd, holepunch.Options{
 				ControlSecurity: protocol.ControlSecurityInsecureForTesting,
-				Network:         sides[i].host,
+				Network:         network,
 				TransportMode:   "quic",
 				TransportData:   sides[i].data,
 				ExcludeOverlay:  true,

@@ -93,6 +93,9 @@ func openMapping(t protocol.Traits) bool {
 // side whose mapping or filtering is Unknown never opens birthday — an unknown
 // conclusion must not justify large-scale spraying.
 func opensBirthday(t protocol.Traits) bool {
+	if t.Mapping == protocol.MapEIM && t.NoNAT != protocol.TriTrue && !t.CrossIP && t.MappingConf < protocol.ConfHigh {
+		return false
+	}
 	return t.Mapping != protocol.MapUnknown && t.Filtering != protocol.FiltUnknown
 }
 

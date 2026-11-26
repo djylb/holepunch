@@ -13,6 +13,7 @@ import (
 	"github.com/djylb/holepunch/internal/goroutines"
 	"github.com/djylb/holepunch/internal/nat"
 	"github.com/djylb/holepunch/internal/probetest"
+	"github.com/djylb/holepunch/internal/ratelimit"
 	"github.com/djylb/holepunch/internal/testkit"
 	"github.com/djylb/holepunch/internal/udpwire"
 	"github.com/djylb/holepunch/protocol"
@@ -29,7 +30,7 @@ func TestLoadManySessions(t *testing.T) {
 	}
 	const sessions, perFamily = 2000, 7
 	reg := NewRegistry(RegistryConfig{})
-	s := &Server{cfg: ServerConfig{Registry: reg}, reg: reg, src: newSourceLimiter(Rate{PerSec: -1}, 4096)}
+	s := &Server{cfg: ServerConfig{Registry: reg}, reg: reg, src: ratelimit.NewPrefixes(Rate{PerSec: -1}, 4096)}
 	pool4 := &pool{conns: []packetConn{discardConn{}}, ports: []uint16{40999}}
 	pool6 := &pool{conns: []packetConn{discardConn{}}, ports: []uint16{40999}}
 	var ls []*listener

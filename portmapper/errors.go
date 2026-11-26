@@ -31,7 +31,6 @@ var (
 	// gateway may have acted on it.
 	errNoResponse = errors.New("no response from gateway")
 
-	errNoDefaultRoute    = errors.New("no IPv4 default route")
 	errNotIPv4Gateway    = errors.New("default gateway is not IPv4")
 	errPCPUnsupported    = errors.New("pcp: gateway does not support PCP version 2")
 	errNATPMPUnsupported = errors.New("nat-pmp: gateway does not support NAT-PMP")

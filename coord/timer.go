@@ -4,6 +4,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/djylb/holepunch/internal/controlwire"
 	"github.com/djylb/holepunch/internal/faultinject"
 	"github.com/djylb/holepunch/internal/msgframe"
 	"github.com/djylb/holepunch/internal/trunc"
@@ -15,13 +16,13 @@ import (
 // the lock: a reliable frame that does not fit the write queue loses the link
 // (stalled), any other error means the write side already stopped, which the
 // link's Done reports.
-func (s *Session) sendMarkedLocked(r int, m protocol.Message, mark *atomic.Int64) effects {
+func (s *Session) sendMarkedLocked(r int, m protocol.Message, mark *atomic.Int64, timing *controlwire.WriteTiming) effects {
 	f, err := msgframe.Encode(m)
 	if err != nil {
 		return effects{term: &terminal{code: protocol.ReasonInternal, detail: trunc.String("encode: "+err.Error(), protocol.MaxDetail)}}
 	}
 	var fx effects
-	fx.sendErr[r] = s.st.links[r].sendMarked(f, mark, s.epoch)
+	fx.sendErr[r] = s.st.links[r].conn.SendMarked(f, s.epoch, mark, timing)
 	return fx
 }
 
@@ -34,7 +35,7 @@ func (s *Session) sendPingLocked(r int) effects {
 	l.ping.sent++
 	s.st.ctr.PingsSent++
 	seq := l.ping.sent
-	return s.sendMarkedLocked(r, protocol.Ping{Seq: seq}, &l.markPing[seq])
+	return s.sendMarkedLocked(r, protocol.Ping{Seq: seq}, &l.markPing[seq], nil)
 }
 
 // cancelPingsLocked ends the pings of a waiting phase on both links.

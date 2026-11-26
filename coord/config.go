@@ -197,22 +197,27 @@ type BudgetConfig struct {
 // keep a client that does not read from holding the coordinator: these
 // cannot be lifted, and a negative value is an error.
 type Limits struct {
-	MaxSessions        int    // concurrent sessions, the bound of the session index: 4096
-	MaxPending         int    // sessions in created or binding: 2048
-	NewSessions        Rate   // NewSession rate: {200, 400}
-	InitiatorKeyRate   Rate   // NewSession rate per initiator key: {2, 6}
-	MaxPerInitiatorKey int    // concurrent sessions per initiator key: 8
-	MaxPerResponderKey int    // concurrent sessions per responder key: 32
-	PacketsPerMinute   [2]int // packets granted per key per minute, [initiator, responder]: 30000, 120000
-	ExtremePerHour     int    // extreme rounds per client key per hour: 2
-	FramesPerLink      int    // frames received per link: 512
-	FrameRate          Rate   // client-to-server frames per link: {50, 100}
-	ProgressPerLink    int    // punch_progress accepted per link: 64
-	AssistIn           Rate   // peer_seen received per link: {20, 40}
-	AssistPerRound     int    // peer_seen per link, round and family: 8
-	AssistRelay        Rate   // peer_seen forwarded per direction: {30, 60}
-	TargetsPerRound    int    // peer_targets per receiving link and round: 4
-	ObserverQueue      int    // queued events: 4096
+	// DestinationPacketsPerMinute bounds initiated packet grants to one IP
+	// across sessions, with a full minute of burst. Each possible destination
+	// of a family plan is charged its entire grant. Zero defaults to 120000,
+	// a negative value removes the limit.
+	DestinationPacketsPerMinute int
+	MaxSessions                 int    // concurrent sessions, the bound of the session index: 4096
+	MaxPending                  int    // sessions in created or binding: 2048
+	NewSessions                 Rate   // NewSession rate: {200, 400}
+	InitiatorKeyRate            Rate   // NewSession rate per initiator key: {2, 6}
+	MaxPerInitiatorKey          int    // concurrent sessions per initiator key: 8
+	MaxPerResponderKey          int    // concurrent sessions per responder key: 32
+	PacketsPerMinute            [2]int // packets granted per key per minute, [initiator, responder]: 30000, 120000
+	ExtremePerHour              int    // extreme rounds per client key per hour: 2
+	FramesPerLink               int    // frames received per link: 512
+	FrameRate                   Rate   // client-to-server frames per link: {50, 100}
+	ProgressPerLink             int    // punch_progress accepted per link: 64
+	AssistIn                    Rate   // peer_seen received per link: {20, 40}
+	AssistPerRound              int    // peer_seen per link, round and family: 8
+	AssistRelay                 Rate   // peer_seen forwarded per direction: {30, 60}
+	TargetsPerRound             int    // peer_targets per receiving link and round: 4
+	ObserverQueue               int    // queued events: 4096
 	// MaxKeys bounds the per-key quota table: 65536 entries of a fixed size
 	// (about 300 B each with the map's share, some 20 MiB in all). A new key
 	// in a full table evicts the entry idle the longest; with every entry in
@@ -327,6 +332,7 @@ func (t TTLConfig) validate() error {
 }
 
 func (l Limits) withDefaults() Limits {
+	l.DestinationPacketsPerMinute = defaultCount(l.DestinationPacketsPerMinute, defResponderPackets)
 	l.MaxPending = defaultCount(l.MaxPending, defMaxPending)
 	l.NewSessions = defaultRate(l.NewSessions, 200, 400)
 	l.InitiatorKeyRate = defaultRate(l.InitiatorKeyRate, 2, 6)

@@ -8,7 +8,6 @@ import (
 	"github.com/djylb/holepunch/coord"
 	"github.com/djylb/holepunch/internal/goroutines"
 	"github.com/djylb/holepunch/protocol"
-	"github.com/djylb/holepunch/stun"
 )
 
 func TestMain(m *testing.M) { goroutines.VerifyTestMain(m) }
@@ -59,7 +58,7 @@ func TestSTUNFlag(t *testing.T) {
 		args []string
 		want []string
 	}{
-		{nil, stun.DefaultServers()},
+		{nil, nil},
 		{[]string{"-stun", "none"}, nil},
 		{[]string{"-stun", "stun.example:3478", "-stun", "192.0.2.1:3478"}, []string{"stun.example:3478", "192.0.2.1:3478"}},
 	} {

@@ -14,6 +14,7 @@ import (
 
 // OpenRequest asks for a session with a host.
 type OpenRequest struct {
+	Mode     protocol.SessionMode // background requires both clients to accept the offer
 	HostID   string
 	DialerID string // optional, self-declared
 	Metadata map[string]string
@@ -67,8 +68,8 @@ func (b *Broker) Open(req OpenRequest) (*Session, error) {
 		labels["dialer_id"] = req.DialerID
 	}
 	cs, err := b.coord.NewSession(coord.SessionOptions{
-		ClientKeys: [2]string{req.ClientKey, "host:" + req.HostID},
-		Labels:     labels,
+		Mode: req.Mode, ClientKeys: [2]string{req.ClientKey, "host:" + req.HostID},
+		Labels: labels,
 	})
 	if err != nil {
 		return nil, err

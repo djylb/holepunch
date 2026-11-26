@@ -62,7 +62,7 @@
 //     (Stage.pair): each aims forward, without extrapolation, at exactly the
 //     ports the peer's own predict stage allocates — the peer's anchor
 //     advanced by the mappings it made since, which the coordinator counts
-//     into RoundOutcome.Families[].Mapped (SideMappings) — with the
+//     into RoundOutcome.Families[].Mapped from completed writes — with the
 //     same span on both sides; their orders pair every shift up to four
 //     positions on either side in a window of 16. Before a round
 //     the coordinator may refresh a SEQ side's anchor — always in a paired

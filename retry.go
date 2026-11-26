@@ -82,8 +82,9 @@ const (
 //   - Advice relay_only, and the reasons that rule a direct path out for
 //     this host or pair (udp_blocked, no_common_family): ActionRelayOnly
 //     after 30–60 min, the step doubling up to 24 h.
-//   - Advice background_viable, and hard_symmetric_random (only the slow
-//     birthday of a Background session may connect such a pair):
+//   - A hard_symmetric_random pair without explicit background advice also
+//     uses ActionRelayOnly.
+//   - Advice background_viable:
 //     ActionBackground after 15–30 s, doubling up to 30 min.
 //   - The other NAT-hard reasons without advice (candidate_timeout,
 //     one_way_udp_only, packet_budget_exceeded): ActionRetry after 7.5–15 s,
@@ -115,8 +116,10 @@ func NextAttempt(err error, attempt int) Attempt {
 		return Attempt{}
 	case herr.Advice == protocol.AdviceRelayOnly, r == protocol.ReasonUDPBlocked, r == protocol.ReasonNoCommonFamily:
 		action, base, ceiling = ActionRelayOnly, relayOnlyBase, relayOnlyCeiling
-	case herr.Advice == protocol.AdviceBackgroundViable, r == protocol.ReasonHardSymmetricRandom:
+	case herr.Advice == protocol.AdviceBackgroundViable:
 		action, base, ceiling = ActionBackground, backgroundBase, backgroundCeiling
+	case r == protocol.ReasonHardSymmetricRandom:
+		action, base, ceiling = ActionRelayOnly, relayOnlyBase, relayOnlyCeiling
 	case class == protocol.ClassNATHard:
 		base, ceiling = natHardBase, natHardCeiling
 	case class == protocol.ClassFatal && r != protocol.ReasonLocalPortBindFailed && r != protocol.ReasonInternal:

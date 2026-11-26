@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/netip"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -139,5 +140,87 @@ func TestBindingRoundTrip(t *testing.T) {
 	}
 	if IsMessage(append(req, 0)) || IsMessage(req[:19]) {
 		t.Fatal("IsMessage accepts a wrong length")
+	}
+}
+
+type countWriter struct {
+	net.PacketConn
+	writes int
+}
+
+func (c *countWriter) WriteTo(p []byte, _ net.Addr) (int, error) {
+	c.writes++
+	return len(p), nil
+}
+
+func TestCanceledQuerySendsNothing(t *testing.T) {
+	c := &countWriter{PacketConn: client(t)}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := Query(ctx, c, c.LocalAddr().(*net.UDPAddr).AddrPort())
+	if !errors.Is(err, context.Canceled) || c.writes != 0 {
+		t.Fatalf("writes=%d, err=%v", c.writes, err)
+	}
+}
+
+// A pipe without a reader gives the query a deterministically blocked write.
+type pipeWriter struct {
+	net.Conn
+	started chan struct{}
+}
+
+func (c *pipeWriter) WriteTo(b []byte, _ net.Addr) (int, error) {
+	close(c.started)
+	return c.Write(b)
+}
+
+func (c *pipeWriter) ReadFrom(b []byte) (int, net.Addr, error) {
+	n, err := c.Read(b)
+	return n, c.RemoteAddr(), err
+}
+
+func TestCancelInFlightWrite(t *testing.T) {
+	a, b := net.Pipe()
+	defer func() { _ = a.Close() }()
+	defer func() { _ = b.Close() }()
+	c := &pipeWriter{a, make(chan struct{})}
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+	done := make(chan error, 1)
+	go func() { _, err := Query(ctx, c, netip.AddrPortFrom(netip.IPv4Unspecified(), 1)); done <- err }()
+	<-c.started
+	cause := errors.New("end query")
+	cancel(cause)
+	select {
+	case err := <-done:
+		if !errors.Is(err, cause) {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("write still blocked")
+	}
+}
+
+func TestBlockedWriteUsesTotalQueryTime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a, b := net.Pipe()
+		defer func() { _ = a.Close() }()
+		defer func() { _ = b.Close() }()
+		conn := &pipeWriter{a, make(chan struct{})}
+		start := time.Now()
+		_, err := Query(t.Context(), conn, netip.AddrPortFrom(netip.IPv4Unspecified(), 1))
+		if elapsed := time.Since(start); !errors.Is(err, ErrNoResponse) || elapsed != 39500*time.Millisecond {
+			t.Fatalf("blocked write: elapsed %v, error %v", elapsed, err)
+		}
+	})
+}
+
+type restoreFailure struct{ net.PacketConn }
+
+func (c restoreFailure) SetDeadline(time.Time) error { return net.ErrClosed }
+func TestQueryRestoreFailure(t *testing.T) {
+	got, err := Query(t.Context(), restoreFailure{client(t)}, reflector(t, 0))
+	if got.IsValid() || !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("mapped %v, err %v", got, err)
 	}
 }

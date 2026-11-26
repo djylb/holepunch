@@ -46,17 +46,19 @@ type extraTarget struct {
 
 // familyRound executes one family's side of a round.
 type familyRound struct {
-	rt         *runtime
-	run        *roundRun
-	w          *worker
-	side       protocol.FamilySide
-	meter      *roundMeter
-	socks      []*udpSock
-	bindFailed int
+	rt          *runtime
+	run         *roundRun
+	w           *worker
+	side        protocol.FamilySide
+	meter       *roundMeter
+	socks       []*udpSock
+	bindFailed  int
+	socketLimit protocol.SocketLimit
 	// lateFailed counts the round's sockets the round goroutine could not
 	// bind — fresh and paced ones — while round_result may
 	// be built, so it is atomic.
 	lateFailed atomic.Int32
+	lateOpened atomic.Int32
 	// paced are the round's paced sockets by slot (OpenPerSec),
 	// opened by the round goroutine; tried marks the slots it attempted.
 	// Only that goroutine touches them.
@@ -275,6 +277,7 @@ func (fr *familyRound) pacedSocket(ctx context.Context, slot int) *udpSock {
 		return nil
 	}
 	fr.bindRun = 0
+	fr.lateOpened.Add(1)
 	fr.paced[slot] = s
 	fr.owned = append(fr.owned, s)
 	for si, st := range fr.side.Stages {
@@ -346,6 +349,7 @@ func (fr *familyRound) bindFresh(ctx context.Context) []*udpSock {
 			fr.lateFailed.Add(1)
 			continue
 		}
+		fr.lateOpened.Add(1)
 		out[k] = s
 	}
 	return out

@@ -4,12 +4,15 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net"
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/djylb/holepunch/nattest"
 	"github.com/djylb/holepunch/standalone/client"
+	"github.com/djylb/holepunch/standalone/internal/life"
 	"github.com/djylb/holepunch/standalone/internal/testkit"
 	"github.com/djylb/holepunch/standalone/internal/testworld"
 	"github.com/djylb/holepunch/standalone/proto"
@@ -183,5 +186,69 @@ func TestOpenStreamUnanswered(t *testing.T) {
 	}
 	if unanswered, d, err := open(); unanswered || !errors.Is(err, context.DeadlineExceeded) || d > 5*time.Second {
 		t.Fatalf("stream limit: unanswered %v, %v after %v", unanswered, err, d)
+	}
+}
+
+// A wrong receipt leaves the next stream responsible for supplying proof.
+// Once the host sees the correct receipt, new streams skip that exchange.
+func TestStreamReceipt(t *testing.T) {
+	host, dial := quicPair(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	g := life.New(ctx)
+	defer func() { _ = g.Close(time.Second) }()
+	for i := range 3 {
+		up, down := net.Pipe()
+		cfg, err := (HostConfig{Targets: []string{netip.AddrPortFrom(netip.IPv4Unspecified().Next(), 7).String()}, Dial: func(context.Context, string) (net.Conn, error) { return up, nil }}).normalize()
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() {
+			st, err := host.qc.AcceptStream(ctx)
+			if err == nil {
+				serveStream(ctx, g, host, st, proto.AccessPolicy{}, cfg)
+			}
+			done <- err
+		}()
+		st, err := dial.qc.OpenStreamSync(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.SetDeadline(time.Now().Add(time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeFrame(st, streamRequest{}); err != nil {
+			t.Fatal(err)
+		}
+		var ans streamAnswer
+		if err := readFrame(st, &ans); err != nil {
+			t.Fatal(err)
+		}
+		if !ans.Connected || (ans.Challenge != "") != (i < 2) {
+			t.Fatalf("stream %d answer %+v", i, ans)
+		}
+		if i < 2 {
+			receipt := ans.Challenge
+			if i == 0 {
+				receipt = "wrong"
+			}
+			if err := writeFrame(st, receipt); err != nil {
+				t.Fatal(err)
+			}
+		}
+		_ = st.Close()
+		_ = down.Close()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-ctx.Done():
+			t.Fatal("stream setup failed to finish")
+		}
+		if (host.sess.Result().Transport != nil) != (i != 0) {
+			t.Fatalf("unexpected confirmation after stream %d", i)
+		}
 	}
 }

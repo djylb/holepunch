@@ -11,7 +11,7 @@ import (
 )
 
 // TestOpenerProbe checks the flow opener on the server: a probe that comes as
-// an opener is answered like a plain one, every reply leaves as an opener too,
+// an opener is answered like a plain one, every reply leaves as native ciphertext,
 // the reply bytes still never exceed the request's (counting the openers), and
 // a plain probe after it gets plain replies.
 func TestOpenerProbe(t *testing.T) {
@@ -32,11 +32,7 @@ func TestOpenerProbe(t *testing.T) {
 		total := 0
 		for _, o := range out {
 			total += len(o.b)
-			inner, e := udpwire.Unwrap(o.b)
-			if e != udpwire.OK {
-				t.Fatalf("reply to an opener is not an opener: %v", e)
-			}
-			open(t, c, inner)
+			open(t, c, o.b)
 		}
 		if len(out) == 2 {
 			pairs++
@@ -74,5 +70,24 @@ func TestOpenerRejects(t *testing.T) {
 	}
 	if r.stats.unknownRoute.Load() != 0 || r.stats.badAuth.Load() != 0 {
 		t.Fatal("a malformed opener reached the route lookup")
+	}
+}
+
+func TestNativeObserverReplies(t *testing.T) {
+	r := newRig(t, rigOpts{})
+	register(t, r.reg, "native", tok(1), rt(1))
+	c := newClient(t, tok(1), rt(1), udpwire.RoleInitiator)
+	for _, wrap := range []bool{false, true} {
+		p := c.probe(probetest.Probe{Sock: nat.SocketID(protocol.FamilyUDP4, 0), Obs: 1, Extra: true})
+		if wrap {
+			p = c.codec.Wrap(nil, p)
+		}
+		out := r.deliver(1, p, srcA)
+		if len(out) == 0 {
+			t.Fatal("missing native observer reply")
+		}
+		for _, o := range out {
+			open(t, c, o.b)
+		}
 	}
 }

@@ -79,11 +79,12 @@ type notice struct {
 
 // feedback is what finish reports to the memories, captured under the lock.
 type feedback struct {
-	memory   StrategyMemory
-	key      StrategyKey
-	rounds   []RoundRecord
-	winRound int
-	traits   []traitsNote
+	memory      StrategyMemory
+	key         StrategyKey
+	rounds      []RoundRecord
+	winRound    int
+	winEvidence MemoryResult
+	traits      []traitsNote
 }
 
 type traitsNote struct {
@@ -240,7 +241,10 @@ func (s *Session) noticesLocked(t terminal, prev State) []notice {
 		if l == nil || l.dead || st.gone[r] || st.confirm.confirmed[r] || (role == t.failed && !t.notifyFailed) {
 			continue
 		}
-		m := protocol.Abort{SessionID: s.id, By: protocol.RoleServer, Reason: t.code, Detail: t.detail}
+		m := protocol.Abort{SessionID: s.id, By: protocol.RoleServer, Reason: t.code, Detail: t.detail, Advice: st.plan.cls.Advice}
+		if isName(st.plan.cls.PairClass) {
+			m.PairClass = st.plan.cls.PairClass
+		}
 		if t.failed != "" && t.failed != role {
 			m.By = t.failed
 			if t.peerCode != "" {
@@ -326,6 +330,16 @@ func (s *Session) resultLocked(t terminal, now time.Time) Result {
 		// The round under way ends with the session.
 		res.Rounds = append(res.Rounds, s.recordLocked(st.rounds.cur.classNow(), now))
 	}
+	// Collect the actual I/O timestamps at publication. A writer can finish
+	// after a peer's report has already closed the corresponding round.
+	for i := range res.Rounds {
+		rec := &res.Rounds[i]
+		for r, l := range st.links {
+			if l != nil {
+				rec.GoQueued[r], rec.GoWritten[r] = l.goTiming[rec.Round].Times()
+			}
+		}
+	}
 	for i := range min(st.tlN, timelineCap) {
 		res.Timeline = append(res.Timeline, st.timeline[(st.tlN-min(st.tlN, timelineCap)+i)%timelineCap])
 	}
@@ -377,6 +391,10 @@ func (s *Session) feedbackLocked(res *Result) feedback {
 	fb := feedback{memory: st.plan.memory, key: st.plan.memKey, rounds: res.Rounds}
 	if res.Winner != nil {
 		fb.winRound = res.Winner.Round
+		fb.winEvidence = MemSuccess
+		if !res.Confirmed[0] || !res.Confirmed[1] {
+			fb.winEvidence = MemHalfConfirmed
+		}
 	}
 	if !st.plan.hasKey {
 		fb.memory = nil
@@ -493,7 +511,7 @@ func (s *Session) reportMemory(fb feedback) {
 		var mr MemoryResult
 		switch {
 		case rr.Round == fb.winRound:
-			mr = MemSuccess
+			mr = fb.winEvidence
 		case rr.Class == plan.RoundNoContact || rr.Class == plan.RoundOneWay || rr.Class == plan.RoundBlocked:
 			mr = MemFailure
 		default:

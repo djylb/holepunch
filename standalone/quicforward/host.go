@@ -3,6 +3,7 @@ package quicforward
 import (
 	"cmp"
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -121,10 +122,10 @@ func ServeSession(ctx context.Context, sess *client.Session, id *Identity, cfg H
 	}
 	conn, err := Accept(ctx, sess, id)
 	if err != nil {
-		reportTransport(cfg.Logger, sess, false, "quic_accept_failed")
+		reportTransport(cfg.Logger, sess, proto.TransportFailed, "quic_accept_failed")
 		return err
 	}
-	reportTransport(cfg.Logger, sess, true, Mode)
+	reportTransport(cfg.Logger, sess, proto.TransportAuthenticated, Mode)
 	g := life.New(ctx)
 	defer func() {
 		_ = conn.Close()
@@ -158,9 +159,9 @@ func ServeSession(ctx context.Context, sess *client.Session, id *Identity, cfg H
 
 // reportTransport sends the transport's outcome to the server. A failure
 // is logged only: the report is telemetry, and the QUIC connection stands.
-func reportTransport(log *slog.Logger, sess *client.Session, ok bool, detail string) {
-	if err := sess.ReportTransport(ok, detail); err != nil {
-		log.Debug("transport report failed", "session", sess.ID(), "ok", ok, "err", err)
+func reportTransport(log *slog.Logger, sess *client.Session, state proto.TransportState, detail string) {
+	if err := sess.ReportTransport(state, detail); err != nil {
+		log.Debug("transport report failed", "session", sess.ID(), "state", state, "err", err)
 	}
 }
 
@@ -193,14 +194,39 @@ func serveStream(ctx context.Context, g *life.Group, conn *Conn, st *quic.Stream
 		return
 	}
 	defer g.Disown(tc)
-	if err := writeFrame(st, streamAnswer{}); err != nil || st.SetDeadline(time.Time{}) != nil {
+	if err := conn.answer(st); err != nil {
 		resetStream(st)
 		_ = tc.Close()
 		return
 	}
+	if conn.confirm() {
+		reportTransport(cfg.Logger, conn.sess, proto.TransportConfirmed, Mode)
+	}
 	sc := newStreamConn(st, conn.qc)
 	defer func() { _ = sc.Close() }() // relay closes both; Close is idempotent
 	relay(g, sc, tc)
+}
+
+// answer completes stream setup. The first exchanges include a fresh
+// challenge so the host can verify delivery of its successful target dial.
+func (c *Conn) answer(st *quic.Stream) error {
+	ans := streamAnswer{Connected: true}
+	if !c.confirmed.Load() {
+		ans.Challenge = rand.Text()
+	}
+	if err := writeFrame(st, ans); err != nil {
+		return err
+	}
+	if ans.Challenge != "" {
+		var receipt string
+		if err := readFrame(st, &receipt); err != nil {
+			return err
+		}
+		if receipt != ans.Challenge {
+			return errors.New("quicforward: invalid stream receipt")
+		}
+	}
+	return st.SetDeadline(time.Time{})
 }
 
 // Refusal reasons a host sends: fixed words, the details stay in its log.

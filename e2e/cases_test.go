@@ -262,6 +262,8 @@ func v4only(cfg func() nattest.NATConfig) func(*world) *side {
 
 func dualStack(w *worldConfig) { w.serverV6 = true }
 
+func crossAddressObservers(w *worldConfig) { w.secondObserver = true }
+
 // measure records what natprobe measured of each side (worldConfig.measure).
 func measure(w *worldConfig) { w.measure = true }
 
@@ -284,6 +286,9 @@ func cells() []*cell {
 			c := &cell{name: "v4/" + a.name + "-" + b.name, group: "v4", class: v4Class(a.name, b.name),
 				hard: [2]bool{a.hard, b.hard}, build: single(a.cfg, b.cfg)}
 			switch {
+			case a.name == "PRC" && b.name == "SYMRND", a.name == "SYMRND" && b.name == "PRC":
+				// Exercise the birthday ladder with independent mapping evidence.
+				c.world = crossAddressObservers
 			case a.name == "SYMSEQ" && b.name == "SYMSEQ":
 				c.minPass = 18.0 / 20
 			case c.class == classShould:
@@ -305,6 +310,8 @@ func cells() []*cell {
 			add(c)
 		}
 	}
+	add(&cell{name: "evidence/single-observer/PRC-SYMRND", group: "evidence", class: classModel,
+		hard: [2]bool{false, true}, build: single(profPRC, profSYMRND)})
 
 	// v6: PUB6/PUBFW6 ordered, NAT66(APDM) × PUBFW6, NPTv6 × PRC (NAT66).
 	pub6 := v6only(withV6(profPUB(), nattest.Open))
@@ -486,7 +493,7 @@ func cells() []*cell {
 		{v4Profile("PUBFW"), v4Profile("SYMRND")}, {v4Profile("SYMRND"), v4Profile("PUBFW")},
 	} {
 		add(&cell{name: "bg/" + bp[0].name + "-" + bp[1].name, group: "bg", class: classModel, hard: [2]bool{bp[0].hard, bp[1].hard},
-			build: single(bp[0].cfg, bp[1].cfg), session: background, plannedModel: true})
+			world: crossAddressObservers, build: single(bp[0].cfg, bp[1].cfg), session: background, plannedModel: true})
 	}
 	scanned := func(f func() nattest.NATConfig) func() nattest.NATConfig {
 		return func() nattest.NATConfig {
@@ -497,7 +504,7 @@ func cells() []*cell {
 	}
 	for _, bp := range [][2]profile{{v4Profile("PRC"), v4Profile("SYMRND")}, {v4Profile("SYMRND"), v4Profile("PUBFW")}} {
 		add(&cell{name: "bgscan/" + bp[0].name + "-" + bp[1].name, group: "bgscan", class: classModel, hard: [2]bool{bp[0].hard, bp[1].hard},
-			build: single(scanned(bp[0].cfg), scanned(bp[1].cfg)), session: background, plannedModel: true})
+			world: crossAddressObservers, build: single(scanned(bp[0].cfg), scanned(bp[1].cfg)), session: background, plannedModel: true})
 	}
 
 	// Deliberately misclassified: the NAT behaves

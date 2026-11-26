@@ -19,7 +19,7 @@ func violation(r int, detail string) *terminal {
 // onReportLocked handles a probe_report: accepted once per side in binding
 // (the first side may probe before the second attaches) and probing, ignored
 // once confirming, a violation otherwise. A warm side (ProbeSpec.Warm) may
-// send an early report first, once, and its final report then also later,
+// send an early report and extend it with the other family, then submit its final report
 // while summarized or punching, when the session was planned on the early
 // one: it refines the plan (refine). A report gives an RTT sample (since
 // punch_start went out, less elapsed_ms). When each side has a report the
@@ -32,7 +32,7 @@ func (s *Session) onReportLocked(r int, m *protocol.ProbeReport, now time.Durati
 	switch st.state {
 	case StateBinding, StateProbing:
 	case StateSummarized, StatePunching:
-		if m.Early || st.early[r] == nil || st.reports[r] != nil {
+		if st.early[r] == nil || st.reports[r] != nil {
 			fx.end(violation(r, detailUnexpected))
 			return fx
 		}
@@ -47,7 +47,7 @@ func (s *Session) onReportLocked(r int, m *protocol.ProbeReport, now time.Durati
 	case m.Early && !s.starts[r].Probe.Warm:
 		fx.end(violation(r, detailUnexpected))
 		return fx
-	case m.Early && (st.early[r] != nil || st.reports[r] != nil), !m.Early && st.reports[r] != nil:
+	case st.reports[r] != nil || m.Early && st.early[r] != nil && len(m.Families) <= len(st.early[r].Families):
 		fx.end(violation(r, detailDuplicate))
 		return fx
 	}
@@ -58,6 +58,10 @@ func (s *Session) onReportLocked(r int, m *protocol.ProbeReport, now time.Durati
 	first := st.early[r] == nil && st.reports[r] == nil
 	if m.Early {
 		st.early[r] = m
+		if late || st.plan.planned {
+			return fx // already sent the summary; wait for the final report
+		}
+		st.plan.warm[r] = WarmOff
 	} else {
 		st.reports[r] = m
 	}

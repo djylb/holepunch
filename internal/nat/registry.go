@@ -136,11 +136,9 @@ type MergeResult struct {
 	// back. It is View when no memory was given.
 	Raw  protocol.PeerView
 	Diag MergeDiag
-	// Warm reports, for a merge with MergeOptions.Warm, that every family
-	// with a server sample has a known endpoint-independent mapping — measured,
-	// or recalled and consistent with the sample — so the view can be
-	// planned on.
-	Warm bool
+	// Warm records the families whose own samples and recalled EIM traits
+	// support planning from an early report, indexed by Family.Index.
+	Warm [2]bool
 }
 
 // ProbeHandle is one session's natprobe registration, held by the

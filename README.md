@@ -22,10 +22,8 @@ go get github.com/djylb/holepunch
 - **NAT measurement.** A built-in observer server measures each client's
   mapping, filtering and port allocation from several ports, verifies the
   reported addresses with a return-path cookie, and can add third-party STUN
-  observations as a second view. Clients ask up to 8 STUN servers per address
-  family at once, so a server that is blocked or slow in the client's region
-  (some are unreachable from mainland China, many are far from Africa) costs
-  nothing: probing waits at most 150 ms for STUN.
+  observations as a second view. When enabled, clients query up to eight
+  STUN servers per address family concurrently and wait at most 150 ms.
 - **One plan per NAT pair.** Cone and restricted NATs connect on the first
   round. Sequential symmetric NATs get port prediction with paired send
   orders. Random symmetric NATs get bounded birthday rounds. Pairs that cannot
@@ -36,15 +34,16 @@ go get github.com/djylb/holepunch
 - **Background mode.** When the caller is already relaying, a slow, low-rate
   birthday round raises the chance of a direct path without bursts of
   traffic.
-- **Network friendliness.** Every packet is encrypted. Packets have no fixed
-  per-session bytes and use per-session length ranges and target orders. The
-  first packet of each flow is a standard STUN Binding request, so networks
-  that only admit known UDP protocols let the flow through. Send rate, new
-  targets and distinct ports are capped per session.
+- **Network friendliness.** Native observer and peer datagrams use session encryption,
+  fresh nonces and no constant bytes. The observer routing label uses a
+  public nonce-derived mask, so observers of the wire can correlate queries.
+  Each token holder shares the AEAD key and can generate valid role fields.
+  Bind the peer's transport identity to the authenticated control channel.
+  `Options.ThirdPartySTUN` permits plaintext mapping queries.
+  Send rate, new targets and distinct ports are capped per session.
 - **Many network shapes.** IPv4 and IPv6, dual stack, same LAN, same host,
   shared upstream NAT, clients on the server's own LAN, UPnP/NAT-PMP/PCP port
-  mapping, and overlay interfaces such as Tailscale or WireGuard (ranked last,
-  and can be excluded).
+  mapping, and overlay interfaces. Overlays rank last and can be excluded.
 - **Several paths.** Optionally hand over more than one confirmed path, for
   example one per address family.
 - **Bounded resources.** Every session has hard limits on packets, sockets,
@@ -68,7 +67,7 @@ go get github.com/djylb/holepunch
 | `github.com/djylb/holepunch/quicpath`       | separate module: QUIC over the punched paths, with pinned peers       |
 | `github.com/djylb/holepunch/standalone/...` | separate module: a complete server and clients built on the library   |
 
-`stun`, `udpsock` and `hostaddr` depend on the standard library only and are
+`stun`, `udpsock` and `hostaddr` have no external dependencies and are
 useful on their own. The time source is a `timeshim.Clock` from
 `github.com/djylb/timeshim`, the root module's only dependency; a nil clock
 is the real one.
@@ -82,7 +81,7 @@ as is), send whatever the application needs first, then hand the connection
 to `Punch`:
 
 ```go
-conn, err := tls.Dial("tcp", "coordinator.example:4343", tlsConfig)
+conn, err := tls.Dial("tcp", coordinatorAddr, tlsConfig)
 if err != nil {
 	return err
 }
@@ -186,8 +185,8 @@ Once `Attach` returns nil the connection belongs to the session, which closes
 it when the session ends. `Config.OnResult` receives every session's outcome
 as well.
 
-STUN servers are optional. `stun.DefaultServers` lists public ones on
-several continents, mainland China included; `ResolveSTUN` turns names into
+Clients must enable `Options.ThirdPartySTUN` to query third-party servers.
+`stun.DefaultServers` lists public ones. `ResolveSTUN` turns names into
 the addresses the protocol carries. A long-running server keeps them fresh
 with a `natprobe.STUNList` and hands every session the current list through
 `coord.Config.Probe`:
@@ -230,7 +229,7 @@ host's global interface addresses. `SpecSource.SpecFor(conn)` puts the
 address the client's control connection reached first:
 
 ```go
-addrs := natprobe.NewServerAddrs(natprobe.ServerAddrsConfig{Names: []string{"punch.example.net"}, HostPublic: true})
+addrs := natprobe.NewServerAddrs(natprobe.ServerAddrsConfig{Names: []string{coordinatorName}, HostPublic: true})
 go addrs.Run(ctx)
 src := natprobe.SpecSource{Server: probe, STUN: stunList, Addrs: addrs}
 // for each client:
@@ -253,8 +252,12 @@ client's diagnostics carry the hint `server_sees_lan`). Two such clients on one
 LAN connect over it. With a peer elsewhere, the server knows no public address
 of the LAN client, so by default it is reached at the addresses its STUN
 servers and port mapping reported, with direct sends only and a small packet
-cap. `coord.Config.Targets: coord.TargetsVerifiedOnly`
-(`holepunchd -verified-targets-only`) refuses such self-reported addresses. Letting the server see these clients at
+cap. A multi-tenant coordinator can set `Config.Targets` to
+`coord.TargetsVerifiedOnly` (`holepunchd -verified-targets-only`) to exclude
+self-reported public addresses. With either policy,
+`coord.Limits.DestinationPacketsPerMinute` bounds initiated packet grants
+to a destination IP across that coordinator's sessions. Refused grants are
+counted in `coord.Stats.DestinationLimited`. Letting the server see clients at
 their public address (a hairpin with source NAT, or no LAN route to the
 server's public IP) avoids the restriction altogether.
 
@@ -356,9 +359,13 @@ paths quickly:
 
 - Ask for spare paths up front with `Options.MaxPaths` (one per family or
   kind of network), so that losing one path leaves another to move to.
-- Keep the relay attached, at a lower priority than the direct paths, and
-  start a new session as soon as a direct pipe looks dead, not once it is
-  declared dead. Run it over a new control stream (a new stream of the same
+- Start serving streams over the relay immediately. Authenticate the direct
+  transport and verify an application request and response on it. Call
+  `Session.ConfirmTransport(path)` and route new streams to this transport.
+  `Session.Result().Transport` records the first such confirmation for metrics.
+  Let existing streams drain and keep the relay attached for fallback.
+- On path loss, try the remaining confirmed paths, then coalesce requests for
+  a fresh session per peer. Run it over a new control stream (a new stream of the same
   multiplexed connection will do). Nobody waits for it, so offer it as a
   Background session (`coord.SessionOptions.Mode`, `Options.AcceptBackground`),
   which lets a hard pair take its time; add the new path once it succeeds.
@@ -367,10 +374,11 @@ paths quickly:
   `SessionOptions.ClientKeys` entry, public IP and local address, so hosts
   behind one public IP need no identity of their own: it is planned on the
   client's first probe answers instead of waiting for probing to end, so
-  the first punch packet leaves that much earlier; any other client waits
-  for probing as before.
+  the first punch packet leaves that much earlier. A slower address family
+  can join a later round after both sides have verified primary endpoints
+  for it. Its probes have the original session's deadline and budget.
 - On a network change — `hostaddr.Watch` reports one — drop the paths of
-  the interfaces that went away and start a new session at once.
+  the interfaces that went away and notify the same per-peer upgrade worker.
 - The same works to upgrade a relayed link that never punched, paced by
   `NextAttempt`.
 
@@ -390,7 +398,7 @@ mapped, err := stun.Query(ctx, conn, stunServer)
 _ = udpsock.DisableICMPReports(conn)
 if udpsock.IsICMPReport(err) { /* an earlier datagram's fate: read on */ }
 
-// The host's addresses, and which ones are on an overlay such as Tailscale.
+// The host's addresses, and which ones are on an overlay network.
 addrs, err := hostaddr.List()
 for _, a := range addrs {
 	fmt.Println(a.Addr(), a.Interface, a.Kind) // lan, public, overlay or loopback
@@ -413,18 +421,25 @@ git clone https://github.com/djylb/holepunch
 cd holepunch/standalone
 go install ./cmd/...
 
-# server (prints its certificate pin at start)
-holepunchd -listen :4343 -probe-ip 203.0.113.10 -auth-token SECRET
+# Set PROBE_IP to the server address and AUTH_TOKEN to the shared token.
+# The server prints its certificate pin at start.
+holepunchd -listen :4343 -probe-ip "$PROBE_IP" -auth-token "$AUTH_TOKEN"
 
-# a host that exposes local services, and a client that connects to it
-holepunch host    -server 203.0.113.10:4343 -pin PIN -auth-token SECRET -id home -target 127.0.0.1:22
-holepunch connect -server 203.0.113.10:4343 -pin PIN -auth-token SECRET -id home -listen 127.0.0.1:2222
+# Set SERVER to the control address including port, and PIN to the printed pin.
+# TARGET and LISTEN are the service and local forwarding addresses including ports.
+holepunch host    -server "$SERVER" -pin "$PIN" -auth-token "$AUTH_TOKEN" -id home -target "$TARGET"
+holepunch connect -server "$SERVER" -pin "$PIN" -auth-token "$AUTH_TOKEN" -id home -listen "$LISTEN"
 ```
 
 The server needs TCP 4343 and UDP 3478-3480 (`-probe-port`, `-probe-ports`)
-open. By default it hands the clients a built-in list of public STUN servers;
-`-stun HOST:PORT` (repeatable) replaces it and `-stun none` turns STUN off. Run
+open. For optional third-party measurements set `-stun HOST:PORT` on the server
+and `-third-party-stun` on participating clients. Run
 any command with `-h` for all flags.
+
+Set `-accept-background` on both `holepunch host` and `holepunch connect` to
+accept extended background reconnect attempts. Both default to foreground operation.
+
+For rolling upgrades, upgrade the coordinator before the clients. Warm clients may send an expanded early report and later add a verified address family. Upgrade standalone components together for version 2 of the control and forwarding protocols.
 
 ## Testing
 

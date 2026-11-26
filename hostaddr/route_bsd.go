@@ -1,9 +1,10 @@
 //go:build darwin || dragonfly || freebsd || netbsd || openbsd
 
-package portmapper
+package hostaddr
 
 import (
 	"encoding/binary"
+	"net"
 	"net/netip"
 	"runtime"
 	"syscall"
@@ -29,6 +30,7 @@ var (
 // and gateway when they are IPv4 addresses (else invalid), and its netmask's
 // IPv4 bytes, zero when the mask is absent or empty.
 type bsdRoute struct {
+	index   int
 	flags   int
 	dst, gw netip.Addr
 	mask    [4]byte
@@ -37,42 +39,70 @@ type bsdRoute struct {
 
 // systemGateway reads the IPv4 default route from the kernel routing table
 // (sysctl NET_RT_DUMP).
-func systemGateway() (netip.Addr, error) {
-	// RouteRIB is deprecated in favour of golang.org/x/net/route, which the
-	// module does not depend on; it is frozen, and the standard library's
-	// only sysctl by MIB.
-	//nolint:staticcheck // SA1019: see above, the module must not depend on x/net
-	//lint:ignore SA1019 the module must not depend on golang.org/x/net/route; RouteRIB is frozen and is the standard library's only sysctl by MIB
-	//goland:noinspection GoDeprecation
-	rib, err := syscall.RouteRIB(syscall.NET_RT_DUMP, syscall.AF_INET)
-	if err != nil {
-		return netip.Addr{}, err
+func systemGateway(iface net.Interface) (netip.Addr, error) {
+	// Query the size before allocating, then verify the size returned by the read.
+	mib := [...]int32{syscall.CTL_NET, syscall.AF_ROUTE, 0, syscall.AF_INET, syscall.NET_RT_DUMP, 0}
+	var size uintptr
+	read := func(buf []byte) syscall.Errno {
+		_, _, errno := syscall.Syscall6(syscall.SYS___SYSCTL, uintptr(unsafe.Pointer(&mib[0])), uintptr(len(mib)), uintptr(unsafe.Pointer(unsafe.SliceData(buf))), uintptr(unsafe.Pointer(&size)), 0, 0) //nolint:gosec // G103: sysctl requires pointers to the MIB, bounded buffer and size.
+		return errno
 	}
-	return defaultRouteGateway(parseRIB(rib), runtime.GOOS == "darwin" || runtime.GOOS == "ios")
+	for range 4 {
+		if err := read(nil); err != 0 {
+			return netip.Addr{}, err
+		}
+		if size == 0 {
+			return netip.Addr{}, ErrNoDefaultRoute
+		}
+		if size > maxRouteTableBytes {
+			return netip.Addr{}, ErrRouteTableTooLarge
+		}
+		buf := make([]byte, size)
+		if err := read(buf); err != 0 {
+			if err == syscall.ENOMEM {
+				continue
+			}
+			return netip.Addr{}, err
+		}
+		if size > uintptr(len(buf)) {
+			return netip.Addr{}, ErrRouteTableIncomplete
+		}
+		routes, err := parseRIB(buf[:size])
+		if err != nil {
+			return netip.Addr{}, err
+		}
+		return defaultRouteGateway(routes, runtime.GOOS == "darwin" || runtime.GOOS == "ios", iface.Index)
+	}
+	return netip.Addr{}, ErrRouteTableIncomplete
 }
 
-// parseRIB parses the route messages of a NET_RT_DUMP table; a message of
-// another version or too short for its header is skipped, and the table
-// ends at the first message whose length does not fit.
-func parseRIB(b []byte) []bsdRoute {
+// parseRIB parses the route messages of a NET_RT_DUMP table, skipping
+// unrelated messages and rejecting truncated route entries.
+func parseRIB(b []byte) ([]bsdRoute, error) {
 	var out []bsdRoute
 	for len(b) >= 4 {
 		n := int(binary.NativeEndian.Uint16(b))
 		if n < 4 || n > len(b) {
-			break
+			return nil, ErrRouteTableIncomplete
 		}
 		msg := b[:n]
 		b = b[n:]
 		hdr := rtmHeaderLen(msg)
-		if !rtmVersionOK(msg[2]) || msg[3] != syscall.RTM_GET || hdr < rtmAddrsOff+4 || hdr > len(msg) {
+		if !rtmVersionOK(msg[2]) || msg[3] != syscall.RTM_GET {
 			continue
 		}
-		rt := bsdRoute{flags: int(int32(binary.NativeEndian.Uint32(msg[rtmFlagsOff:])))}
+		if hdr < rtmAddrsOff+4 || hdr > len(msg) {
+			return nil, ErrRouteTableIncomplete
+		}
+		rt := bsdRoute{index: int(binary.NativeEndian.Uint16(msg[unsafe.Offsetof(syscall.RtMsghdr{}.Index):])), flags: int(int32(binary.NativeEndian.Uint32(msg[rtmFlagsOff:])))}
 		addrs := binary.NativeEndian.Uint32(msg[rtmAddrsOff:])
 		sas := msg[hdr:]
-		for i := 0; i < syscall.RTAX_MAX && len(sas) > 0; i++ {
+		for i := range syscall.RTAX_MAX {
 			if addrs&(1<<i) == 0 {
 				continue
+			}
+			if len(sas) == 0 {
+				return nil, ErrRouteTableIncomplete
 			}
 			l := int(sas[0])
 			sa := sas[:min(max(l, 1), len(sas))]
@@ -94,13 +124,16 @@ func parseRIB(b []byte) []bsdRoute {
 				step = (l + saAlign - 1) &^ (saAlign - 1)
 			}
 			if step > len(sas) {
-				break
+				return nil, ErrRouteTableIncomplete
 			}
 			sas = sas[step:]
 		}
 		out = append(out, rt)
 	}
-	return out
+	if len(b) != 0 {
+		return nil, ErrRouteTableIncomplete
+	}
+	return out, nil
 }
 
 // inet4Of returns the address of an AF_INET sockaddr (length, family, port,
@@ -115,12 +148,17 @@ func inet4Of(sa []byte) netip.Addr {
 // defaultRouteGateway returns the gateway of the IPv4 default route — an up
 // route through a gateway to 0.0.0.0/0 — in routes. With darwin set, a route
 // that is not scoped to one interface wins over scoped ones.
-func defaultRouteGateway(routes []bsdRoute, darwin bool) (netip.Addr, error) {
+func defaultRouteGateway(routes []bsdRoute, darwin bool, iface int) (netip.Addr, error) {
 	var best netip.Addr
+	var other bool
 	bestScoped := true
 	for _, rt := range routes {
 		if rt.flags&(syscall.RTF_UP|syscall.RTF_GATEWAY) != syscall.RTF_UP|syscall.RTF_GATEWAY ||
 			rt.dst != netip.IPv4Unspecified() || rt.hasMask && rt.mask != [4]byte{} || !rt.gw.IsValid() || rt.gw.IsUnspecified() {
+			continue
+		}
+		if iface != 0 && iface != rt.index {
+			other = true
 			continue
 		}
 		scoped := darwin && rt.flags&darwinIfScope != 0
@@ -128,8 +166,5 @@ func defaultRouteGateway(routes []bsdRoute, darwin bool) (netip.Addr, error) {
 			best, bestScoped = rt.gw, scoped
 		}
 	}
-	if !best.IsValid() {
-		return netip.Addr{}, errNoDefaultRoute
-	}
-	return best, nil
+	return routeResult(best, other)
 }

@@ -90,7 +90,7 @@ func TestAcceptBounded(t *testing.T) {
 	}
 	select {
 	case r := <-reports:
-		if r.OK || r.SessionID != s.ID() {
+		if r.State != proto.TransportFailed || r.SessionID != s.ID() {
 			t.Fatalf("report %+v", r)
 		}
 	case <-time.After(5 * time.Second):
@@ -278,11 +278,17 @@ func TestStreamPolicy(t *testing.T) {
 			t.Fatalf("target %q: %v", target, err)
 		}
 	}
+	if d.Result().Transport != nil {
+		t.Fatal("refused stream confirmed transport")
+	}
 	st, err := conn.OpenStream(context.Background(), "b.test:2")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = st.Close() }()
+	if d.Result().Transport == nil {
+		t.Fatal("successful application request returned without transport confirmation")
+	}
 	roundTrip(t, st, []byte("allowed"))
 	if got := targets.addresses(); len(got) != 1 || got[0] != "b.test:2" {
 		t.Fatalf("dialed %v", got)

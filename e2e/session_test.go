@@ -195,6 +195,7 @@ func (r *run) client(i int) {
 	// The suite measures hole punching, never a tunnel: overlay addresses
 	// are excluded.
 	opts := holepunch.Options{
+		ThirdPartySTUN:  r.w.stun.IsValid(),
 		ControlSecurity: protocol.ControlSecurityInsecureForTesting, Network: r.sides[i].net, TransportMode: "quic",
 		Policy: r.spec.clientPolicy[i], OnProgress: r.spec.onProgress[i], Clock: r.spec.clock[i], ExcludeOverlay: true,
 		MaxPaths: r.spec.maxPaths,
@@ -292,8 +293,13 @@ func (r *run) checkHandoverOpt(send bool) error {
 		got := make(chan error, 1)
 		go func() {
 			buf := make([]byte, 2048)
-			_, _, err := views[to].ReadFromUDPAddrPort(buf)
-			got <- err
+			for {
+				n, _, err := views[to].ReadFromUDPAddrPort(buf)
+				if err != nil || string(buf[:n]) == "e2e-handover-check" {
+					got <- err
+					return
+				}
+			}
 		}()
 		dst := r.out[from].sess.Result().Path.RemoteAddr
 		deadline := time.Now().Add(scaled(winnerCheckWait))

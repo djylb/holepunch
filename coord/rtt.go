@@ -22,8 +22,9 @@ const (
 // rttEstimator keeps a link's latest valid samples; the estimate is their
 // minimum (queueing and processing only make samples larger).
 type rttEstimator struct {
-	samples [rttKeep]time.Duration
-	n       int // samples ever added
+	dispatchLag time.Duration // last measured go queue and client fire lateness, capped
+	samples     [rttKeep]time.Duration
+	n           int // samples ever added
 }
 
 // add records a sample and reports whether it was valid.
@@ -92,6 +93,11 @@ func align(est [2]*rttEstimator, noAlign bool) alignment {
 		a.rtt[1] = a.rtt[0]
 	}
 	o := [2]time.Duration{a.rtt[0] / 2, a.rtt[1] / 2}
+	if !noAlign {
+		for r := range est {
+			o[r] += est[r].dispatchLag
+		}
+	}
 	margin := min(max(marginBase+2*max(est[0].jitter(), est[1].jitter()), marginBase), marginMax)
 	a.d = min(max(o[0], o[1])+margin, startMax)
 	if noAlign {

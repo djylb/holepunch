@@ -1,4 +1,5 @@
-package natprobe
+// Package ratelimit bounds the processing of unauthenticated datagrams.
+package ratelimit
 
 import (
 	"encoding/binary"
@@ -7,18 +8,18 @@ import (
 	"sync"
 )
 
-// srcShards is the number of source limiter shards.
-const srcShards = 16
+// Shards is the number of source limiter shards.
+const Shards = 16
 
-// sourceLimiter is the per-source-prefix token bucket (v4 /32, v6 /64) that
+// Prefixes is the per-source-prefix token bucket (v4 /32, v6 /64) that
 // runs before the route lookup, so a flood of
 // random routes costs a hash and a map lookup each. It is a bounded, sharded
 // LRU of GCRA states whose nodes grow with the prefixes seen, up to the
 // shard's bound: a known prefix costs no allocation, an unknown one grows
 // the shard (amortised) or, at the bound, evicts the least recently used.
-type sourceLimiter struct {
+type Prefixes struct {
 	rate   Rate
-	shards [srcShards]srcShard
+	shards [Shards]srcShard
 }
 
 // srcKey is a source prefix: an IPv4 address, or the upper 64 bits of an
@@ -43,14 +44,14 @@ type srcShard struct {
 	_          [36]byte
 }
 
-// newSourceLimiter returns a limiter for rate holding about size prefixes, or
+// NewPrefixes returns a limiter for rate holding about size prefixes, or
 // nil when rate.PerSec < 0 (disabled).
-func newSourceLimiter(rate Rate, size int) *sourceLimiter {
+func NewPrefixes(rate Rate, size int) *Prefixes {
 	if rate.PerSec < 0 {
 		return nil
 	}
-	per := int32(min(max(size/srcShards, 1), math.MaxInt32))
-	l := &sourceLimiter{rate: rate}
+	per := int32(min(max(size/Shards, 1), math.MaxInt32))
+	l := &Prefixes{rate: rate}
 	for i := range l.shards {
 		sh := &l.shards[i]
 		sh.head, sh.tail, sh.bound = -1, -1, per
@@ -68,8 +69,8 @@ func prefixKey(a netip.Addr) srcKey {
 	return srcKey{v6: true, p: binary.BigEndian.Uint64(b[:8])}
 }
 
-// allow admits one packet from a at monotonic time now (ns).
-func (l *sourceLimiter) allow(a netip.Addr, now int64) bool {
+// Allow admits one packet from a at monotonic time now (ns).
+func (l *Prefixes) Allow(a netip.Addr, now int64) bool {
 	if l == nil {
 		return true
 	}
@@ -87,7 +88,7 @@ func (l *sourceLimiter) allow(a netip.Addr, now int64) bool {
 	} else {
 		i = sh.insert(k)
 	}
-	return gcra(&sh.nodes[i].tat, now, l.rate)
+	return Allow(&sh.nodes[i].tat, now, l.rate)
 }
 
 // insert adds k as the most recent node, evicting the least recent one when

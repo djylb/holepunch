@@ -104,7 +104,7 @@ type AuthRequest struct {
 type TransportReport struct {
 	HostID    string
 	SessionID string
-	OK        bool
+	State     proto.TransportState
 	Detail    string
 }
 

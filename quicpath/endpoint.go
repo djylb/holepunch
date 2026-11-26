@@ -13,6 +13,7 @@ import (
 	"github.com/quic-go/quic-go"
 
 	"github.com/djylb/holepunch"
+	"github.com/djylb/holepunch/internal/life"
 	"github.com/djylb/holepunch/protocol"
 )
 
@@ -37,46 +38,122 @@ var ErrRole = errors.New("quicpath: not this role's side")
 // not the peer's on a path of the socket.
 var errUnexpectedPeer = errors.New("quicpath: not a confirmed peer address")
 
-// Dial connects QUIC to the peer on the session's primary path; this side
-// must be the initiator (ErrRole). It waits at most the session's
-// TransportTimeout, in at most three attempts, and stops at once when the
-// socket is closed or the peer fails the TLS handshake — a pin mismatch.
-// On success the Conn owns sess: its Close closes the QUIC connection, the
-// QUIC transport and the Session. On error, sess stays the caller's, with
-// nothing left reading its socket.
-func Dial(ctx context.Context, sess *holepunch.Session, tlsConf *tls.Config, quicConf *quic.Config) (*Conn, error) {
-	return connect(ctx, sess, tlsConf, quicConf, (*Endpoint).Dial)
+// ErrCleanupFailed means a QUIC resource failed to close. Discard the Session.
+var ErrCleanupFailed = errors.New("quicpath: socket cleanup failed")
+
+// CleanupPendingError means the operation ended while QUIC was returning the
+// Session's sockets. The caller must obtain a nil Wait result before using the Session
+// or its sockets again. A caller discarding the Session may close it at once.
+// Unwrap preserves the failure and the context cancellation or deadline.
+type CleanupPendingError struct {
+	cause   error
+	release *cleanupResult
 }
 
-// Accept waits for the peer's QUIC connection on the session's primary
+func (e *CleanupPendingError) Error() string {
+	return fmt.Sprintf("quicpath: session cleanup pending: %v", e.cause)
+}
+func (e *CleanupPendingError) Unwrap() error { return e.cause }
+
+// Done closes when cleanup finishes. Wait returns its result.
+func (e *CleanupPendingError) Done() <-chan struct{} { return e.release.done }
+
+// Wait waits for cleanup. A nil result returns socket ownership to the caller.
+// An error wraps ErrCleanupFailed and the Session has been discarded.
+func (e *CleanupPendingError) Wait() error { <-e.release.done; return e.release.err }
+
+type cleanupResult struct {
+	done chan struct{}
+	err  error
+}
+
+// Dial connects QUIC to the peer on the primary path, then tries confirmed
+// alternatives within the session's TransportTimeout. This side must be
+// the initiator (ErrRole). Only explicit refusals trigger another handshake
+// on the same path (at most three attempts). A TLS failure ends the dial.
+// On success the Conn owns sess: its Close closes the QUIC connection, the
+// QUIC transport and the Session. An ordinary error returns ownership to the caller.
+// For *CleanupPendingError, Wait reports when ownership returns. ErrCleanupFailed
+// means cleanup discarded the session.
+func Dial(ctx context.Context, sess *holepunch.Session, tlsConf *tls.Config, quicConf *quic.Config) (*Conn, error) {
+	return connect(ctx, sess, tlsConf, quicConf, (*Endpoint).dialPaths)
+}
+
+// Accept waits for the peer's QUIC connection on any confirmed
 // path; this side must be the responder (ErrRole). It waits at most the
 // session's TransportTimeout and takes connections from the path's
-// confirmed peer address only. Once it has one it stops listening. On
-// success the Conn owns sess, as with Dial; on error, sess stays the
-// caller's, with nothing left reading its socket.
+// confirmed peer addresses only. Once it has one it stops listening. On
+// success and on failure, socket ownership follows the same rules as Dial.
 func Accept(ctx context.Context, sess *holepunch.Session, tlsConf *tls.Config, quicConf *quic.Config) (*Conn, error) {
-	c, err := connect(ctx, sess, tlsConf, quicConf, (*Endpoint).Accept)
-	if err == nil {
-		c.ep.stopListening()
-	}
-	return c, err
+	return connect(ctx, sess, tlsConf, quicConf, (*Endpoint).acceptPaths)
 }
 
-// connect runs one pipe on the primary path of a private Endpoint, which
+// connect runs one pipe on a confirmed path of a private Endpoint, which
 // the Conn then owns.
 func connect(ctx context.Context, sess *holepunch.Session, tlsConf *tls.Config, quicConf *quic.Config,
-	open func(*Endpoint, context.Context, int) (*Conn, error)) (*Conn, error) {
+	open func(*Endpoint, context.Context) (*Conn, error)) (*Conn, error) {
 	e, err := NewEndpoint(sess, tlsConf, quicConf)
 	if err != nil {
 		return nil, err
 	}
-	c, err := open(e, ctx, 0)
-	if err != nil {
-		e.shutdown(false)
+	ctx, cancel := context.WithTimeout(ctx, e.timeout)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	c.own = true
-	return c, nil
+	type outcome struct {
+		c   *Conn
+		err error
+	}
+	result := make(chan outcome)
+	release := &cleanupResult{done: make(chan struct{})}
+	e.workers.Go("quic.connect", func(context.Context) {
+		var r outcome
+		pe := life.Safe("quic.connect", func() {
+			r.c, r.err = open(e, ctx)
+			if r.err == nil {
+				if e.role == protocol.RoleResponder {
+					e.stopListening()
+				}
+				r.c.own = true
+			}
+		})
+		if pe != nil {
+			r.err = pe
+		}
+		select {
+		case result <- r:
+			if r.err == nil {
+				return // the caller accepted ownership of the Conn
+			}
+		case <-ctx.Done():
+		}
+		defer close(release.done)
+		release.err = e.shutdown(false)
+	})
+	select {
+	case r := <-result:
+		if r.err == nil {
+			return r.c, nil
+		}
+		err = r.err
+	case <-ctx.Done():
+		err = ctx.Err()
+	}
+	select {
+	case <-release.done:
+		return nil, errors.Join(err, release.err)
+	case <-ctx.Done():
+		select {
+		case <-release.done:
+			return nil, errors.Join(err, release.err)
+		default:
+		}
+		if !errors.Is(err, ctx.Err()) {
+			err = errors.Join(err, ctx.Err())
+		}
+		return nil, &CleanupPendingError{cause: err, release: release}
+	}
 }
 
 // Endpoint runs QUIC pipes on every confirmed path of a session, the extra
@@ -103,12 +180,79 @@ type Endpoint struct {
 	quic    *quic.Config // the caller's (a copy); nil for none
 	timeout time.Duration
 
-	mu     sync.Mutex
-	conns  map[*Conn]struct{}
-	closed bool
+	mu               sync.Mutex
+	conns            map[*Conn]struct{}
+	listenersStopped bool
+	closed           bool
+	workers          *life.Group
 
-	closeOnce sync.Once
-	closeErr  error
+	initializers sync.WaitGroup // listener attempts started under mu
+	cleanupErr   error          // protected by mu
+	dialers      sync.WaitGroup // started under mu before Close
+	closeOnce    sync.Once
+	closeErr     error
+}
+
+// dialPaths gives each remaining path a share of the remaining time. Only
+// one connection is attempted at once, so both sides select the same pipe.
+func (e *Endpoint) dialPaths(ctx context.Context) (*Conn, error) {
+	deadline, _ := ctx.Deadline()
+	var last error
+	for i := range e.paths {
+		attempt, cancel := context.WithTimeout(ctx, time.Until(deadline)/time.Duration(len(e.paths)-i))
+		c, err := e.Dial(attempt, i)
+		cancel()
+		if err == nil {
+			return c, nil
+		}
+		last = err
+		var te *quic.TransportError
+		if ctx.Err() != nil || errors.Is(err, ErrRole) || errors.Is(err, ErrPin) || (errors.As(err, &te) && te.ErrorCode.IsCryptoError()) {
+			break
+		}
+	}
+	return nil, last
+}
+
+func (e *Endpoint) acceptPaths(ctx context.Context) (*Conn, error) {
+	if len(e.paths) == 1 {
+		return e.Accept(ctx, 0)
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	type outcome struct {
+		c   *Conn
+		err error
+	}
+	results := make(chan outcome, len(e.paths))
+	for i := range e.paths {
+		e.workers.Go("quic.accept", func(context.Context) {
+			var r outcome
+			if pe := life.Safe("quic.accept", func() { r.c, r.err = e.Accept(ctx, i) }); pe != nil {
+				r.err = pe
+			}
+			results <- r
+		})
+	}
+	var chosen *Conn
+	var last error
+	for range e.paths {
+		r := <-results
+		if r.err != nil {
+			last = r.err
+			continue
+		}
+		if chosen == nil {
+			chosen = r.c
+			cancel()
+		} else {
+			_ = r.c.Close()
+		}
+	}
+	if chosen != nil {
+		return chosen, nil
+	}
+	return nil, last
 }
 
 // NewEndpoint takes over sess. Its pipes use tlsConf — a client
@@ -134,6 +278,7 @@ func NewEndpoint(sess *holepunch.Session, tlsConf *tls.Config, quicConf *quic.Co
 		tls:     tlsConf.Clone(),
 		timeout: res.TransportTimeout,
 		conns:   make(map[*Conn]struct{}),
+		workers: life.New(context.Background()),
 	}
 	if e.timeout <= 0 {
 		e.timeout = defaultTransportTimeout
@@ -141,20 +286,12 @@ func NewEndpoint(sess *holepunch.Session, tlsConf *tls.Config, quicConf *quic.Co
 	if quicConf != nil {
 		e.quic = quicConf.Clone()
 	}
+	for _, pc := range sess.PacketConns() {
+		e.socks = append(e.socks, &socket{pc: pc, changed: make(chan struct{})})
+	}
 	for i, p := range e.paths {
 		e.paths[i].RemoteAddr = unmap(p.RemoteAddr)
-		var s *socket
-		for _, x := range e.socks {
-			if sameConn(x.pc, p.Conn) {
-				s = x
-				break
-			}
-		}
-		if s == nil {
-			s = &socket{pc: p.Conn, changed: make(chan struct{})}
-			e.socks = append(e.socks, s)
-		}
-		e.pathOf = append(e.pathOf, s)
+		e.pathOf = append(e.pathOf, e.socks[p.SocketIndex])
 	}
 	return e, nil
 }
@@ -166,12 +303,8 @@ func (e *Endpoint) Session() *holepunch.Session { return e.sess }
 // indexes of Dial and Accept.
 func (e *Endpoint) Paths() []holepunch.Path {
 	out := make([]holepunch.Path, len(e.paths))
-	copy(out, e.paths)
-	for i := range out {
-		if pm := out[i].PortMapping; pm != nil {
-			c := *pm
-			out[i].PortMapping = &c
-		}
+	for i, p := range e.paths {
+		out[i] = p.Clone()
 	}
 	return out
 }
@@ -184,28 +317,88 @@ func (e *Endpoint) Dial(ctx context.Context, i int) (*Conn, error) {
 	if e.role != protocol.RoleInitiator {
 		return nil, fmt.Errorf("%w: the %s accepts", ErrRole, e.role)
 	}
-	p, tr, _, err := e.open(i)
+	ctx, cancel := context.WithTimeout(ctx, e.timeout)
+	defer cancel()
+	p, s, err := e.path(i)
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, e.timeout)
-	defer cancel()
+	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		return nil, ErrClosed
+	}
+	if err := ctx.Err(); err != nil {
+		e.mu.Unlock()
+		return nil, err
+	}
+	if s.tr == nil {
+		s.tr = &quic.Transport{Conn: s.pc}
+	}
+	s.dialing++
+	e.dialers.Add(1)
+	e.mu.Unlock()
+	type outcome struct {
+		qc  *quic.Conn
+		err error
+	}
+	result := make(chan outcome)
+	e.workers.Go("quic.dial", func(context.Context) {
+		defer e.dialers.Done()
+		defer e.dialEnded(s)
+		var qc *quic.Conn
+		var err error
+		if pe := life.Safe("dial", func() { qc, err = e.dial(ctx, s.tr, p) }); pe != nil {
+			err = pe
+		}
+		select {
+		case result <- outcome{qc, err}:
+		case <-ctx.Done():
+			if qc != nil {
+				_ = qc.CloseWithError(codeClosed, "closed")
+			}
+		}
+	})
+	select {
+	case r := <-result:
+		if r.err != nil {
+			return nil, r.err
+		}
+		return e.track(r.qc, p)
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-e.workers.Context().Done():
+		return nil, ErrClosed
+	}
+}
+
+// dialEnded closes a transport whose last dial was still initializing
+// inside quic-go when Close took ownership of its socket.
+func (e *Endpoint) dialEnded(s *socket) {
+	e.mu.Lock()
+	s.dialing--
+	closeTransport := s.dialing == 0 && s.closeAfterDials
+	e.mu.Unlock()
+	if closeTransport {
+		e.recordCleanup(s.close())
+	}
+}
+
+func (e *Endpoint) dial(ctx context.Context, tr *quic.Transport, p holepunch.Path) (*quic.Conn, error) {
 	conf := pathConfig(e.quic, p, e.timeout)
 	remote := net.UDPAddrFromAddrPort(p.RemoteAddr)
 	var last error
 	for attempt := 1; ; attempt++ {
 		qc, err := tr.Dial(ctx, remote, e.tls, conf)
 		if err == nil {
-			return e.track(qc, p)
+			return qc, nil
 		}
 		last = err
 		if attempt >= maxDialAttempts || ctx.Err() != nil || final(err) || !pause(ctx, dialRetryDelay) {
 			break
 		}
 	}
-	if errors.Is(last, net.ErrClosed) {
-		return nil, fmt.Errorf("%w: dial %v: %w", ErrClosed, p.RemoteAddr, last)
-	}
+	last = classify(last)
 	return nil, fmt.Errorf("quicpath: dial %v: %w", p.RemoteAddr, last)
 }
 
@@ -217,13 +410,16 @@ func (e *Endpoint) Accept(ctx context.Context, i int) (*Conn, error) {
 	if e.role != protocol.RoleResponder {
 		return nil, fmt.Errorf("%w: the %s dials", ErrRole, e.role)
 	}
-	p, _, ln, err := e.open(i)
+	ctx, cancel := context.WithTimeout(ctx, e.timeout)
+	defer cancel()
+	p, s, err := e.path(i)
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, e.timeout)
-	defer cancel()
-	s := e.pathOf[i]
+	ln, err := e.listener(ctx, s, p)
+	if err != nil {
+		return nil, err
+	}
 	qc, err := s.accept(ctx, ln, p.RemoteAddr, func(a netip.AddrPort) bool {
 		_, ok := e.pathFrom(s, a)
 		return ok
@@ -237,61 +433,146 @@ func (e *Endpoint) Accept(ctx context.Context, i int) (*Conn, error) {
 // Close closes every pipe, telling the peer, then the QUIC transports and
 // the Session, and returns the Session's error. It is idempotent.
 func (e *Endpoint) Close() error {
-	e.shutdown(true)
-	return e.closeErr
+	return e.shutdown(true)
 }
 
 // shutdown closes the pipes and the transports, and the session if
 // closeSession; only the first call acts.
-func (e *Endpoint) shutdown(closeSession bool) {
+func (e *Endpoint) shutdown(closeSession bool) error {
 	e.closeOnce.Do(func() {
 		e.mu.Lock()
 		e.closed = true
+		e.workers.Fail(ErrClosed)
+		var sockets []*socket
+		for _, s := range e.socks {
+			if s.dialing > 0 {
+				s.closeAfterDials = true
+			} else {
+				sockets = append(sockets, s)
+			}
+		}
 		conns := e.conns
 		e.conns = nil
 		e.mu.Unlock()
 		for c := range conns {
-			_ = c.qc.CloseWithError(codeClosed, "closed")
+			e.recordCleanup(closeResource(func() error { return c.qc.CloseWithError(codeClosed, "closed") }))
 		}
-		for _, s := range e.socks {
-			s.close()
+		for _, s := range sockets {
+			e.recordCleanup(s.close())
 		}
-		if closeSession {
-			e.closeErr = e.sess.Close()
+		if !closeSession {
+			e.initializers.Wait()
+			e.dialers.Wait()
 		}
+		e.mu.Lock()
+		failure := e.cleanupErr
+		e.mu.Unlock()
+		if closeSession || failure != nil {
+			e.closeErr = closeResource(e.sess.Close)
+		}
+		e.closeErr = errors.Join(failure, e.closeErr)
 	})
+	return e.closeErr
 }
 
-// open checks path i and returns it with its socket's transport and, for
-// the responder, listener, creating them at the first use of the socket.
-func (e *Endpoint) open(i int) (holepunch.Path, *quic.Transport, *quic.Listener, error) {
+// closeResource isolates a resource's external callbacks so cleanup can continue.
+func closeResource(closeFn func() error) error {
+	var err error
+	if pe := life.Safe("quic.close", func() { err = closeFn() }); pe != nil {
+		err = pe
+	}
+	if err != nil {
+		return errors.Join(ErrCleanupFailed, err)
+	}
+	return nil
+}
+
+func (e *Endpoint) recordCleanup(err error) {
+	if err != nil {
+		e.mu.Lock()
+		e.cleanupErr = errors.Join(e.cleanupErr, err)
+		e.mu.Unlock()
+	}
+}
+
+func (e *Endpoint) path(i int) (holepunch.Path, *socket, error) {
 	if i < 0 || i >= len(e.paths) {
-		return holepunch.Path{}, nil, nil, fmt.Errorf("quicpath: no path %d (the session has %d)", i, len(e.paths))
+		return holepunch.Path{}, nil, fmt.Errorf("quicpath: no path %d (the session has %d)", i, len(e.paths))
 	}
-	p, s := e.paths[i], e.pathOf[i]
+	return e.paths[i], e.pathOf[i], nil
+}
+
+func (e *Endpoint) listener(ctx context.Context, s *socket, p holepunch.Path) (*quic.Listener, error) {
 	e.mu.Lock()
-	defer e.mu.Unlock()
 	if e.closed {
-		return p, nil, nil, ErrClosed
+		e.mu.Unlock()
+		return nil, ErrClosed
 	}
-	if s.tr == nil {
-		// Defensive: the session handed the socket over with clear
-		// deadlines, and quic-go expects none.
-		if err := s.pc.SetDeadline(time.Time{}); err != nil {
-			return p, nil, nil, fmt.Errorf("quicpath: socket: %w", err)
-		}
-		tr := &quic.Transport{Conn: s.pc}
-		if e.role == protocol.RoleResponder {
-			ln, err := tr.Listen(e.tls, e.listenConfig(s, p))
-			if err != nil {
-				_ = tr.Close()
-				return p, nil, nil, fmt.Errorf("quicpath: listen: %w", err)
-			}
-			s.ln = ln
-		}
-		s.tr = tr
+	if err := ctx.Err(); err != nil {
+		e.mu.Unlock()
+		return nil, err
 	}
-	return p, s.tr, s.ln, nil
+	if e.listenersStopped {
+		e.mu.Unlock()
+		return nil, ErrClosed
+	}
+	attempt := s.opening
+	if attempt == nil {
+		attempt = &listenAttempt{done: make(chan struct{})}
+		s.opening = attempt
+		e.initializers.Add(1)
+		e.workers.Go("quic.listen", func(context.Context) {
+			defer e.initializers.Done()
+			e.listen(s, p, attempt)
+		})
+	}
+	e.mu.Unlock()
+	select {
+	case <-attempt.done:
+		return attempt.ln, attempt.err
+	case <-e.workers.Context().Done():
+		return nil, ErrClosed
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+type listenAttempt struct {
+	done chan struct{}
+	ln   *quic.Listener
+	err  error
+}
+
+// listen publishes one attempt's immutable result. A failed attempt keeps
+// its slot until the transport has finished returning the socket.
+func (e *Endpoint) listen(s *socket, p holepunch.Path, a *listenAttempt) {
+	tr := &quic.Transport{Conn: s.pc}
+	var ln *quic.Listener
+	var err error
+	if pe := life.Safe("listen", func() { ln, err = tr.Listen(e.tls, e.listenConfig(s, p)) }); pe != nil {
+		err = pe
+	}
+	e.mu.Lock()
+	if e.closed || e.listenersStopped {
+		err = ErrClosed
+	}
+	if err == nil {
+		s.tr, s.ln, a.ln = tr, ln, ln
+		close(a.done)
+		e.mu.Unlock()
+		return
+	}
+	e.mu.Unlock()
+	failed := socket{tr: tr, ln: ln}
+	cleanup := failed.close()
+	e.recordCleanup(cleanup)
+	a.err = fmt.Errorf("quicpath: listen: %w", errors.Join(err, cleanup))
+	e.mu.Lock()
+	if cleanup == nil {
+		s.opening = nil
+	}
+	close(a.done)
+	e.mu.Unlock()
 }
 
 // listenConfig is the configuration of s's listener: each incoming
@@ -315,7 +596,11 @@ func (e *Endpoint) listenConfig(s *socket, first holepunch.Path) *quic.Config {
 		}
 		base := e.quic
 		if user != nil {
-			c, err := user(info)
+			var c *quic.Config
+			var err error
+			if pe := life.Safe("GetConfigForClient", func() { c, err = user(info) }); pe != nil {
+				return nil, pe
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -366,10 +651,14 @@ func (e *Endpoint) untrack(c *Conn) {
 // stopListening closes the responder's listeners; the pipes stay.
 func (e *Endpoint) stopListening() {
 	e.mu.Lock()
-	defer e.mu.Unlock()
+	e.listenersStopped = true
+	e.mu.Unlock()
 	for _, s := range e.socks {
-		if s.ln != nil {
-			_ = s.ln.Close()
+		e.mu.Lock()
+		ln := s.ln
+		e.mu.Unlock()
+		if ln != nil {
+			_ = ln.Close()
 		}
 	}
 }
@@ -377,9 +666,12 @@ func (e *Endpoint) stopListening() {
 // socket is one distinct socket of the session and the QUIC transport that
 // reads it.
 type socket struct {
-	pc net.PacketConn
-	tr *quic.Transport // set once, under Endpoint.mu
-	ln *quic.Listener  // the responder's; set once, under Endpoint.mu
+	dialing         int            // active dial workers under Endpoint.mu
+	closeAfterDials bool           // last worker owns transport cleanup
+	opening         *listenAttempt // current or successful initialization, guarded by Endpoint.mu
+	pc              net.PacketConn
+	tr              *quic.Transport // set once, under Endpoint.mu
+	ln              *quic.Listener  // the responder's; set once, under Endpoint.mu
 
 	mu        sync.Mutex
 	accepting bool                          // an Accept is reading ln
@@ -420,11 +712,14 @@ func (s *socket) accept(ctx context.Context, ln *quic.Listener, peer netip.AddrP
 			got     *quic.Conn
 			discard *quic.Conn
 			code    quic.ApplicationErrorCode
+			from    netip.AddrPort
 		)
+		if err == nil {
+			from, _ = addrPort(qc.RemoteAddr())
+		}
 		s.mu.Lock()
 		s.accepting = false
 		if err == nil {
-			from, _ := addrPort(qc.RemoteAddr())
 			switch {
 			case from == peer:
 				got = qc
@@ -455,20 +750,25 @@ func (s *socket) accept(ctx context.Context, ln *quic.Listener, peer netip.AddrP
 
 // close closes the parked connections, the listener and the transport; the
 // socket itself stays open.
-func (s *socket) close() {
+func (s *socket) close() error {
+	var err error
 	s.mu.Lock()
 	parked := s.parked
 	s.parked = nil
 	s.mu.Unlock()
 	for _, qc := range parked {
-		_ = qc.CloseWithError(codeClosed, "closed")
+		err = errors.Join(err, closeResource(func() error { return qc.CloseWithError(codeClosed, "closed") }))
 	}
 	if s.ln != nil {
-		_ = s.ln.Close()
+		err = errors.Join(err, closeResource(s.ln.Close))
 	}
 	if s.tr != nil {
-		_ = s.tr.Close()
+		err = errors.Join(err, closeResource(s.tr.Close))
+		// Transport.Close interrupts its read loop but ignores deadline errors.
+		// Verify the socket is readable again before returning ownership.
+		err = errors.Join(err, closeResource(func() error { return s.tr.Conn.SetReadDeadline(time.Time{}) }))
 	}
+	return err
 }
 
 // pathConfig completes base (nil for none) with the path's defaults: the
@@ -498,15 +798,10 @@ func pathConfig(base *quic.Config, p holepunch.Path, transport time.Duration) *q
 	return c
 }
 
-// final reports a dial error that another attempt cannot cure: a closed
-// socket or transport (net.ErrClosed covers quic-go's transport-closed error
-// too), or a TLS failure such as a pin mismatch.
+// Only an explicit remote refusal may clear up on the next attempt.
 func final(err error) bool {
-	if errors.Is(err, net.ErrClosed) {
-		return true
-	}
 	var te *quic.TransportError
-	return errors.As(err, &te) && te.ErrorCode.IsCryptoError()
+	return !errors.As(err, &te) || !te.Remote || te.ErrorCode != quic.ConnectionRefused
 }
 
 // pause waits d unless ctx ends first; it reports whether the wait
@@ -534,7 +829,11 @@ func addrPort(a net.Addr) (netip.AddrPort, bool) {
 		}
 		return unmap(a.AddrPort()), true
 	}
-	ap, err := netip.ParseAddrPort(a.String())
+	var address string
+	if pe := life.Safe("quic.peerAddress", func() { address = a.String() }); pe != nil {
+		return netip.AddrPort{}, false
+	}
+	ap, err := netip.ParseAddrPort(address)
 	if err != nil {
 		return netip.AddrPort{}, false
 	}
@@ -543,16 +842,4 @@ func addrPort(a net.Addr) (netip.AddrPort, bool) {
 
 func unmap(ap netip.AddrPort) netip.AddrPort {
 	return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
-}
-
-// sameConn reports whether a and b are the same socket. A conn whose
-// dynamic type == cannot compare would panic; such conns count as
-// different, as they do for Session.PacketConns.
-func sameConn(a, b net.PacketConn) (same bool) {
-	defer func() {
-		if recover() != nil {
-			same = false
-		}
-	}()
-	return a == b
 }

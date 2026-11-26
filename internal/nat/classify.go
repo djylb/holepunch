@@ -183,7 +183,7 @@ func (t *ObsTable) classifyFilteringLocked(tr *protocol.Traits, p SocketMeta, sc
 	case es > 0 || as > 0 || unsolicited:
 		tr.Filtering, tr.FilteringConf = protocol.FiltNotPDF, protocol.ConfHigh
 		switch {
-		case as > 0 || unsolicited || tr.NoNAT == protocol.TriTrue:
+		case as > 0 || unsolicited:
 			tr.Filtering = protocol.FiltEIF
 		case ad > 0:
 			tr.Filtering, tr.FilteringConf = protocol.FiltADF, confIf(ad >= 2, protocol.ConfHigh, protocol.ConfMedium)

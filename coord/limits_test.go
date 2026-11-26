@@ -425,3 +425,18 @@ func TestMemoryBounds(t *testing.T) {
 		t.Fatalf("%d port mappings queued", len(st.rounds.portmap[1]))
 	}
 }
+
+func TestDestinationGrantAcrossSessions(t *testing.T) {
+	now := time.Now()
+	l := newLimiter(Limits{DestinationPacketsPerMinute: 4, MaxKeys: 16}, now)
+	ips := map[netip.Addr]struct{}{netip.IPv4Unspecified().Next(): {}}
+	if !l.grantDestinations(now, ips, 3) || l.grantDestinations(now, ips, 2) ||
+		!l.grantDestinations(now, ips, 1) || !l.grantDestinations(now.Add(time.Minute), ips, 4) || l.destinationLimited.Load() != 1 {
+		t.Fatal("destination quota did not carry across grants")
+	}
+	// A delayed session that sampled the clock before the last grant cannot
+	// move the refill point back and replenish the same minute twice.
+	if l.grantDestinations(now, ips, 1) || l.grantDestinations(now.Add(time.Minute), ips, 1) {
+		t.Fatal("late clock sample reopened the allowance")
+	}
+}

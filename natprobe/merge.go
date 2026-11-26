@@ -36,8 +36,7 @@ import (
 //   - with opts.Warm — an early report, as little as one answered probe — a
 //     family whose key has a remembered endpoint-independent mapping (EIM,
 //     TraitsMemory.Recall) that its samples do not contradict takes what
-//     the samples leave unknown from it; the result is Warm when every
-//     family with a sample is completed so. Any other remembered mapping —
+//     the samples leave unknown from it; the result marks that family Warm. Any other remembered mapping —
 //     its planning needs the filtering and allocation measured now — a
 //     dependent mapping or several exits measured now, a preserving NAT
 //     seen at another port than the socket's, a LAN-observed family or no
@@ -82,7 +81,6 @@ func (h *handle) merge(role protocol.Role, rep protocol.ProbeReport, mem TraitsM
 	}
 	obs := h.Observations(role)
 	var seen []protocol.Family
-	warm, cold := false, false
 	for _, fr := range rep.Families {
 		if !fr.Family.Valid() || slices.Contains(seen, fr.Family) {
 			continue
@@ -94,10 +92,9 @@ func (h *handle) merge(role protocol.Role, rep protocol.ProbeReport, mem TraitsM
 			res.Raw.Families = append(res.Raw.Families, raw)
 		}
 		if view.Traits.Samples > 0 {
-			warm, cold = warm || w, cold || !w
+			res.Warm[fr.Family.Index()] = w
 		}
 	}
-	res.Warm = opts.Warm && warm && !cold
 	if mem == nil {
 		res.Raw = res.View
 	}

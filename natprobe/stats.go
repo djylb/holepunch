@@ -12,7 +12,7 @@ type ServerStats struct {
 	BadObserver                  uint64 // aux observer id ≠ the listener's
 	RateSession, Budget, Replay  uint64 // (session, role) rate, lifetime budget, replay window
 	Acks, Extras, Alts           uint64 // replies sent
-	Openers                      uint64 // authentic probes that came as an opener; their replies left as openers too
+	Openers                      uint64 // authentic probes that arrived as an opener
 	SandwichEvents               uint64 // sandwich probes queued for the coordinator
 	SandwichDropped              uint64 // sandwich queue full or closed
 	Panics                       uint64 // recovered: per packet, reader loops, sinks

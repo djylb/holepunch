@@ -34,7 +34,7 @@ func FuzzDispatch(f *testing.F) {
 	from := netip.MustParseAddrPort("198.51.100.7:4000")
 	f.Fuzz(func(t *testing.T, pkt []byte, punching bool) {
 		rt.punch.setActive(punching)
-		rt.dispatch(s, append([]byte(nil), pkt...), from)
+		rt.dispatch(s, append([]byte(nil), pkt...), from, nil)
 		if got := rt.fam(protocol.FamilyUDP4).cnt.byStage[txReply].Load(); got != 0 {
 			t.Fatalf("answered a forged packet (%d replies)", got)
 		}
@@ -119,7 +119,7 @@ func BenchmarkDispatchPunch(b *testing.B) {
 	b.ResetTimer()
 	for i := range b.N {
 		s.rate.tokens = preRateBurst // measure the pipeline, not the flood limit
-		rt.dispatch(s, pkts[i], from)
+		rt.dispatch(s, pkts[i], from, nil)
 	}
 }
 

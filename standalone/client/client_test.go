@@ -109,7 +109,7 @@ func TestOpenServe(t *testing.T) {
 	serve(t, hostC, client.Registration{HostID: "office", Metadata: map[string]string{"os": "linux"}, TransportMode: echoMode},
 		func(ctx context.Context, s *client.Session) {
 			hostSessions <- s
-			if err := s.ReportTransport(true, "echo"); err != nil {
+			if err := s.ReportTransport(proto.TransportDiagnostic, "echo"); err != nil {
 				t.Errorf("report: %v", err)
 			}
 			echo(ctx, s)
@@ -142,7 +142,7 @@ func TestOpenServe(t *testing.T) {
 	if _, ok := s.PacketConn().(interface{ Dropped() uint64 }); !ok {
 		t.Fatal("PacketConn is not the residual filter")
 	}
-	if err := s.ReportTransport(true, ""); !errors.Is(err, client.ErrNoLink) {
+	if err := s.ReportTransport(proto.TransportDiagnostic, ""); !errors.Is(err, client.ErrNoLink) {
 		t.Fatalf("dialer report: %v", err)
 	}
 	hs := <-hostSessions
@@ -151,7 +151,7 @@ func TestOpenServe(t *testing.T) {
 	}
 	select {
 	case r := <-reports:
-		if r.SessionID != s.ID() || !r.OK || r.Detail != "echo" || r.HostID != "office" {
+		if r.SessionID != s.ID() || r.State != proto.TransportDiagnostic || r.Detail != "echo" || r.HostID != "office" {
 			t.Fatalf("report %+v", r)
 		}
 	case <-time.After(5 * time.Second):

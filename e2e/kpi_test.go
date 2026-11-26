@@ -4,54 +4,70 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"net/netip"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"testing"
 	"time"
+
+	"github.com/djylb/holepunch/protocol"
+
+	"github.com/djylb/holepunch/e2e/internal/kpi"
 )
 
 // cellKPI is the kpi.json of one cell.
 type cellKPI struct {
-	Cell              string         `json:"cell"`
-	Group             string         `json:"group"`
-	Class             string         `json:"class"`
-	Base              string         `json:"base"`
-	Level             string         `json:"level"`
-	Ablation          string         `json:"ablation"`
-	Runs              int            `json:"runs"`
-	Seeds             []int64        `json:"seeds"`
-	Successes         int            `json:"successes"`
-	SuccessRate       float64        `json:"success_rate"`
-	HalfConfirmedRate float64        `json:"half_confirmed_rate"`
-	ConfirmMs         quantiles      `json:"confirm_ms"` // successful runs, the slower side
-	PacketsPerSide    quantiles      `json:"packets_per_side"`
-	HostPacketsSide   quantiles      `json:"host_packets_per_side"`
-	PeakPPS1s         int            `json:"peak_pps_1s"`
-	PeakPPS100ms      int            `json:"peak_pps_100ms"`
-	PeakPPSInitiated  int            `json:"peak_pps_initiated"`
-	DistinctPorts     int            `json:"distinct_ports_per_ip_10s"`
-	MaxConsecutiveRun int            `json:"max_consecutive_run"`
-	ScanBans          uint64         `json:"scan_bans"`
-	FilteredInbound   quantiles      `json:"filtered_inbound"`
-	Rounds            quantiles      `json:"rounds"`
-	RoundClass        map[string]int `json:"round_class"`
-	VariantSequence   map[string]int `json:"variant_sequence"`
-	ControlFrames     quantiles      `json:"control_frames_per_session"`
-	RefreshRuns       int            `json:"refresh_runs"` // runs with an anchor refresh
-	FirstSendSkewMs   quantiles      `json:"first_send_skew_ms"`
-	FireSkewMs        quantiles      `json:"fire_skew_ms"`
-	ConfirmRound      quantiles      `json:"confirm_round"`
-	FailureCodes      map[string]int `json:"failure_codes"`
-	CandKinds         map[string]int `json:"cand_kinds,omitempty"`
-	Families          map[string]int `json:"families,omitempty"`
-	Paths             map[string]int `json:"paths,omitempty"` // successful runs' sides by how many paths they handed over
-	MaxClass          map[string]int `json:"max_class"`
-	PModel            float64        `json:"p_model,omitempty"` // mean over runs (model class)
-	Gate              string         `json:"gate"`
-	Pass              bool           `json:"pass"`
-	Problems          []string       `json:"problems,omitempty"`
-	RunsDetail        []runMetrics   `json:"runs_detail,omitempty"`
-	Elapsed           string         `json:"elapsed"`
+	RoundCosts         map[string]kpi.RoundCost `json:"round_costs,omitempty"`
+	MaxProcs           int                      `json:"gomaxprocs"`
+	ParallelCells      int                      `json:"parallel_cell_limit"`
+	ContactRuns        int                      `json:"contact_runs"`
+	PeakSocketsPerSide uint64                   `json:"peak_sockets_per_side"`
+	Cell               string                   `json:"cell"`
+	Group              string                   `json:"group"`
+	Class              string                   `json:"class"`
+	Base               string                   `json:"base"`
+	Level              string                   `json:"level"`
+	Ablation           string                   `json:"ablation"`
+	Runs               int                      `json:"runs"`
+	Seeds              []int64                  `json:"seeds"`
+	Successes          int                      `json:"successes"`
+	CarrierChecks      int                      `json:"carrier_checks"`
+	CarrierSuccesses   int                      `json:"carrier_successes"`
+	CarrierRate95      *[2]float64              `json:"carrier_check_rate_95ci,omitempty"`
+	SuccessRate95      [2]float64               `json:"success_rate_95ci"`
+	SuccessRate        float64                  `json:"success_rate"`
+	HalfConfirmedRate  float64                  `json:"half_confirmed_rate"`
+	ConfirmMs          quantiles                `json:"confirm_ms"` // successful runs, the slower side
+	PacketsPerSide     quantiles                `json:"packets_per_side"`
+	HostPacketsSide    quantiles                `json:"host_packets_per_side"`
+	PeakPPS1s          int                      `json:"peak_pps_1s"`
+	PeakPPS100ms       int                      `json:"peak_pps_100ms"`
+	PeakPPSInitiated   int                      `json:"peak_pps_initiated"`
+	DistinctPorts      int                      `json:"distinct_ports_per_ip_10s"`
+	MaxConsecutiveRun  int                      `json:"max_consecutive_run"`
+	ScanBans           uint64                   `json:"scan_bans"`
+	FilteredInbound    quantiles                `json:"filtered_inbound"`
+	Rounds             quantiles                `json:"rounds"`
+	RoundClass         map[string]int           `json:"round_class"`
+	VariantSequence    map[string]int           `json:"variant_sequence"`
+	ControlFrames      quantiles                `json:"control_frames_per_session"`
+	RefreshRuns        int                      `json:"refresh_runs"` // runs with an anchor refresh
+	FirstSendSkewMs    quantiles                `json:"first_send_skew_ms"`
+	FireSkewMs         quantiles                `json:"fire_skew_ms"`
+	ConfirmRound       quantiles                `json:"confirm_round"`
+	FailureCodes       map[string]int           `json:"failure_codes"`
+	CandKinds          map[string]int           `json:"cand_kinds,omitempty"`
+	Families           map[string]int           `json:"families,omitempty"`
+	Paths              map[string]int           `json:"paths,omitempty"` // successful runs' sides by how many paths they handed over
+	MaxClass           map[string]int           `json:"max_class"`
+	PModel             float64                  `json:"p_model,omitempty"` // mean over runs (model class)
+	Gate               string                   `json:"gate"`
+	Pass               bool                     `json:"pass"`
+	Problems           []string                 `json:"problems,omitempty"`
+	RunsDetail         []runMetrics             `json:"runs_detail,omitempty"`
+	Elapsed            string                   `json:"elapsed"`
 }
 
 // quantiles summarises a sample; -1 for an empty one.
@@ -79,7 +95,7 @@ func quant(xs []float64) quantiles {
 
 // kpiOf aggregates the runs of a cell.
 func kpiOf(c *cell, ablationName string, runs []*cellRun, elapsed time.Duration) cellKPI {
-	k := cellKPI{Cell: c.name, Group: c.group, Class: c.class.String(), Base: c.base.String(), Level: suite().level.String(),
+	k := cellKPI{RoundCosts: map[string]kpi.RoundCost{}, MaxProcs: runtime.GOMAXPROCS(0), ParallelCells: cap(cellSlots), Cell: c.name, Group: c.group, Class: c.class.String(), Base: c.base.String(), Level: suite().level.String(),
 		Ablation: ablationName, Runs: len(runs), RoundClass: map[string]int{}, VariantSequence: map[string]int{},
 		FailureCodes: map[string]int{}, CandKinds: map[string]int{}, Families: map[string]int{}, Paths: map[string]int{}, MaxClass: map[string]int{},
 		Elapsed: elapsed.Round(time.Millisecond).String()}
@@ -87,8 +103,36 @@ func kpiOf(c *cell, ablationName string, runs []*cellRun, elapsed time.Duration)
 	half, pm := 0, 0.0
 	for _, cr := range runs {
 		m := &cr.m
+		if cr.r != nil {
+			for _, rr := range cr.r.res.Rounds {
+				variant := fmt.Sprintf("%d/%d", rr.Round, rr.Variant)
+				if rr.Round > 0 && rr.Round <= len(m.Variants) {
+					variant = fmt.Sprintf("%d/%s", rr.Round, m.Variants[rr.Round-1])
+				}
+				v := k.RoundCosts[variant]
+				v.Reached++
+				v.ReportedWrites += rr.Sent[0] + rr.Sent[1]
+				for _, fams := range rr.Usage {
+					v.MaxSockets = max(v.MaxSockets, int(fams[0].SocketsUsed)+int(fams[1].SocketsUsed))
+				}
+				if m.CarrierOK && rr.Round == m.ConfirmRound {
+					v.CarrierSuccesses++
+				}
+				k.RoundCosts[variant] = v
+			}
+		}
 		k.Seeds = append(k.Seeds, cr.seed)
 		k.RunsDetail = append(k.RunsDetail, *m)
+		if m.FirstContactRound != [2]int{} || m.OK {
+			k.ContactRuns++
+		}
+		k.PeakSocketsPerSide = max(k.PeakSocketsPerSide, m.PeakSockets[0], m.PeakSockets[1])
+		if m.CarrierChecked {
+			k.CarrierChecks++
+			if m.CarrierOK {
+				k.CarrierSuccesses++
+			}
+		}
 		if m.OK {
 			k.Successes++
 			confirm = append(confirm, max(m.ConfirmMs[0], m.ConfirmMs[1]))
@@ -142,6 +186,11 @@ func kpiOf(c *cell, ablationName string, runs []*cellRun, elapsed time.Duration)
 	if n := len(runs); n > 0 {
 		k.SuccessRate = float64(k.Successes) / float64(n)
 		k.PModel = pm / float64(n)
+		k.SuccessRate95 = wilson95(k.Successes, n)
+	}
+	if k.CarrierChecks > 0 {
+		interval := wilson95(k.CarrierSuccesses, k.CarrierChecks)
+		k.CarrierRate95 = &interval
 	}
 	if k.Successes > 0 {
 		k.HalfConfirmedRate = float64(half) / float64(k.Successes)
@@ -150,6 +199,16 @@ func kpiOf(c *cell, ablationName string, runs []*cellRun, elapsed time.Duration)
 	k.FilteredInbound, k.Rounds, k.ControlFrames = quant(filtered), quant(rounds), quant(frames)
 	k.FirstSendSkewMs, k.FireSkewMs, k.ConfirmRound = quant(skew), quant(fire), quant(cround)
 	return k
+}
+
+// wilson95 is the Wilson score interval for a binomial proportion with n > 0.
+func wilson95(successes, n int) [2]float64 {
+	const z = 1.959963984540054
+	nf, p := float64(n), float64(successes)/float64(n)
+	center := p + z*z/(2*nf)
+	margin := z * math.Sqrt(p*(1-p)/nf+z*z/(4*nf*nf))
+	denom := 1 + z*z/nf
+	return [2]float64{max(0, (center-margin)/denom), min(1, (center+margin)/denom)}
 }
 
 // writeKPI writes a cell's kpi.json below the output directory.
@@ -187,4 +246,14 @@ func binomialCDF(k, n int, p float64) float64 {
 func lgamma(n int) float64 {
 	v, _ := math.Lgamma(float64(n))
 	return v
+}
+
+func TestOneWayContactKPI(t *testing.T) {
+	v := linkView{rounds: []*protocol.RoundResult{{Round: 2, Families: []protocol.FamilyOutcome{{SeenFrom: []netip.AddrPort{netip.AddrPortFrom(netip.IPv4Unspecified().Next(), 1)}}}}}}
+	cr := &cellRun{}
+	cr.m.FirstContactRound[1] = v.firstContactRound()
+	k := kpiOf(&cell{}, "", []*cellRun{cr}, 0)
+	if cr.m.FirstContactRound != [2]int{0, 2} || k.ContactRuns != 1 || k.Successes != 0 {
+		t.Fatalf("rounds %v contact %d success %d", cr.m.FirstContactRound, k.ContactRuns, k.Successes)
+	}
 }

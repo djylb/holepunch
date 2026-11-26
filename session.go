@@ -22,7 +22,7 @@ import (
 // (PacketConns); the Session only closes them, and releases their port
 // mappings, on Close. Detach ends that ownership instead: the caller then
 // closes the sockets and releases the mappings itself. The methods are safe
-// for concurrent use.
+// for concurrent use. Obtain a Session from a successful Punch.
 type Session struct {
 	result   Result
 	diag     Diagnostics
@@ -30,8 +30,10 @@ type Session struct {
 	codec    *udpwire.Codec   // the session codec, every confirmed remote bound: recognises residual packets
 	releases []func() error   // the handed-over sockets' port-mapping releases
 
-	closeOnce sync.Once // Close and Detach: the first one ends the Session's ownership
-	closeErr  error
+	mu             sync.Mutex // serializes transport confirmation with the end of socket ownership
+	ownershipEnded bool
+	closeOnce      sync.Once // Close and Detach: the first one ends the Session's ownership
+	closeErr       error
 }
 
 // PacketConn returns the primary path's socket (Result.Path.Conn), exactly
@@ -41,7 +43,12 @@ type Session struct {
 // it, which reads only the datagrams of the confirmed remotes. Close the
 // Session rather than the conn directly, so that a port mapping on it is
 // released too.
-func (s *Session) PacketConn() net.PacketConn { return s.conns[0] }
+func (s *Session) PacketConn() net.PacketConn {
+	if len(s.conns) == 0 {
+		return nil
+	}
+	return s.conns[0]
+}
 
 // PacketConns returns every socket of the session's paths once, the primary
 // path's first: what an upper layer reads from. Two paths of different kinds
@@ -51,7 +58,44 @@ func (s *Session) PacketConn() net.PacketConn { return s.conns[0] }
 func (s *Session) PacketConns() []net.PacketConn { return slices.Clone(s.conns) }
 
 // Result returns what the session achieved (a copy).
-func (s *Session) Result() Result { return s.result.clone() }
+func (s *Session) Result() Result {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.result.clone()
+}
+
+// ConfirmTransport records the first time the application authenticated the
+// peer and verified its response on path, one of Result.Paths(). It returns
+// true only to the caller that records the confirmation. Close and Detach
+// end the acceptance of new reports. Prior confirmation remains in Result.
+// The caller can export that snapshot with its application metrics.
+func (s *Session) ConfirmTransport(path Path) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ownershipEnded || s.result.Transport != nil || len(s.conns) == 0 {
+		return false
+	}
+	for i, p := range s.result.Paths() {
+		if p.SocketIndex == path.SocketIndex && p.LocalAddr == path.LocalAddr && p.RemoteAddr == path.RemoteAddr && p.Kind == path.Kind && p.Family == path.Family {
+			s.result.Transport = &TransportConfirmation{PathIndex: i, At: time.Now()}
+			return true
+		}
+	}
+	return false
+}
+
+// TransportConfirmation records the first application-confirmed transport
+// on a session. Its timestamp and path remain available after teardown.
+type TransportConfirmation struct {
+	At        time.Time // when the application marked the authenticated round trip
+	PathIndex int       // index into Result.Paths(), zero for the primary
+}
+
+func (s *Session) endOwnership() {
+	s.mu.Lock()
+	s.ownershipEnded = true
+	s.mu.Unlock()
+}
 
 // Diagnostics returns the session's diagnostics (a deep copy).
 func (s *Session) Diagnostics() Diagnostics { return s.diag.clone() }
@@ -106,7 +150,10 @@ type Detached struct {
 // an empty Detached.
 func (s *Session) Detach() Detached {
 	var d Detached
-	s.closeOnce.Do(func() { d = Detached{Conns: slices.Clone(s.conns), Releases: slices.Clone(s.releases)} })
+	s.closeOnce.Do(func() {
+		s.endOwnership()
+		d = Detached{Conns: slices.Clone(s.conns), Releases: slices.Clone(s.releases)}
+	})
 	return d
 }
 
@@ -118,7 +165,8 @@ func (s *Session) Detach() Detached {
 // one after the other).
 func (s *Session) Close() error {
 	s.closeOnce.Do(func() {
-		var errs []error
+		s.endOwnership()
+		errs := make([]error, 0, len(s.releases)+len(s.conns))
 		for _, release := range s.releases {
 			var rerr error
 			if p := life.Safe("portmap.release", func() { rerr = release() }); p != nil {
@@ -126,12 +174,7 @@ func (s *Session) Close() error {
 			}
 			errs = append(errs, rerr)
 		}
-		var closed []net.PacketConn
 		for _, c := range s.conns {
-			if slices.ContainsFunc(closed, func(x net.PacketConn) bool { return sameConn(x, c) }) {
-				continue
-			}
-			closed = append(closed, c)
 			var cerr error
 			// The conn and its error are the Network's: both are inspected
 			// inside the boundary.
@@ -155,21 +198,9 @@ func (s *Session) Close() error {
 	return s.closeErr
 }
 
-// sameConn reports whether a and b are the same conn. A Network may return a
-// conn whose dynamic type == cannot compare, which panics; such conns count
-// as different, so one on two paths is closed twice (net.ErrClosed, the
-// usual answer to the second Close, is no error).
-func sameConn(a, b net.PacketConn) (same bool) {
-	defer func() {
-		if recover() != nil {
-			same = false
-		}
-	}()
-	return a == b
-}
-
 // Result describes a successful session.
 type Result struct {
+	Transport *TransportConfirmation // nil until ConfirmTransport accepts a report
 	SessionID string
 	Role      protocol.Role
 	Path      Path // the primary path, on Session.PacketConn
@@ -188,10 +219,14 @@ type Result struct {
 func (r Result) Paths() []Path { return append([]Path{r.Path}, r.ExtraPaths...) }
 
 func (r Result) clone() Result {
-	r.Path = r.Path.clone()
+	if r.Transport != nil {
+		c := *r.Transport
+		r.Transport = &c
+	}
+	r.Path = r.Path.Clone()
 	r.ExtraPaths = slices.Clone(r.ExtraPaths)
 	for i := range r.ExtraPaths {
-		r.ExtraPaths[i] = r.ExtraPaths[i].clone()
+		r.ExtraPaths[i] = r.ExtraPaths[i].Clone()
 	}
 	r.PeerTransportData = slices.Clone(r.PeerTransportData)
 	return r
@@ -203,6 +238,8 @@ func (r Result) clone() Result {
 // alive. A caller that must not run over a tunnel checks Kind, or excludes
 // overlay paths up front (Options.ExcludeOverlay).
 type Path struct {
+	// SocketIndex identifies Conn in Session.PacketConns. Paths can share a socket.
+	SocketIndex int
 	Conn        net.PacketConn // the path's socket, closed by Session.Close (unless detached)
 	Family      protocol.Family
 	Kind        protocol.PathKind         // public, lan, overlay or portmap
@@ -213,7 +250,8 @@ type Path struct {
 	PortMapping *protocol.PortMappingInfo // the port mapping of the path's socket, released by Session.Close (unless detached); nil without
 }
 
-func (p Path) clone() Path {
+// Clone copies the path metadata and keeps the same socket.
+func (p Path) Clone() Path {
 	if p.PortMapping != nil {
 		pm := *p.PortMapping
 		p.PortMapping = &pm

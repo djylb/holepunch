@@ -103,6 +103,7 @@ func (d DropStats) Total() uint64 {
 // link sees it, whoever wrote it: snapshot the statistics before the
 // application starts its own traffic on a handed-over socket.
 type HostStats struct {
+	PeakSockets uint64 `json:"peak_sockets"` // maximum sockets open concurrently
 	PacketsSent uint64 `json:"packets_sent"`
 	PacketsRecv uint64 `json:"packets_recv"`
 	BytesSent   uint64 `json:"bytes_sent"`
@@ -156,8 +157,7 @@ type HostStats struct {
 // one session to the next. STUN messages (stun.IsMessage) are counted apart:
 // their header bytes are the standard's, so the first bytes and the
 // constant offsets cover the other packets only, and the flow counts show
-// where the STUN messages went — first on each flow, as the library's
-// openers, or later.
+// which flows carried STUN and whether their first packet was STUN.
 type SocketStats struct {
 	Local   netip.AddrPort `json:"local"`
 	Purpose string         `json:"purpose"`

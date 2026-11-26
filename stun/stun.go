@@ -10,8 +10,7 @@
 // Query is a complete client on a caller's socket, Serve a complete server,
 // and DefaultServers lists public servers on several continents.
 //
-// The package depends on the standard library only, starts no goroutine
-// and keeps no state.
+// Serving uses bounded per-socket rate limiter state.
 package stun
 
 import (

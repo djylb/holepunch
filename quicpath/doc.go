@@ -22,7 +22,8 @@
 //	}
 //	defer conn.Close() // the QUIC connection, its transport and the session
 //
-// Dial and Accept run on the primary path and give the Conn the session: its
+// Dial tries the primary path first, then the confirmed alternatives within a
+// single timeout. Accept listens on the confirmed paths. The Conn owns the session: its
 // Close closes the QUIC connection, the QUIC transport and the Session, which
 // releases the port mappings. An Endpoint runs a pipe on any confirmed path,
 // extra paths included, and owns the session itself.
@@ -37,6 +38,21 @@
 // mutually authenticated without a certificate authority. A caller with its
 // own trust model passes its own tls.Config instead; it must name an
 // application protocol (NextProtos).
+//
+// # Routing application streams
+//
+// An application can serve traffic over an existing relay while Punch runs.
+// After the authenticated QUIC handshake, complete an application request
+// and verify its matching response. Record the event with
+// sess.ConfirmTransport(pipe.Path()) before routing new streams to this pipe.
+// Keep the relay available while active streams drain. On path loss, try
+// the other confirmed paths first. If they fail, coalesce requests for a
+// fresh punch per peer on the authenticated control channel. Revalidate any
+// remembered family or mapping against current observations. A new remote
+// address on a shared port needs a newly confirmed path.
+//
+// The built-in identity uses a full handshake on each connection. A warm
+// punch or a redial on an existing socket still authenticates the peer.
 //
 // # The path
 //
@@ -64,7 +80,11 @@
 //
 // # Concurrency and ownership
 //
-// The package starts no goroutine of its own; quic-go runs its transport
-// and connections. Every method is safe for concurrent use, and every Close
-// is idempotent.
+// An Endpoint initializes a listener once per active responder socket.
+// Package-level Dial and Accept include socket initialization and cleanup in
+// their timeout. After an ordinary error the caller may reuse its sockets
+// immediately. If cleanup outlasts the context, the error is a
+// *CleanupPendingError. Its Wait method returns nil when sockets can be reused or detached.
+// ErrCleanupFailed means the Session has been discarded. A caller discarding the Session may close it
+// immediately. Every method is safe for concurrent use and Close is idempotent.
 package quicpath

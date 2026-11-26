@@ -263,11 +263,11 @@ func TestNewServerValidation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s.cfg.PortCount != 3 || s.cfg.ExtraSockets != 4 || s.cfg.ReadersPerListener != 2 || s.cfg.SourceRate != (Rate{100, 200}) ||
+	if s.cfg.PortCount != 3 || s.cfg.ExtraSockets != 4 || s.cfg.ReadersPerListener != 2 || s.cfg.SourceRate != (Rate{PerSec: 100, Burst: 200}) ||
 		len(s.cfg.Groups[1].Advertise) != 1 || s.cfg.Groups[1].Advertise[0] != v6 || len(groups[1].Advertise) != 0 {
 		t.Fatalf("defaults %+v (caller's groups %+v)", s.cfg, groups)
 	}
-	if s2, _ := NewServer(ServerConfig{Registry: reg, Groups: loGroup()}); s2.cfg.SourceRate != (Rate{512, 1024}) {
+	if s2, _ := NewServer(ServerConfig{Registry: reg, Groups: loGroup()}); s2.cfg.SourceRate != (Rate{PerSec: 512, Burst: 1024}) {
 		t.Fatalf("default source rate %+v", s2.cfg.SourceRate)
 	}
 	if s.Observers(protocol.FamilyUDP4) != nil {

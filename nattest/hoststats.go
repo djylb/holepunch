@@ -30,21 +30,21 @@ type hostCounters struct {
 	afterHandover               atomic.Uint64
 	injectedWrite, injectedBind atomic.Uint64
 
-	mu              sync.Mutex // guards the fields below
-	sent, bytesSent uint64
-	pps100, pps1s   countWindow
-	peak100, peak1s int
-	perIP           map[netip.Addr]*dstTrack
-	maxDistinct     int
-	maxRun          int
-	firstSend       time.Duration
-	hasFirst        bool
-	firstByte       [256]uint64
-	lens            map[int]uint64
-	opened, closed  uint64
-	byPurpose       map[string]uint64
-	sockets         []*socketRecord // opening order
-	closedKept      int             // closed records in sockets
+	mu                          sync.Mutex // guards the fields below
+	sent, bytesSent             uint64
+	pps100, pps1s               countWindow
+	peak100, peak1s             int
+	perIP                       map[netip.Addr]*dstTrack
+	maxDistinct                 int
+	maxRun                      int
+	firstSend                   time.Duration
+	hasFirst                    bool
+	firstByte                   [256]uint64
+	lens                        map[int]uint64
+	opened, closed, peakSockets uint64
+	byPurpose                   map[string]uint64
+	sockets                     []*socketRecord // opening order
+	closedKept                  int             // closed records in sockets
 }
 
 // dstTrack follows the send sequence towards one destination IP.
@@ -135,6 +135,7 @@ func (s *hostCounters) openSocket(local netip.AddrPort, purpose string) *socketR
 	r := &socketRecord{local: local, purpose: purpose, lens: make(map[int]uint64), flows: make(map[netip.AddrPort]bool)}
 	s.mu.Lock()
 	s.opened++
+	s.peakSockets = max(s.peakSockets, s.opened-s.closed)
 	s.byPurpose[purpose]++
 	s.sockets = append(s.sockets, r)
 	s.mu.Unlock()
@@ -244,6 +245,7 @@ func (s *hostCounters) snapshot(n *Network) HostStats {
 		st.FirstSendTo[ip] = n.wall(tr.first)
 	}
 	st.SocketsOpened = s.opened
+	st.PeakSockets = s.peakSockets
 	st.SocketsClosed = s.closed
 	st.SocketsByPurpose = maps.Clone(s.byPurpose)
 	st.FirstByteHistogram = s.firstByte

@@ -14,6 +14,7 @@ import (
 	"github.com/djylb/holepunch/standalone/client"
 	"github.com/djylb/holepunch/standalone/internal/testkit"
 	"github.com/djylb/holepunch/standalone/internal/testworld"
+	"github.com/djylb/holepunch/standalone/proto"
 	"github.com/djylb/holepunch/standalone/quicforward"
 	"github.com/djylb/holepunch/standalone/server"
 )
@@ -241,15 +242,29 @@ func TestTransportReport(t *testing.T) {
 		c.OnTransport = func(r server.TransportReport) { reports <- r }
 	}})
 	r := startForward(t, w, w.NATHost(nattest.FullCone()), w.NATHost(nattest.FullCone()), quicforward.HostConfig{})
-	c := r.ln.dial(t)
-	defer func() { _ = c.Close() }()
-	roundTrip(t, c, []byte("x"))
+	wait := func(state proto.TransportState) {
+		t.Helper()
+		select {
+		case rep := <-reports:
+			if rep.State != state || rep.HostID != "office" || rep.Detail != quicforward.Mode {
+				t.Fatalf("report %+v, want %s", rep, state)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("missing %s report", state)
+		}
+	}
+	wait(proto.TransportAuthenticated)
+	for i := range 2 {
+		c := r.ln.dial(t)
+		roundTrip(t, c, []byte("x"))
+		_ = c.Close()
+		if i == 0 {
+			wait(proto.TransportConfirmed)
+		}
+	}
 	select {
 	case rep := <-reports:
-		if !rep.OK || rep.HostID != "office" || rep.Detail != quicforward.Mode {
-			t.Fatalf("report %+v", rep)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("no transport report")
+		t.Fatalf("duplicate report %+v", rep)
+	default:
 	}
 }

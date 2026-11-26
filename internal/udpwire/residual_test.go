@@ -215,3 +215,30 @@ func TestDropResidualConcurrentReaders(t *testing.T) {
 		t.Errorf("%d datagrams passed, want %d", passed, total/2)
 	}
 }
+
+func TestResidualReadSizes(t *testing.T) {
+	f := newResidualFixture(t)
+	pc := DropResidual(f.conn, f.resp, time.Minute)
+	for _, size := range []int{1, 4096} {
+		f.conn.push(f.residual(t), f.peer)
+		want := bytes.Repeat([]byte("A"), size)
+		f.conn.push(want, f.peer)
+		buf := make([]byte, size)
+		n, _, err := pc.ReadFrom(buf)
+		if err != nil || !bytes.Equal(buf[:n], want) {
+			t.Fatalf("size %d: returned %d bytes, %v", size, n, err)
+		}
+	}
+}
+
+type oversizedRead struct{ net.PacketConn }
+
+func (oversizedRead) ReadFrom(p []byte) (int, net.Addr, error) { return len(p) + 1, nil, nil }
+func TestExpiredResidualReadSize(t *testing.T) {
+	f := newResidualFixture(t)
+	r := DropResidual(oversizedRead{}, f.resp, time.Minute).(*residualConn)
+	r.expired.Store(true)
+	if n, _, err := r.ReadFrom(make([]byte, 1)); n != 0 || err == nil {
+		t.Fatalf("read %d, %v", n, err)
+	}
+}

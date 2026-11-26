@@ -240,7 +240,8 @@ func TestAdmission(t *testing.T) {
 		want admitVerdict
 	}{
 		{pubR, admitPublic},
-		{netip.AddrPortFrom(pubR.Addr(), 1), admitPublic}, // another port of a verified IP
+		{netip.AddrPortFrom(pubR.Addr(), 1), admitRejected}, // an unobserved privileged port
+		{netip.AddrPortFrom(pubR.Addr(), 16000), admitPublic},
 		{mustAP("8.8.8.8:53"), admitRejected},
 		{localR, admitRejected}, // private, but not the same site
 		{mustAP("255.255.255.255:9"), admitRejected},
@@ -320,7 +321,7 @@ func TestAdmission(t *testing.T) {
 	}
 	var many []netip.AddrPort
 	for i := range 6 {
-		many = append(many, netip.AddrPortFrom(pubR.Addr(), uint16(100+i)))
+		many = append(many, netip.AddrPortFrom(pubR.Addr(), uint16(2000+i)))
 	}
 	out, sends, n := s.clampStagesLocked(stageClamp(s), u4, []protocol.Stage{
 		{Kind: protocol.StageDirect, Targets: many[:3], Repeats: 8},
@@ -703,4 +704,28 @@ func TestPlannerInputPrivate(t *testing.T) {
 func stageClamp(s *Session) sideClamp {
 	st := &s.st
 	return sideClamp{k: 1, r: 0, relayOnly: protocol.RelayOnly(st.plan.cls.Families, st.adm.pair, st.plan.views)}
+}
+
+type secondAdvice struct {
+	engine.DefaultPlanner
+	calls int
+}
+
+func (p *secondAdvice) Classify(plan.ClassifyInput) plan.Classification {
+	p.calls++
+	c := plan.Classification{}
+	if p.calls == 2 {
+		c.Advice = "teleport"
+	}
+	return c
+}
+func TestReclassifiedAdvice(t *testing.T) {
+	s := testSession(t)
+	p := &secondAdvice{}
+	for range 2 {
+		c, _, ok := s.classify(p, plan.ClassifyInput{})
+		if !ok || c.Advice != "" {
+			t.Fatalf("classify %d: %+v", p.calls, c)
+		}
+	}
 }

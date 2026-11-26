@@ -42,6 +42,9 @@ const (
 // Options configures Punch. The zero value is usable when the control
 // connection is TLS (see ControlSecurity).
 type Options struct {
+	// ThirdPartySTUN permits plaintext mapping queries to the STUN servers
+	// explicitly listed by the coordinator.
+	ThirdPartySTUN bool
 	// LocalAddr is the preferred local IP of its family's primary socket;
 	// the zero value binds every address.
 	LocalAddr netip.Addr
@@ -316,6 +319,7 @@ type runtime struct {
 	attachAt    time.Time
 
 	g      *life.Group
+	probes *life.Group // joins every prober and its final report before handoff
 	pg     *life.Group
 	ctl    *control
 	prog   progressState
@@ -336,7 +340,6 @@ type runtime struct {
 	startAt     time.Time
 	role        protocol.Role
 	codec       *udpwire.Codec
-	opener      *opener // nil under the NoOpener ablation
 	pace        *pacer
 	sender      *sender
 	socks       *socketPool
@@ -359,10 +362,10 @@ type runtime struct {
 	summaryAt  time.Time
 	sessBudget protocol.Budget
 	transport  protocol.TransportPick
-	workers    []*worker
 	readyAt    time.Time
 
 	// orchestrator state
+	workers      []*worker // in activation order
 	curRound     atomic.Pointer[roundRun]
 	roundsRun    []protocol.RoundPlan
 	firstGoAt    time.Time
@@ -473,7 +476,7 @@ func (rt *runtime) acceptStart(s startMsg) error {
 	}
 	rt.readHosts()
 	rt.ctl.accept(m.SessionID)
-	rt.logStart(m)
+	rt.logStart(rt.start)
 	deadline := rt.waits.total
 	rt.deadline = rt.clk.AfterFunc(max(s.at.Add(deadline).Sub(rt.clk.Now()), 0), func() {
 		_ = life.Safe("session_deadline", func() { rt.g.Fail(fail(protocol.ReasonControlTimeout, "session_deadline", nil)) })
@@ -485,9 +488,12 @@ func (rt *runtime) acceptStart(s startMsg) error {
 }
 
 // setupSession installs the normalized punch_start m, read at `at`: codec,
-// flow opener, timeouts and waits, merged policy, accepted features, pacer,
+// timeouts and waits, merged policy, accepted features, pacer,
 // send gate, socket pool and the natprobe observers.
 func (rt *runtime) setupSession(m protocol.PunchStart, at time.Time) error {
+	if !rt.opts.ThirdPartySTUN {
+		m.Probe.STUN = nil
+	}
 	rt.start, rt.role, rt.startAt, rt.started = m, m.Role, at, true
 	codec, err := udpwire.NewCodec(m.Token, m.Wire.RouteID, udpwire.Role(m.Role.Code()),
 		udpwire.PadPolicy{Min: m.Wire.PayloadMin, Max: m.Wire.PayloadMax}, rt.clk.Now)
@@ -496,9 +502,6 @@ func (rt *runtime) setupSession(m protocol.PunchStart, at time.Time) error {
 		return fail(protocol.ReasonProtocolViolation, "wire", err)
 	}
 	rt.codec = codec
-	if !rt.abl.NoOpener {
-		rt.opener = newOpener(codec)
-	}
 	rt.timeouts = m.Timeouts.Normalize()
 	rt.computeWaits()
 	rt.policy = protocol.Tighten(m.Policy, rt.opts.Policy)
@@ -525,7 +528,7 @@ func (rt *runtime) initCounters() {
 		limit = int(protocol.DefaultBudget().MaxSockets)
 	}
 	pin := pinSpec{port: rt.opts.LocalPort, shared: rt.opts.SharedPorts, codec: rt.codec}
-	rt.socks = newSocketPool(poolDeps{g: rt.g, netw: rt.netw, opener: rt.opener, pace: rt.pace, cnt: cnt,
+	rt.socks = newSocketPool(poolDeps{g: rt.g, netw: rt.netw, pace: rt.pace, cnt: cnt,
 		panics: &rt.cnt.callbackPanics, sink: rt, pin: pin}, limit)
 }
 

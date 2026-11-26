@@ -168,16 +168,16 @@ func (s *Session) doWork() {
 	if w.plan {
 		s.planSession()
 	}
+	for r, refine := range w.refine {
+		if refine {
+			s.refine(r)
+		}
+	}
 	if w.evalRound {
 		s.nextRound()
 	}
 	if w.refreshed {
 		s.afterRefresh()
-	}
-	for r, refine := range w.refine {
-		if refine {
-			s.refine(r)
-		}
 	}
 }
 

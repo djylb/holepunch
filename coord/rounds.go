@@ -75,6 +75,7 @@ func (s *Session) roundInputLocked(k int, now time.Duration) plan.RoundInput {
 		D:                 a.d,
 		BudgetLeft:        [2]int{s.budgetLeftLocked(0, now), s.budgetLeftLocked(1, now)},
 		Recent10sDistinct: s.recentDistinctLocked(now),
+		FamilyFrom:        st.plan.familyFrom,
 		Gone:              st.gone,
 		RescueUsed:        st.rounds.rescueUsed || s.ablate.NoRounds,
 		Views:             st.plan.pviews,
@@ -201,7 +202,10 @@ func (s *Session) startRoundLocked(now time.Duration) effects {
 			// it again only re-aimed by an anchor refresh.
 			g.Plan = &pl
 		}
-		fx.merge(s.sendMarkedLocked(r, g, &l.markGo[cur.n]))
+		if v := st.plan.lateFamily[r]; v.Family.Valid() && slices.ContainsFunc(pl.Sides, func(side protocol.FamilySide) bool { return side.Family == v.Family }) {
+			g.AddFamily = &protocol.FamilyAddition{Self: v, Peer: st.plan.lateFamily[1-r]}
+		}
+		fx.merge(s.sendMarkedLocked(r, g, &l.markGo[cur.n], &l.goTiming[cur.n]))
 	}
 	cur.deadline = now + a.d + cur.window + max(a.rtt[0], a.rtt[1]) + roundTailSlack
 	st.deadline = min(cur.deadline, st.rounds.punchDeadline)
@@ -291,6 +295,15 @@ func (s *Session) onRoundResultLocked(r int, m *protocol.RoundResult, now time.D
 	switch st.state {
 	case StatePunching:
 	case StateConfirming:
+		cur := &st.rounds.cur
+		if int(m.Round) == cur.n && cur.results[r] == nil {
+			cur.results[r] = m
+			records := st.rounds.records
+			if n := len(records); n != 0 && records[n-1].Round == cur.n {
+				old := records[n-1]
+				records[n-1] = s.recordLocked(old.Class, old.StartedAt.Add(old.Duration))
+			}
+		}
 		if m.Status == protocol.RoundConfirmed {
 			fx.merge(s.confirmLocked(r, m.Path, now))
 		}
@@ -313,6 +326,20 @@ func (s *Session) onRoundResultLocked(r int, m *protocol.RoundResult, now time.D
 		st.rounds.cur.results[r] = m
 		if sent, ok := sentAt(&st.links[r].markGo[k]); ok {
 			st.rtt[r].add(now - sent - ms(m.ElapsedMs))
+		}
+		if queued, written := st.links[r].goTiming[k].Times(); !written.IsZero() {
+			// Both peers target one firing time. Include any head start the
+			// other frame got while the coordinator encoded and queued this one.
+			if other := st.links[1-r]; other != nil {
+				if first, _ := other.goTiming[k].Times(); !first.IsZero() && first.Before(queued) {
+					queued = first
+				}
+			}
+			lag := written.Sub(queued) + time.Duration(m.FireSkewMs)*time.Millisecond
+			st.rtt[r].dispatchLag = 0
+			if lag > marginBase {
+				st.rtt[r].dispatchLag = min(lag, jitterCap)
+			}
 		}
 		if term := s.auditLocked(r, m); term != nil {
 			fx.end(term)
@@ -419,22 +446,16 @@ func roundClass(res [2]*protocol.RoundResult) plan.RoundClass {
 		return plan.RoundNoReport
 	}
 	var seen [2]bool
-	hitBoth := false
 	blocked := false
 	for r, m := range res {
 		for _, f := range m.Families {
-			seen[r] = seen[r] || f.Hit || len(f.SeenFrom) > 0
+			seen[r] = seen[r] || f.Contact()
 			blocked = blocked || f.ICMPUnreach >= icmpBlocked
-			if f.Hit && r == 0 {
-				for _, g := range res[1].Families {
-					hitBoth = hitBoth || g.Family == f.Family && g.Hit
-				}
-			}
 		}
 		blocked = blocked || m.Status == protocol.RoundFatal && m.Reason == protocol.ReasonUDPBlocked
 	}
 	switch {
-	case hitBoth || seen[0] && seen[1]:
+	case seen[0] && seen[1]:
 		// Both directions carried packets: the confirmation was lost.
 		return plan.RoundConfirmLost
 	case seen[0] != seen[1]:
@@ -454,10 +475,10 @@ func familyNoContact(res [2]*protocol.RoundResult, fam protocol.Family) bool {
 		if m == nil || m.Status == protocol.RoundFatal {
 			return false
 		}
-		for _, f := range m.Families {
-			if f.Family == fam && (f.Hit || len(f.SeenFrom) > 0 || f.ICMPUnreach >= icmpBlocked) {
-				return false
-			}
+		if !slices.ContainsFunc(m.Families, func(f protocol.FamilyOutcome) bool {
+			return f.Family == fam && !f.Contact() && f.ICMPUnreach < icmpBlocked
+		}) {
+			return false
 		}
 	}
 	return true
@@ -473,7 +494,7 @@ func familyHeard(res [2]*protocol.RoundResult, fam protocol.Family) [2]bool {
 			continue
 		}
 		for _, f := range m.Families {
-			out[r] = out[r] || f.Family == fam && (f.Hit || len(f.SeenFrom) > 0)
+			out[r] = out[r] || f.Family == fam && f.Contact()
 		}
 	}
 	return out
@@ -496,8 +517,24 @@ func (s *Session) recordLocked(class plan.RoundClass, now time.Time) RoundRecord
 		Duration:  max(now.Sub(s.at(cur.goAt)), 0),
 	}
 	for r, m := range cur.results {
-		if m != nil {
-			rec.Sent[r] = sentOf(m)
+		for _, side := range cur.plans[r].Sides {
+			rec.Usage[r][side.Family.Index()].PlannedSockets = side.Sockets + uint16(side.FreshSockets())
+		}
+		if m == nil {
+			continue
+		}
+		rec.Sent[r] = sentOf(m)
+		for _, f := range m.Families {
+			u := &rec.Usage[r][f.Family.Index()]
+			u.SocketLimit, u.DistinctTargets = f.SocketLimit, f.DistinctTargets
+			u.NewDestinations = f.NewDestinations
+			u.SocketsUsed, u.BindFailed, u.Rejected = f.SocketsUsed, f.BindFailed, f.Rejected
+			u.Reserved, u.Attempted, u.Sent = f.Reserved, f.Attempted, f.Sent
+			if f.Reserved == 0 && f.Sent > 0 {
+				u.Reserved, u.Attempted = f.Sent, f.Sent
+			}
+			u.FirstWrite, u.DistinctPorts = ms(f.FirstWriteMs), f.DistinctPorts
+			u.Hit, u.BudgetHit = f.Hit, f.BudgetHit
 		}
 	}
 	return rec
@@ -586,10 +623,6 @@ func (s *Session) outcomeLocked(class plan.RoundClass) plan.RoundOutcome {
 	return out
 }
 
-// sandwichProbes is what a side's sandwich probes map in a round: its helper
-// socket is new every round, so both probes are new mappings.
-const sandwichProbes = 2
-
 // sandwichFamilies lists, by role, the families whose sandwich probe runs
 // in the round (GoData.Sandwich).
 func sandwichFamilies(cur *roundState) [2][]protocol.Family {
@@ -604,84 +637,39 @@ func sandwichFamilies(cur *roundState) [2][]protocol.Family {
 	return out
 }
 
-// mappedLocked is how many new external mappings side r made in family fam
-// during the round under way on an endpoint-dependent NAT (FamilyRound.Mapped):
-// its granted plan's new (socket, destination) pairs — Direct targets on the
-// round sockets that never sent to them, by the side's ledger, minus the
-// sockets it failed to bind; spray ports no more than the distinct ports it
-// reported sending — the peer_targets ports it was sent, the sandwich probes,
-// and the re-observation probe when it found a new mapping (round_result
-// remap), and the two new sockets of an anchor refresh before the round. It
-// records the round's Direct targets in the ledger, so it runs once per round.
+// mappedLocked estimates new endpoint-dependent mappings from completed
+// public writes and from the probe packets that produced observations.
 func (s *Session) mappedLocked(r int, fam protocol.Family) int {
 	st := &s.st
 	cur := &st.rounds.cur
 	fi := fam.Index()
-	n := cur.pushed[r][fi]
-	var res *protocol.FamilyOutcome
+	n := 0
 	if m := cur.results[r]; m != nil {
-		for i := range m.Families {
-			if m.Families[i].Family == fam {
-				res = &m.Families[i]
+		for _, f := range m.Families {
+			if f.Family == fam {
+				n += int(min(uint32(f.NewDestinations), f.Sent, protocol.CeilingBudget().MaxPackets))
+				if f.Remap != nil {
+					n++
+				}
 			}
 		}
 	}
-	if res != nil && res.Remap != nil {
-		n++
-	}
-	if st.refresh.k == cur.n && st.refresh.asked[r][fi] {
-		n += refreshProbes // the anchor refresh's two new sockets before the round
-	}
-	i := slices.IndexFunc(cur.plans[r].Sides, func(fs protocol.FamilySide) bool { return fs.Family == fam })
-	if i < 0 || cur.plans[r].Sides[i].Role == protocol.SideReplyOnly {
-		return n
-	}
-	fs := cur.plans[r].Sides[i]
-	if res != nil {
-		fs.Sockets = uint16(max(int(fs.Sockets)-int(res.BindFailed), 1))
-	}
-	if st.rounds.directSent[r][fi] == nil {
-		st.rounds.directSent[r][fi] = map[netip.AddrPort]int{}
-	}
-	sent := st.rounds.directSent[r][fi]
-	direct, spray := engine.SideMappings(fs, func(t netip.AddrPort) int { return sent[t] })
-	if res != nil {
-		spray = min(spray, reportedSpray(fs, res))
-	}
-	for _, sg := range fs.Stages {
-		if sg.Kind == protocol.StageDirect {
-			for _, t := range sg.Targets {
-				sent[t] = max(sent[t], int(fs.Sockets))
+	if st.refresh.k == cur.n {
+		for _, p := range st.refresh.got[r][fi] {
+			if p.addr.IsValid() {
+				n++
 			}
 		}
 	}
-	n += direct + spray
-	if cur.sandwich[r][fi] {
-		n += sandwichProbes
+	if h := st.sand.half[r][fi]; h.round == cur.n {
+		if h.before.IsValid() {
+			n++
+		}
+		if h.after.IsValid() {
+			n++
+		}
 	}
 	return n
-}
-
-// reportedSpray is how many spray ports a family side's round_result says it
-// sent: the distinct ports of its planned packets to the spray IP less its
-// Direct targets there. A side stops spraying at the first peer packet, so the
-// grant alone would count mappings it never made.
-func reportedSpray(fs protocol.FamilySide, res *protocol.FamilyOutcome) int {
-	var ip netip.Addr
-	for _, sg := range fs.Stages {
-		if sg.Kind == protocol.StagePredict || sg.Kind == protocol.StageRandom || sg.Kind == protocol.StageFreshPeer {
-			ip = sg.IP
-		}
-	}
-	var direct []netip.AddrPort
-	for _, sg := range fs.Stages {
-		for _, t := range sg.Targets {
-			if sg.Kind == protocol.StageDirect && t.Addr() == ip && !slices.Contains(direct, t) {
-				direct = append(direct, t)
-			}
-		}
-	}
-	return max(int(res.DistinctPorts)-len(direct), 0)
 }
 
 // stopRulesLocked are the coordinator's stop rules, checked before the
@@ -757,6 +745,7 @@ func (st *sessionState) bothRND() bool {
 // planner for the next round outside the lock and starts it if the session
 // is still waiting for it.
 func (s *Session) nextRound() {
+	s.activateLateFamily()
 	drift := s.observeDrift()
 	offLock(s, func(now time.Duration) (planTicket, roundJob, bool) {
 		st := &s.st

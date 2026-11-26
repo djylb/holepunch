@@ -55,17 +55,17 @@ func (s *Session) Holepunch() *holepunch.Session { return s.hp }
 func (s *Session) PacketConn() holepunch.FilteredConn { return s.pc }
 
 // ReportTransport tells the server, over the host's registration link,
-// whether the upper-layer transport came up on the punched path. It is
+// the transport evidence observed on the punched path. It is
 // telemetry: a failed report changes nothing about the session. Sessions
 // opened with Open have no link to report on (ErrNoLink).
-func (s *Session) ReportTransport(ok bool, detail string) error {
+func (s *Session) ReportTransport(state proto.TransportState, detail string) error {
 	if s.report == nil {
 		return ErrNoLink
 	}
 	if len(detail) > proto.MaxTextLen {
 		detail = strings.ToValidUTF8(detail[:proto.MaxTextLen], "")
 	}
-	return s.report(proto.Transport{SessionID: s.info.SessionID, OK: ok, Detail: detail})
+	return s.report(proto.Transport{SessionID: s.info.SessionID, State: state, Detail: detail})
 }
 
 // Close closes the session: its port mapping, if any, and its socket. It is

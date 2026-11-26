@@ -2,6 +2,7 @@ package clientcfg
 
 import (
 	"flag"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"testing"
@@ -29,14 +30,16 @@ func TestConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := parse(t, "-server", "hp.example:4343", "-pin", pin, "-auth-token", "tok", "-local-ip", "192.0.2.1", "-local-interface", "en0", "-portmap", "-exclude-overlay")
+	local := netip.IPv6Loopback()
+	server := netip.AddrPortFrom(local, 4343).String()
+	f := parse(t, "-server", server, "-pin", pin, "-auth-token", pin, "-local-ip", local.String(), "-local-interface", "en0", "-portmap", "-exclude-overlay", "-accept-background")
 	cfg, cleanup, err := f.Config(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer cleanup()
-	if cfg.Server != "hp.example:4343" || cfg.AuthToken != "tok" || cfg.Session.LocalAddr.String() != "192.0.2.1" ||
-		cfg.Session.PortMapper == nil || cfg.Session.LocalInterface != "en0" || !cfg.Session.ExcludeOverlay || !cfg.TLS.InsecureSkipVerify || cfg.TLS.VerifyConnection == nil {
+	if cfg.Server != server || cfg.AuthToken != pin || cfg.Session.LocalAddr != local ||
+		!cfg.Session.AcceptBackground || cfg.Session.PortMapper == nil || cfg.Session.LocalInterface != "en0" || !cfg.Session.ExcludeOverlay || !cfg.TLS.InsecureSkipVerify || cfg.TLS.VerifyConnection == nil {
 		t.Fatalf("config %+v", cfg)
 	}
 
@@ -64,7 +67,7 @@ func TestConfig(t *testing.T) {
 		t.Fatalf("system roots: %v", err)
 	}
 	cleanup2()
-	if cfg.TLS.InsecureSkipVerify || cfg.Session.PortMapper != nil {
+	if cfg.Session.AcceptBackground || cfg.TLS.InsecureSkipVerify || cfg.Session.PortMapper != nil {
 		t.Fatalf("system roots: %+v", cfg.TLS)
 	}
 }

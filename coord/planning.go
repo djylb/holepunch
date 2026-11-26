@@ -143,12 +143,11 @@ func (s *Session) plan(in planIn) planOut {
 	if out.cls.Reject == "" && len(out.cls.Families) == 0 {
 		out.cls.Reject = protocol.ReasonNoCommonFamily
 	}
-	if !out.cls.Advice.Valid() {
-		// The summary's plan carries it: an unknown advice would fail its
-		// encoding.
-		out.cls.Advice = ""
-	}
 	if out.cls.Reject != "" {
+		if out.cls.Reject == protocol.ReasonNoCommonFamily && (in.early[0] || in.early[1]) {
+			out.cold = in.early
+			return out
+		}
 		out.term = plannerEnd(out.cls.Reject, "")
 		return out
 	}
@@ -186,7 +185,12 @@ func (s *Session) mergeViews(in planIn, out *planOut) bool {
 			out.term = &terminal{code: protocol.ReasonInternal, detail: trunc.String("merge: "+err.Error(), protocol.MaxDetail)}
 			return false
 		}
-		out.cold[r] = in.early[r] && !m.Warm
+		if in.early[r] {
+			m.View.Families = slices.DeleteFunc(slices.Clone(m.View.Families), func(f protocol.FamilyView) bool {
+				return !m.Warm[f.Family.Index()]
+			})
+			out.cold[r] = len(m.View.Families) == 0
+		}
 		// The memory's own conclusions must not renew it: the traits fed
 		// back at the end come from this session's evidence only (Raw).
 		out.views[r], out.raw[r] = m.View, m.Raw
@@ -375,6 +379,9 @@ func sameLAN(a, b protocol.FamilyView) bool {
 func (s *Session) classify(p plan.Planner, in plan.ClassifyInput) (plan.Classification, plan.Planner, bool) {
 	var cls plan.Classification
 	p, _, ok := s.callPlanner(p, func(p plan.Planner) { cls = p.Classify(in.Clone()) }, func(def plan.Planner) { cls = def.Classify(in) })
+	if !cls.Advice.Valid() {
+		cls.Advice = ""
+	}
 	return cls, p, ok
 }
 
@@ -485,6 +492,15 @@ func samePermutation(a, b []plan.VariantID) bool {
 func (s *Session) takePlanLocked(in planIn, out planOut, now time.Duration) (effects, bool) {
 	st := &s.st
 	var fx effects
+	for r, early := range in.early {
+		if early && len(st.early[r].Families) > len(in.reports[r].Families) {
+			// Another family became ready while the planner ran off lock.
+			st.plan.end()
+			s.beginPlanLocked()
+			s.kick()
+			return fx, false
+		}
+	}
 	if out.cold[0] || out.cold[1] {
 		for r, cold := range out.cold {
 			if cold {
@@ -608,7 +624,7 @@ func (s *Session) applyRound1Locked(d decision, nowT time.Time) effects {
 				BackgroundOnly: st.plan.bgOnly,
 			},
 		}
-		fx.merge(s.sendMarkedLocked(r, sum, &l.markSummary))
+		fx.merge(s.sendMarkedLocked(r, sum, &l.markSummary, nil))
 		if fx.term != nil {
 			return fx
 		}

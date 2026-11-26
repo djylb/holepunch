@@ -187,7 +187,7 @@ func TestAdoptRemap(t *testing.T) {
 	u4 := protocol.FamilyUDP4
 	w := &worker{fam: u4, fs: rt.fam(u4), verified: map[netip.Addr]bool{netip.MustParseAddr("198.51.100.7"): true},
 		endpoints: map[netip.AddrPort]bool{}, lan: map[netip.Addr]bool{}, reported: map[netip.Addr]bool{}}
-	rt.fam(u4).worker = w
+	rt.fam(u4).worker.Store(w)
 	moved := netipAP("198.51.100.77", 40000)
 	push := func(src protocol.TargetSource, targets ...netip.AddrPort) (int, int) {
 		out, rej := rt.peerTargets(protocol.Assist{Kind: protocol.AssistPeerTargets, Family: u4, Source: src, Targets: targets})

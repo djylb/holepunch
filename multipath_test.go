@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/netip"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -289,5 +290,56 @@ func TestMaxPathsOption(t *testing.T) {
 	o := Options{ControlSecurity: protocol.ControlSecurityInsecureForTesting, MaxPaths: protocol.MaxPaths}
 	if e := validateOptions(nil, &o); e != nil {
 		t.Fatal(e)
+	}
+}
+
+type restoreConn struct {
+	net.PacketConn
+	fail   string
+	closes int
+}
+
+func (c *restoreConn) operation(name string) error {
+	if c.fail == name {
+		return net.ErrClosed
+	}
+	return nil
+}
+func (c *restoreConn) SetReadDeadline(time.Time) error  { return c.operation("read deadline") }
+func (c *restoreConn) SetWriteDeadline(time.Time) error { return c.operation("write deadline") }
+func (c *restoreConn) SetHopLimit(int) error            { return c.operation("hop limit") }
+func (c *restoreConn) Close() error                     { c.closes++; return nil }
+
+func TestHandoffRestoreFailures(t *testing.T) {
+	for _, op := range []string{"read deadline", "write deadline", "hop limit"} {
+		for failed := range 2 {
+			rt := &runtime{}
+			h := &handoff{}
+			cs := [2]*restoreConn{{}, {}}
+			var releases [2]int
+			for i, c := range cs {
+				h.socks = append(h.socks, &handSock{owned: true, sock: &udpSock{fam: protocol.FamilyUDP6, conn: c, curHop: 3, hop: hopCtl{hl: c, ok: true}}, mapping: &releaseCloser{release: func() error { releases[i]++; return nil }}})
+			}
+			cs[failed].fail = op
+			var f *failure
+			h.restore(rt, &f)
+			if failed == 0 {
+				if f == nil || !errors.Is(f, net.ErrClosed) || !strings.Contains(f.err.Error(), op) || !strings.Contains(f.err.Error(), string(protocol.FamilyUDP6)) {
+					t.Fatalf("primary %s: %v", op, f)
+				}
+				rt.closeAll(h)
+			} else if f != nil {
+				t.Fatalf("extra %s failed primary: %v", op, f)
+			}
+			for i, c := range cs {
+				want := 0
+				if failed == 0 || failed == i {
+					want = 1
+				}
+				if c.closes != want || releases[i] != want {
+					t.Fatalf("%s %d socket %d: close %d release %d want %d", op, failed, i, c.closes, releases[i], want)
+				}
+			}
+		}
 	}
 }

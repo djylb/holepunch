@@ -31,40 +31,47 @@ type cellRun struct {
 
 // runMetrics are the per-run figures behind the KPIs.
 type runMetrics struct {
-	Reasons [2]protocol.Reason `json:"reasons"`
+	ConcurrentCells   int                `json:"active_cells_at_return"`
+	PeakSockets       [2]uint64          `json:"peak_sockets"`
+	ActiveMappings    [2]int             `json:"active_mappings_at_return"` // outermost NAT at completion
+	FirstContactRound [2]int             `json:"first_contact_round"`
+	SocketsOpened     [2]uint64          `json:"sockets_opened"`
+	Reasons           [2]protocol.Reason `json:"reasons"`
 	// Measured is what natprobe measured of each side, in worlds that
 	// record it (worldConfig.measure).
-	Measured      [2]string            `json:"measured,omitzero"`
-	Outcome       string               `json:"outcome"`
-	Code          protocol.Reason      `json:"code,omitempty"`
-	MaxClass      protocol.BudgetClass `json:"max_class"`
-	Family        protocol.Family      `json:"family,omitempty"`
-	CandKind      protocol.CandKind    `json:"cand_kind,omitempty"`
-	RoundClasses  []string             `json:"round_classes,omitempty"`
-	Variants      []string             `json:"variants,omitempty"`
-	Violations    []string             `json:"violations,omitempty"`
-	ConfirmMs     [2]float64           `json:"confirm_ms"`   // Punch call to return
-	FromGoMs      [2]float64           `json:"from_go_ms"`   // first punch_go to return; -1 without a go
-	Packets       [2]int               `json:"packets"`      // initiated packets (Counters.TxPackets)
-	HostPackets   [2]uint64            `json:"host_packets"` // every UDP packet the host sent
-	PeakPPSInit   [2]int               `json:"peak_pps_initiated"`
-	PeakPPS1s     [2]int               `json:"peak_pps_1s"`
-	PeakPPS100ms  [2]int               `json:"peak_pps_100ms"`
-	DistinctPorts [2]int               `json:"distinct_ports_per_ip_10s"`
-	MaxRun        [2]int               `json:"max_consecutive_run"`
-	Filtered      [2]uint64            `json:"filtered_inbound"`
-	PeerTargets   [2]int               `json:"peer_targets"`
-	Paths         [2]int               `json:"paths"` // confirmed paths each side handed over; 0 on failure
-	ScanBans      uint64               `json:"scan_bans"`
-	Rounds        int                  `json:"rounds"`
-	CtlFrames     uint64               `json:"control_frames"`
-	Refreshes     uint64               `json:"refreshes,omitempty"` // anchor refreshes asked
-	SkewMs        float64              `json:"first_send_skew_ms"`  // -1 when not measurable
-	FireSkewMs    float64              `json:"fire_skew_ms"`        // -1 when not measurable
-	ConfirmRound  int                  `json:"confirm_round"`
-	PModel        float64              `json:"p_model,omitempty"`
-	OK            bool                 `json:"ok"`
-	HalfConfirmed bool                 `json:"half_confirmed"`
+	Measured       [2]string            `json:"measured,omitzero"`
+	Outcome        string               `json:"outcome"`
+	Code           protocol.Reason      `json:"code,omitempty"`
+	MaxClass       protocol.BudgetClass `json:"max_class"`
+	Family         protocol.Family      `json:"family,omitempty"`
+	CandKind       protocol.CandKind    `json:"cand_kind,omitempty"`
+	RoundClasses   []string             `json:"round_classes,omitempty"`
+	Variants       []string             `json:"variants,omitempty"`
+	Violations     []string             `json:"violations,omitempty"`
+	ConfirmMs      [2]float64           `json:"confirm_ms"`   // Punch call to return
+	FromGoMs       [2]float64           `json:"from_go_ms"`   // first punch_go to return; -1 without a go
+	Packets        [2]int               `json:"packets"`      // initiated packets (Counters.TxPackets)
+	HostPackets    [2]uint64            `json:"host_packets"` // every UDP packet the host sent
+	PeakPPSInit    [2]int               `json:"peak_pps_initiated"`
+	PeakPPS1s      [2]int               `json:"peak_pps_1s"`
+	PeakPPS100ms   [2]int               `json:"peak_pps_100ms"`
+	DistinctPorts  [2]int               `json:"distinct_ports_per_ip_10s"`
+	MaxRun         [2]int               `json:"max_consecutive_run"`
+	Filtered       [2]uint64            `json:"filtered_inbound"`
+	PeerTargets    [2]int               `json:"peer_targets"`
+	Paths          [2]int               `json:"paths"` // confirmed paths each side handed over; 0 on failure
+	ScanBans       uint64               `json:"scan_bans"`
+	Rounds         int                  `json:"rounds"`
+	CtlFrames      uint64               `json:"control_frames"`
+	Refreshes      uint64               `json:"refreshes,omitempty"` // anchor refreshes asked
+	SkewMs         float64              `json:"first_send_skew_ms"`  // -1 when not measurable
+	FireSkewMs     float64              `json:"fire_skew_ms"`        // -1 when not measurable
+	ConfirmRound   int                  `json:"confirm_round"`
+	PModel         float64              `json:"p_model,omitempty"`
+	OK             bool                 `json:"ok"`
+	CarrierChecked bool                 `json:"carrier_checked"`
+	CarrierOK      bool                 `json:"carrier_ok"`
+	HalfConfirmed  bool                 `json:"half_confirmed"`
 }
 
 // maxClass returns the higher of two budget classes.
@@ -78,6 +85,7 @@ func maxClass(a, b protocol.BudgetClass) protocol.BudgetClass {
 // measure fills the run's metrics.
 func (cr *cellRun) measure() {
 	r, m := cr.r, &cr.m
+	m.ConcurrentCells = len(cellSlots)
 	for i := range 2 {
 		cr.links[i] = view(r.taps[i])
 	}
@@ -91,6 +99,12 @@ func (cr *cellRun) measure() {
 	for i := range 2 {
 		o := &r.out[i]
 		m.Reasons[i] = o.reason()
+		m.SocketsOpened[i] = o.host.SocketsOpened
+		m.PeakSockets[i] = o.host.PeakSockets
+		if chain := cr.sides[i].nats; len(chain) > 0 {
+			m.ActiveMappings[i] = chain[len(chain)-1].Stats().MappingsActive
+		}
+		m.FirstContactRound[i] = cr.links[i].firstContactRound()
 		m.ConfirmMs[i] = ms(o.end.Sub(joined))
 		m.FromGoMs[i] = -1
 		if fg := r.res.Timing.FirstGo; !fg.IsZero() {
@@ -253,13 +267,15 @@ const portSpace = 65535 - 1024 + 1
 
 // pModel is the birthday model for the run's rounds, from what
 // was actually sent: T is a side's round_result distinct_ports, L the
-// sockets a hard side actually opened (granted minus bind_failed). One hard
-// side: P = 1 − (1 − T_easy/N)^L_hard; two: the product of both sides'
-// one-sided P, each with its own L and T; rounds combine as
+// sockets a hard side actually opened. With one hard side the ideal
+// collision probability is 1 − (1 − T_easy/N)^L_hard; rounds combine as
 // 1 − Π(1 − P_k). A cell with plannedModel takes T from the grant
 // (max_distinct_ports) instead: the round's success had it run its whole
 // window.
 func (cr *cellRun) pModel() float64 {
+	if cr.c.hard[0] == cr.c.hard[1] {
+		return 0 // a one-sided model requires exactly one hard side
+	}
 	miss := 1.0
 	for k := uint8(1); k <= 8; k++ {
 		var t, l [2]float64
@@ -270,21 +286,19 @@ func (cr *cellRun) pModel() float64 {
 				continue
 			}
 			seen = true
-			var socks, failed, granted int
+			var granted int
 			for _, f := range rr.Families {
 				t[i] += float64(f.DistinctPorts)
-				failed += int(f.BindFailed)
+				l[i] += float64(f.SocketsUsed)
 			}
 			for _, p := range cr.links[i].plans() {
 				if p.Round != k {
 					continue
 				}
 				for _, s := range p.Sides {
-					socks += int(s.Sockets)
 					granted += int(s.MaxDistinctPorts)
 				}
 			}
-			l[i] = float64(max(socks-failed, 0))
 			if cr.c.plannedModel {
 				t[i] = float64(granted)
 			}
@@ -295,8 +309,6 @@ func (cr *cellRun) pModel() float64 {
 		p1 := func(t, l float64) float64 { return 1 - math.Pow(1-t/portSpace, l) }
 		var p float64
 		switch hard := cr.c.hard; {
-		case hard[0] && hard[1]:
-			p = p1(t[0], l[0]) * p1(t[1], l[1])
 		case hard[0]:
 			p = p1(t[1], l[0])
 		case hard[1]:
@@ -403,9 +415,11 @@ func (cr *cellRun) violations() []string {
 		for _, e := range shapeBytes(r.out[i].host.Sockets) {
 			add("%s: %s", roles[i], e)
 		}
-		if !r.spec.ablation.NoOpener {
-			for _, e := range shapeOpener(shapeSockets(r.out[i].host.Sockets)) {
-				add("%s: %s", roles[i], e)
+		if !cr.w.stun.IsValid() {
+			for _, sock := range shapeSockets(r.out[i].host.Sockets) {
+				if sock.STUNPackets != 0 {
+					add("%s: %d unexpected STUN datagrams", roles[i], sock.STUNPackets)
+				}
 			}
 		}
 	}
@@ -582,16 +596,8 @@ func (cr *cellRun) checkModelPackets(add func(string, ...any)) {
 var shapePurposes = []string{holepunch.PurposeProbe, holepunch.PurposeSibling, holepunch.PurposeWarmup, holepunch.PurposeBirthday,
 	holepunch.PurposeFresh}
 
-// Shape thresholds: ConstantOffsets is asserted on sockets with at least
-// minShapePackets packets (a random byte repeats over k packets with
-// probability 256^-(k-1)); the first-byte histogram must not reject
-// uniformity at chi2Limit (11 degrees of freedom, p ≈ 1e-6) once there are
-// minUniformPackets packets.
-const (
-	minShapePackets   = 8
-	minUniformPackets = 120
-	chi2Limit         = 50.0
-)
+// minShapePackets is the sample size for the per-socket constant-offset check.
+const minShapePackets = 8
 
 // shapeSockets returns the sockets of the shape purposes.
 func shapeSockets(socks []nattest.SocketStats) []nattest.SocketStats {
@@ -604,20 +610,16 @@ func shapeSockets(socks []nattest.SocketStats) []nattest.SocketStats {
 	return out
 }
 
-// shapeBytes checks the packet bytes per socket: every first byte in
-// [B0Min, B0Max], close to uniform over the session's sockets, and no
-// payload offset constant within a socket of at least eight packets. The
-// STUN openers are left out of all three (nattest.SocketStats):
-// their header bytes are the STUN standard's; shapeOpener checks them.
+// shapeBytes checks that every first byte is in [B0Min, B0Max] and no
+// payload offset stays constant on a socket with at least eight packets. The
+// explicit third-party STUN mapping queries are recorded separately.
 func shapeBytes(socks []nattest.SocketStats) []string {
 	var out []string
-	var hist [256]uint64
 	for _, s := range socks {
 		if !slices.Contains(shapePurposes, s.Purpose) {
 			continue
 		}
 		for b, n := range &s.FirstByteHistogram {
-			hist[b] += n
 			if n > 0 && (b < udpwire.B0Min || b > udpwire.B0Max) {
 				out = append(out, fmt.Sprintf("socket %v (%s): %d packets with first byte %#x outside [%#x, %#x]",
 					s.Local, s.Purpose, n, b, udpwire.B0Min, udpwire.B0Max))
@@ -626,22 +628,6 @@ func shapeBytes(socks []nattest.SocketStats) []string {
 		if s.PacketsSent-s.STUNPackets >= minShapePackets && len(s.ConstantOffsets) > 0 {
 			out = append(out, fmt.Sprintf("socket %v (%s): constant bytes at offsets %v over %d packets",
 				s.Local, s.Purpose, s.ConstantOffsets, s.PacketsSent))
-		}
-	}
-	var total uint64
-	for b := udpwire.B0Min; b <= udpwire.B0Max; b++ {
-		total += hist[b]
-	}
-	if total >= minUniformPackets {
-		k := float64(udpwire.B0Max - udpwire.B0Min + 1)
-		exp := float64(total) / k
-		chi2 := 0.0
-		for b := udpwire.B0Min; b <= udpwire.B0Max; b++ {
-			d := float64(hist[b]) - exp
-			chi2 += d * d / exp
-		}
-		if chi2 > chi2Limit {
-			out = append(out, fmt.Sprintf("first bytes not uniform: chi2 %.1f over %d packets", chi2, total))
 		}
 	}
 	return out

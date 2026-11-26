@@ -2,6 +2,7 @@ package natprobe
 
 import (
 	"errors"
+	"io"
 	"net"
 	"net/netip"
 	"os"
@@ -94,4 +95,23 @@ func (c *truncatingConn) ReadFrom(b []byte) (int, net.Addr, error) {
 		return len(b), nil, &net.OpError{Op: "read", Net: "udp4", Err: errors.New("message too long")}
 	}
 	return c.PacketConn.ReadFrom(b)
+}
+
+type invalidControlLength struct {
+	msgConn
+	length int
+}
+
+func (c invalidControlLength) ReadMsgUDPAddrPort(_, _ []byte) (int, int, int, netip.AddrPort, error) {
+	return 1, c.length, 0, netip.AddrPort{}, nil
+}
+
+func TestInvalidControlLength(t *testing.T) {
+	rd := reader{l: &listener{}}
+	for _, size := range []int{-1, len(rd.oob) + 1} {
+		rd.l.msg = invalidControlLength{length: size}
+		if n, _, _, err := rd.read(); n != 0 || !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("control length %d: read %d, %v", size, n, err)
+		}
+	}
 }

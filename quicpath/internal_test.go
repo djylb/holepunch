@@ -14,6 +14,7 @@ import (
 	"github.com/quic-go/quic-go"
 
 	"github.com/djylb/holepunch"
+	"github.com/djylb/holepunch/internal/life"
 	"github.com/djylb/holepunch/nattest"
 	"github.com/djylb/holepunch/protocol"
 )
@@ -196,6 +197,10 @@ func TestListenConfig(t *testing.T) {
 	}
 }
 
+type panicAddr struct{ net.Addr }
+
+func (panicAddr) String() string { panic("peer address") }
+
 func TestAddrPort(t *testing.T) {
 	want := netip.MustParseAddrPort("203.0.113.7:4000")
 	for a, ok := range map[net.Addr]bool{
@@ -210,7 +215,7 @@ func TestAddrPort(t *testing.T) {
 		}
 	}
 	var nilUDP *net.UDPAddr
-	for _, a := range []net.Addr{nil, nilUDP} {
+	for _, a := range []net.Addr{nil, nilUDP, panicAddr{}} {
 		if _, ok := addrPort(a); ok {
 			t.Errorf("%#v accepted", a)
 		}
@@ -249,5 +254,125 @@ func TestPause(t *testing.T) {
 	}
 	if !pause(context.Background(), time.Millisecond) {
 		t.Fatal("pause interrupted")
+	}
+}
+
+func TestRemoteRefusalAndHandshakeTimeout(t *testing.T) {
+	if final(&quic.TransportError{Remote: true, ErrorCode: quic.ConnectionRefused}) {
+		t.Error("remote refusal must allow another attempt")
+	}
+	timeout := &quic.HandshakeTimeoutError{}
+	if err := classify(timeout); errors.Is(err, ErrClosed) {
+		t.Fatalf("handshake timeout reported as local close: %v", err)
+	}
+}
+
+type initializingConn struct {
+	net.PacketConn
+	entered chan struct{}
+	resume  chan struct{}
+	reenter func() error
+}
+
+func (c *initializingConn) SetReadBuffer(int) error {
+	close(c.entered)
+	<-c.resume
+	return c.reenter()
+}
+
+func TestCloseDuringInitialization(t *testing.T) {
+	for _, role := range []protocol.Role{protocol.RoleInitiator, protocol.RoleResponder} {
+		t.Run(string(role), func(t *testing.T) { checkCloseDuringInitialization(t, role) })
+	}
+}
+
+func checkCloseDuringInitialization(t *testing.T, role protocol.Role) {
+	t.Helper()
+	n := nattest.NewNetwork()
+	defer func() { _ = n.Close() }()
+	pc, err := n.PublicHost(netip.IPv4Unspecified()).ListenPacket(context.Background(), "udp4", netip.AddrPort{}, "listener")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &initializingConn{PacketConn: pc, entered: make(chan struct{}), resume: make(chan struct{})}
+	s := &socket{pc: c, changed: make(chan struct{})}
+	e := &Endpoint{sess: &holepunch.Session{}, role: role, paths: []holepunch.Path{{RemoteAddr: netip.AddrPortFrom(netip.IPv4Unspecified().Next(), 1234)}}, socks: []*socket{s}, pathOf: []*socket{s}, tls: mustIdentity(t).serverTLS(""), timeout: time.Second, workers: life.New(t.Context())}
+	closed := make(chan error, 1)
+	c.reenter = func() error { closed <- e.Close(); return nil }
+	ctx := context.Background()
+	accepted := make(chan error, 1)
+	open := e.Accept
+	if role == protocol.RoleInitiator {
+		open = e.Dial
+	}
+	go func() { _, err := open(ctx, 0); accepted <- err }()
+	select {
+	case <-c.entered:
+	case <-time.After(time.Second):
+		close(c.resume)
+		t.Fatal("listener did not start")
+	}
+	select {
+	case err := <-accepted:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			close(c.resume)
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		close(c.resume)
+		t.Fatal("initializer outlived transport timeout")
+	}
+	close(c.resume)
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("reentrant Close blocked")
+	}
+	if role == protocol.RoleInitiator {
+		e.dialers.Wait()
+	} else {
+		e.initializers.Wait()
+	}
+}
+
+func TestConnPathSnapshot(t *testing.T) {
+	c := &Conn{path: holepunch.Path{PortMapping: &protocol.PortMappingInfo{Lease: 60}}}
+	c.Path().PortMapping.Lease++
+	if c.Path().PortMapping.Lease != 60 {
+		t.Fatal("mutable path escaped")
+	}
+}
+
+type transientBufferFailure struct {
+	net.PacketConn
+	fail bool
+}
+
+func (c *transientBufferFailure) SetReadBuffer(int) error {
+	if c.fail {
+		c.fail = false
+		panic("temporary socket failure")
+	}
+	return nil
+}
+
+func TestListenerRetry(t *testing.T) {
+	n := nattest.NewNetwork()
+	defer func() { _ = n.Close() }()
+	pc, err := n.PublicHost().ListenPacket(t.Context(), "udp4", netip.AddrPort{}, "listener")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &socket{pc: &transientBufferFailure{PacketConn: pc, fail: true}}
+	e := &Endpoint{sess: &holepunch.Session{}, socks: []*socket{s}, tls: mustIdentity(t).serverTLS(""), workers: life.New(t.Context())}
+	defer func() { _ = e.Close() }()
+	if _, err = e.listener(t.Context(), s, holepunch.Path{}); err == nil {
+		t.Fatal("expected first socket initialization to fail")
+	}
+	if _, err = e.listener(t.Context(), s, holepunch.Path{}); err != nil {
+		t.Fatalf("retry: %v", err)
 	}
 }

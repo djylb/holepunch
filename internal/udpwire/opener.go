@@ -8,41 +8,9 @@ import (
 	"github.com/djylb/holepunch/stun"
 )
 
-// The flow opener. Some
-// networks drop a UDP flow's datagrams after the fifth unless one of the
-// first five is a STUN message, which is what WebRTC and game traffic sends
-// first. So the first datagram a socket sends to each remote endpoint is a
-// standard STUN Binding Request that carries the sealed packet:
-//
-//	 0        2        4              8                     20
-//	+--------+--------+--------------+---------------------+
-//	| 0x0001 |  len   |  0x2112A442  | transaction id |  header
-//	+--------+--------+--------------+---------------------+
-//	| 0x0026 |   n    | sealed packet (n bytes) | 0 × p    |  PADDING
-//	+--------+--------+-------------------------+----------+
-//	| 0x8028 |   4    | CRC-32 ⊕ 0x5354554E     |             FINGERPRINT
-//	+--------+--------+-------------------------+
-//
-// len counts every attribute (n + p + 12), p ∈ [0, 3] pads n to a multiple
-// of four with zeros, as RFC 8489, section 14 requires, and the CRC-32 covers the
-// message up to FINGERPRINT. The transaction id
-// is fresh CSPRNG output per opener. Every fixed byte — the message type,
-// the cookie, the two attribute types and the FINGERPRINT length — is fixed
-// by the STUN standard and found in every STUN message of its kind on the
-// Internet, so none of them is a mark of this library:
-//
-//   - PADDING (RFC 5780, section 7.6) is the one standard attribute defined to
-//     carry free-form bytes in a Binding Request, so the sealed packet travels
-//     as a legitimate attribute value instead of an invented type; its length
-//     is the sealed packet's, which is already drawn per packet.
-//   - FINGERPRINT (RFC 8489, section 14.7) ends every ICE connectivity check
-//     (RFC 8445, section 7.2.2), so WebRTC Binding Requests carry it as their last
-//     attribute; a classifier that tells STUN from other traffic on a shared
-//     port by it finds a valid one.
-//
-// The receiver tells the two forms apart by the first byte (RFC 7983): 0–3
-// is STUN, a sealed holepunch packet starts in [B0Min, B0Max].
-
+// Older peers sent sealed packets inside STUN Binding Requests. Receivers
+// recognize that envelope on input. Current clients and observers send the
+// native encrypted packet from the first datagram.
 // STUN constants of the opener (RFC 8489, section 5; RFC 5780, section 7.6).
 const (
 	stunHeaderSize     = stun.HeaderSize

@@ -308,6 +308,12 @@ func newCatalogue() [numVariants]variant {
 	v := func(id api.VariantID, name string, bc protocol.BudgetClass, win uint16, a, b sideTmpl) variant {
 		return variant{id: id, name: name, budget: bc, windowMs: win, a: a, b: b}
 	}
+	conservative, _ := protocol.BirthdayConservative.Spec()
+	balanced, _ := protocol.BirthdayBalanced.Spec()
+	aggressive, _ := protocol.BirthdayAggressive.Spec()
+	mappers := func(spec protocol.BirthdaySpec) sideTmpl {
+		return side(both, 0, uint16(spec.OneSidedSockets), uint32(2*spec.OneSidedSockets), ladderPPS, sd(2, 0, 0))
+	}
 	var m [numVariants]variant
 	for _, x := range []variant{
 		// ---- easy: OPEN/PDF (A) × OPEN/PDF (B); B is the PDF side when mixed ----
@@ -363,14 +369,14 @@ func newCatalogue() [numVariants]variant {
 			side(both, 0, 1, 10, ladderPPS, sd(5, 0, 0)),
 			side(both, 0, 1, 6, ladderPPS, sd(6, 0, 0))),
 		v(vPDFRnd2, "pdf_x_rnd_r2_birthday", hvy, 2500,
-			side(both, 0, 1, 384, ladderBirthdayPPS, sp(16, 0, 0), sr(368, 0)),
-			side(both, 0, 32, 64, ladderPPS, sd(2, 0, 0))),
+			side(both, 0, 1, uint32(conservative.OneSidedTargets), ladderBirthdayPPS, sp(16, 0, 0), sr(uint16(conservative.OneSidedTargets)-16, 0)),
+			mappers(conservative)),
 		v(vPDFRnd3, "pdf_x_rnd_r3", hvy, 2500,
 			side(both, 0, 1, 127, ladderPPS, sr(127, 0)),
 			side(both, 0, 32, 64, ladderPPS, sd(2, 0, 0))),
 		v(vPDFRnd4, "pdf_x_rnd_r4_birthday", ext, 3500,
-			side(both, 0, 1, 768, ladderBirthdayPPS, sr(768, 0)),
-			side(both, 0, 64, 128, ladderPPS, sd(2, 0, 0))),
+			side(both, 0, 1, uint32(balanced.OneSidedTargets), ladderBirthdayPPS, sr(uint16(balanced.OneSidedTargets), 0)),
+			mappers(balanced)),
 
 		// ---- seq_x_seq ----
 		v(vSeqSeq1, "seq_x_seq_r1", bal, 800,
@@ -402,8 +408,8 @@ func newCatalogue() [numVariants]variant {
 			side(both, 0, 8, 48, ladderPPS, sd(2, 0, 0), sp(32, 0, 0)),
 			side(both, 0, 8, 48, ladderPPS, sd(2, 0, 0), sp(32, 0, 0))),
 		v(vRndRnd3, "rnd_x_rnd_r3_birthday_both", ext, 3000,
-			side(both, 0, 16, 256, ladderBirthdayPPS, sr(256, 0)),
-			side(both, 0, 16, 256, ladderBirthdayPPS, sr(256, 0))),
+			side(both, 0, uint16(aggressive.TwoSidedSockets), uint32(aggressive.TwoSidedTargets), ladderBirthdayPPS, sr(uint16(aggressive.TwoSidedTargets), 0)),
+			side(both, 0, uint16(aggressive.TwoSidedSockets), uint32(aggressive.TwoSidedTargets), ladderBirthdayPPS, sr(uint16(aggressive.TwoSidedTargets), 0))),
 
 		// ---- fresh sockets: pdf_x_pres and pres_x_pres ----
 		// Both sides carry the same template: the side keeping fresh ports

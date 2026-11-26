@@ -14,21 +14,15 @@
 //	envelope P (probe, client → natprobe)  b0 | nonce12 | mroute16 | ciphertext | tag16
 //
 // b0 is drawn per packet from [B0Min, B0Max] and the nonce is fresh CSPRNG
-// output, so no byte position is constant within a session. The route never
-// travels in clear: envelope S omits it (the receiving socket belongs to one
-// session) and envelope P carries it masked with SHA-256 of the nonce so that
-// natprobe can find the session before decrypting. The AAD is b0 ‖ route in
+// output, so no byte position is constant within a session. Envelope S omits
+// the route. Envelope P masks it with SHA-256 of the public nonce so natprobe
+// can find the session before decrypting. A passive observer can recover this
+// route and link probes from the same session. The AAD is b0 ‖ route in
 // both envelopes. Inside the ciphertext is a fixed 24-byte [Header], then the
 // TLVs the packet type carries ([TLVs]), then zero padding up to a length
 // drawn from the session's [PadPolicy] or the probe interval.
 //
-// The first datagram a socket sends to each remote endpoint travels as an
-// opener instead: [Codec.Wrap] puts the sealed
-// packet into a standard STUN Binding Request, as the value of a PADDING
-// attribute followed by FINGERPRINT, for networks that cut a UDP flow whose
-// first five datagrams hold no STUN message. A first byte in [0, 3] marks
-// the STUN range of RFC 7983 ([Wrapped]); [Unwrap] returns the packet
-// inside, which then goes through the pipeline below like any other.
+// Receivers also accept sealed packets inside older STUN flow openers.
 //
 // # Receive pipeline
 //

@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/djylb/holepunch/hostaddr"
 	"github.com/djylb/holepunch/internal/life"
 	"github.com/djylb/holepunch/protocol"
 	"github.com/djylb/timeshim"
@@ -65,7 +66,7 @@ type Mapper struct {
 	leases map[*lease]struct{}
 
 	// Set by New; tests in this package replace them before the first Map.
-	discover      func(ctx context.Context) (netip.Addr, error)
+	discover      func(ctx context.Context, local netip.Addr) (netip.Addr, error)
 	pcpPort       uint16 // PCP and NAT-PMP port on the gateway
 	ssdpPort      uint16 // unicast SSDP port on the gateway
 	ssdpMulticast bool   // also search the SSDP multicast group
@@ -88,7 +89,9 @@ func New(cfg Config) *Mapper {
 	}
 	m.cleanup, m.stopCleanup = context.WithCancel(context.Background())
 	if m.discover == nil {
-		m.discover = func(context.Context) (netip.Addr, error) { return systemGateway() }
+		m.discover = func(_ context.Context, local netip.Addr) (netip.Addr, error) {
+			return hostaddr.IPv4Gateway(local)
+		}
 	}
 	return m
 }

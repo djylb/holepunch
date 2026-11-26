@@ -114,10 +114,8 @@ type FamilyRound struct {
 	// highest of them. It is empty for a family whose ladder is exhausted.
 	Budget protocol.BudgetClass
 	// Mapped is, by role, how many new external mappings the round made in
-	// the family on the side's NAT: its granted plan's new (socket,
-	// destination) pairs, cut to the distinct ports the client reported,
-	// the peer_targets it was sent, and its sandwich, re-observation and
-	// anchor-refresh probes. A sequential endpoint-dependent NAT allocates
+	// the family on the side's NAT: successful writes to new public
+	// socket/destination pairs and observed auxiliary probes. A sequential endpoint-dependent NAT allocates
 	// one port per mapping, so it tells how far the side's next port moved.
 	Mapped [2]int
 	// Center is, by role, the port the role's predict stage centred on,
@@ -182,6 +180,9 @@ type AnchorRefresh struct {
 // indexed 0 for the initiator and 1 for the responder.
 type RoundInput struct {
 	Round int
+	// FamilyFrom is the number of completed outcomes before each family
+	// entered the session, indexed by Family.Index.
+	FamilyFrom [2]int
 	// Class is the session's classification.
 	Class Classification
 	// Order is Class.Ladder as the strategy memory reordered it; empty

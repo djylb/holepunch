@@ -2,6 +2,7 @@ package coord
 
 import (
 	"context"
+	"maps"
 	"net/netip"
 	"time"
 
@@ -52,7 +53,7 @@ type Event struct {
 	Round     int
 	Reason    protocol.Reason
 	Detail    string
-	Labels    map[string]string // shared, read only
+	Labels    map[string]string // independent snapshot
 	Result    *Result           // EvClosed only
 	Data      any               // the Kind's data type
 }
@@ -150,6 +151,11 @@ type dispatcher struct {
 func (d *dispatcher) emit(ev Event) {
 	if d == nil {
 		return
+	}
+	ev.Labels = maps.Clone(ev.Labels)
+	if ev.Result != nil {
+		snapshot := ev.Result.clone()
+		ev.Result = &snapshot
 	}
 	select {
 	case d.q <- ev:

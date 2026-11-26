@@ -127,7 +127,7 @@ func escalate(t *testing.T, name string, p [2]profile, runs int) escalationStat 
 	var bgMs []float64
 	problem := func(format string, args ...any) { st.Problems = append(st.Problems, fmt.Sprintf(format, args...)) }
 	for k := range runs {
-		w := newWorld(t, worldConfig{seed: cellSeed(name, k)})
+		w := newWorld(t, worldConfig{seed: cellSeed(name, k), secondObserver: true})
 		sides := [2]*side{w.behind([]nattest.NATConfig{p[0].cfg()}), w.behind([]nattest.NATConfig{p[1].cfg()})}
 		session := func(bg bool) (*run, bool) {
 			r, err := newRun(w, sides, sessionSpec{background: bg})

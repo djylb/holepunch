@@ -54,9 +54,7 @@
 //
 // A reply goes only to the probe's source. The reply bytes of one probe
 // never exceed its bytes, at most two packets answer it and their lengths
-// are random within the legal range. A probe may come as a STUN-wrapped
-// opener; its replies then leave as openers too, with the
-// opener's bytes counted in that bound, and no per-flow state is kept.
+// are random within the legal range. Every reply uses the native encrypted format.
 // Unregistered routes are never decrypted; AEAD failures, replays and
 // over-limit probes are dropped silently.
 //

@@ -1,6 +1,7 @@
 package udpwire
 
 import (
+	"io"
 	"net"
 	"slices"
 	"sync"
@@ -57,14 +58,33 @@ type residualConn struct {
 
 // ReadFrom reads the next datagram that is not a holepunch residual.
 func (r *residualConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	if r.expired.Load() {
+		return r.read(p)
+	}
+	buf := p
+	if len(buf) < netaddr.MaxUDPPayload {
+		tmp := residualBuffers.Get().(*[netaddr.MaxUDPPayload]byte)
+		defer residualBuffers.Put(tmp)
+		buf = tmp[:]
+	}
 	for {
-		n, from, err := r.PacketConn.ReadFrom(p)
-		if err != nil || !r.residual(p[:n], from) {
-			return n, from, err
+		n, from, err := r.read(buf)
+		if err != nil || !r.residual(buf[:n], from) {
+			return copy(p, buf[:n]), from, err
 		}
 		r.dropped.Add(1)
 	}
 }
+
+func (r *residualConn) read(buf []byte) (int, net.Addr, error) {
+	n, from, err := r.PacketConn.ReadFrom(buf)
+	if n < 0 || n > len(buf) {
+		return 0, from, io.ErrUnexpectedEOF
+	}
+	return n, from, err
+}
+
+var residualBuffers = sync.Pool{New: func() any { return new([netaddr.MaxUDPPayload]byte) }}
 
 // Dropped returns the number of residual datagrams dropped so far.
 func (r *residualConn) Dropped() uint64 { return r.dropped.Load() }

@@ -69,6 +69,8 @@ const (
 	MemFailure
 	// MemNeutral means no evidence either way (ConfirmLost, NoReport, aborted).
 	MemNeutral
+	// MemHalfConfirmed means only one role confirmed the path.
+	MemHalfConfirmed
 )
 
 // StrategyMemory remembers which variants worked for a pair of exits.
@@ -280,7 +282,7 @@ func (m *memory) Recommend(key StrategyKey, ladder []plan.VariantID) []plan.Vari
 // Report implements StrategyMemory, at most ReportsPerMin times per key and
 // minute.
 func (m *memory) Report(key StrategyKey, v plan.VariantID, r MemoryResult) {
-	if r != MemSuccess && r != MemFailure {
+	if r != MemSuccess && r != MemFailure && r != MemHalfConfirmed {
 		return
 	}
 	now := m.cfg.Clock.Now().Unix()
@@ -295,11 +297,14 @@ func (m *memory) Report(key StrategyKey, v plan.VariantID, r MemoryResult) {
 		return
 	}
 	e.reports++
-	if r == MemSuccess {
-		e.add(v, m.cfg.SuccessGain, m.cfg.ScoreMin, m.cfg.ScoreMax)
-	} else {
-		e.add(v, -m.cfg.FailurePenalty, m.cfg.ScoreMin, m.cfg.ScoreMax)
+	gain := -m.cfg.FailurePenalty
+	switch r {
+	case MemSuccess:
+		gain = m.cfg.SuccessGain
+	case MemHalfConfirmed:
+		gain = m.cfg.SuccessGain / 2
 	}
+	e.add(v, gain, m.cfg.ScoreMin, m.cfg.ScoreMax)
 }
 
 // Score implements StrategyMemory: v's current score for key, read without

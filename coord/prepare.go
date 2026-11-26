@@ -55,8 +55,8 @@ func (s *Session) prepareRoundLocked(k int, dec plan.RoundDecision, now time.Dur
 	usable := false
 	var ports [2]int
 	for r := range 2 {
-		sides, active := s.clampSidesLocked(s.sideClampLocked(k, r, lim, now), dec.Sides[r])
-		usable = usable || active
+		sides, _ := s.clampSidesLocked(s.sideClampLocked(k, r, lim, now), dec.Sides[r])
+
 		rp := protocol.RoundPlan{
 			Round:    uint8(k),
 			Variant:  name,
@@ -70,6 +70,19 @@ func (s *Session) prepareRoundLocked(k int, dec plan.RoundDecision, now time.Dur
 		rp, clamped := rp.Normalize()
 		if clamped {
 			s.clampedLocked(k, "plan", 0, 0)
+		}
+		for i := range rp.Sides {
+			fs := &rp.Sides[i]
+			if fs.Role == protocol.SideReplyOnly {
+				continue
+			}
+			ips := engine.DestinationIPs(fs.Stages)
+			if !s.c.limiter.grantDestinations(s.at(now), ips, int(fs.MaxPackets)) {
+				s.clampedLocked(k, "destination_packets", int64(fs.MaxPackets), 0)
+				*fs = protocol.FamilySide{Family: fs.Family, Role: protocol.SideReplyOnly, Sockets: 1, Stages: []protocol.Stage{{Kind: protocol.StageReplyOnly}}}
+				continue
+			}
+			usable = true
 		}
 		cur.plans[r] = rp
 		for _, fs := range rp.Sides {

@@ -83,8 +83,12 @@ func (s *Server) serveOpen(st *stream, m *proto.Open) {
 		s.refuse(st, proto.CodeUnauthorized, "")
 		return
 	}
+	var mode protocol.SessionMode
+	if m.Background {
+		mode = protocol.ModeBackground
+	}
 	sess, err := s.cfg.Broker.Open(broker.OpenRequest{
-		HostID: m.HostID, DialerID: m.DialerID, Metadata: m.Metadata, ClientKey: clientKey(st.raw),
+		Mode: mode, HostID: m.HostID, DialerID: m.DialerID, Metadata: m.Metadata, ClientKey: clientKey(st.raw),
 	})
 	if err != nil {
 		s.refuseErr(st, err)

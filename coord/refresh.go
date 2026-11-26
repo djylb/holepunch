@@ -41,9 +41,6 @@ type refreshState struct {
 	d       decision // the plan before the refresh, kept if nothing came
 	p       plan.Planner
 	cin     plan.ClassifyInput
-	// asked are the refreshes of round k, which made two mappings each
-	// (Mapped).
-	asked [2][2]bool
 }
 
 // refreshProbe is one refresh probe as natprobe saw it: the new socket's
@@ -109,7 +106,7 @@ func (s *Session) beginRefreshLocked(t planTicket, d decision, cin plan.Classify
 	// A planner that panicked stays replaced while the round waits, and
 	// the round is planned again on the default planner's classification.
 	s.takeDecisionLocked(d)
-	rf.pending, rf.asked = true, rf.want
+	rf.pending = true
 	rf.until, rf.cap = now+wait, now+wait
 	st.refresh = rf
 	// The round waits for the refresh: the stage deadline — a stuck

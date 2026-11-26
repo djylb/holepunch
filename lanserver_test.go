@@ -219,6 +219,7 @@ func runLANServerCase(t *testing.T, c lanServerCase) {
 		}
 		wg.Go(func() {
 			out[i], errs[i] = holepunch.Punch(context.Background(), ce, holepunch.Options{
+				ThirdPartySTUN:  true,
 				ControlSecurity: protocol.ControlSecurityInsecureForTesting, Network: hosts[i],
 			})
 		})

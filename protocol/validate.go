@@ -5,6 +5,7 @@ import (
 	"net/netip"
 	"slices"
 
+	"github.com/djylb/holepunch/internal/netaddr"
 	"github.com/djylb/holepunch/internal/wiretype"
 )
 
@@ -141,6 +142,20 @@ func (m PunchGo) Validate() error {
 	if m.WindowMs == 0 {
 		return violation("window_ms", "missing")
 	}
+	if a := m.AddFamily; a != nil {
+		if m.Round < 2 || m.Plan == nil || a.Peer.Family != a.Self.Family ||
+			!slices.ContainsFunc(m.Plan.Sides, func(s FamilySide) bool { return s.Family == a.Self.Family }) {
+			return violation("add_family", "family must be used in a later round")
+		}
+		for _, v := range []FamilyView{a.Self, a.Peer} {
+			if err := (PeerView{Families: []FamilyView{v}}).validate("add_family"); err != nil {
+				return err
+			}
+			if len(v.Endpoints) != 1 || !v.Endpoints[0].VerifiedPublicPrimary(v.Family) {
+				return violation("add_family", "expected one verified public primary endpoint")
+			}
+		}
+	}
 	// Round 1's plan is probe_summary.plan.round1, the one the client bound
 	// its sockets for before punch_ready; every later round's plan travels in
 	// its go. A round-1 go carries one only as an
@@ -196,6 +211,12 @@ func (m Progress) Validate() error {
 // Validate implements Message. An empty or unknown code is valid: the client
 // fails with aborted_by_<by>.
 func (m Abort) Validate() error {
+	if !m.Advice.Valid() {
+		return violation("advice", "invalid advice")
+	}
+	if m.PairClass != "" && !isName(m.PairClass, maxName) {
+		return violation("pair_class", "invalid name")
+	}
 	if err := checkSessionID(m.SessionID); err != nil {
 		return err
 	}
@@ -240,6 +261,21 @@ func (m RoundResult) Validate() error {
 		}
 		if err := checkDistinctFamily(p, f.Family, m.Families[:i], func(g FamilyOutcome) Family { return g.Family }); err != nil {
 			return err
+		}
+		if f.SocketLimit & ^(SocketLimitClass|SocketLimitBudget|SocketLimitIndex) != 0 {
+			return violation(p+".socket_limit", "unknown limit bits")
+		}
+		if f.Attempted > f.Reserved {
+			return violation(p+".reserved", "fewer reservations than writes")
+		}
+		// Older clients report only Sent and the original outcome fields.
+		usageReported := f.Reserved != 0 || f.SocketsUsed != 0 || f.SocketLimit != 0 ||
+			f.DistinctTargets != 0 || f.NewDestinations != 0 || f.FirstWriteMs != 0
+		if usageReported && f.Sent > f.Attempted {
+			return violation(p+".attempted", "fewer attempts than successful writes")
+		}
+		if uint32(f.NewDestinations) > f.Sent || uint32(f.DistinctTargets) > f.Sent || f.Sent == 0 && f.FirstWriteMs != 0 {
+			return violation(p+".sent", "inconsistent successful write counts")
 		}
 		if len(f.SeenFrom) > MaxSeenFrom {
 			return violation(p+".seen_from", "%d > %d", len(f.SeenFrom), MaxSeenFrom)
@@ -577,6 +613,13 @@ func (u TraitsUpdate) validate(path string) error {
 		return violation(path+".port_velocity", "not finite")
 	}
 	return nil
+}
+
+// VerifiedPublicPrimary reports whether e is a cookie-verified observer record
+// for f's public primary socket.
+func (e Endpoint) VerifiedPublicPrimary(f Family) bool {
+	return f.UsableTarget(e.Addr) && netaddr.Public(e.Addr.Addr()) && e.Verified &&
+		e.Source == EndpointServer && e.Socket == uint8(f.Index())<<7
 }
 
 func (v PeerView) validate(path string) error {

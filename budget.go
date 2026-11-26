@@ -127,17 +127,20 @@ const (
 // packet grant, its rate buckets and the ports it sent to each peer IP.
 // Guarded by sender.mu, except direct, which is read-only.
 type roundMeter struct {
-	fam        protocol.Family
-	maxPackets int // the grant of planned packets and follow-ups; 0 = none
-	maxPorts   int // distinct ports per peer IP of grant-drawing packets; 0 = no limit
-	granted    int // packets drawn on the grant
-	sent       int // initiated packets of every quota (round_result.sent)
-	round      uint8
-	budgetHit  bool
-	pps        bucket
-	newT       bucket
-	ports      map[netip.Addr]*ipRound
-	ceil       *roundCeiling
+	newDestinations     int
+	fam                 protocol.Family
+	maxPackets          int // the grant of planned packets and follow-ups; 0 = none
+	maxPorts            int // distinct ports per peer IP of grant-drawing packets; 0 = no limit
+	granted             int // packets drawn on the grant
+	reserved, attempted int
+	firstWrite          time.Time
+	sent                int // initiated packets of every quota (round_result.sent)
+	round               uint8
+	budgetHit           bool
+	pps                 bucket
+	newT                bucket
+	ports               map[netip.Addr]*ipRound
+	ceil                *roundCeiling
 
 	direct map[netip.AddrPort]bool // the side's Direct targets: known ports to the run guard
 }
@@ -161,11 +164,13 @@ func newRoundCeiling(lim protocol.ClassLimits, sides []protocol.FamilySide) *rou
 	return &roundCeiling{packets: max(int(lim.MaxPackets)-granted, 0), ports: int(lim.MaxDistinctPorts)}
 }
 
-// ipRound is what one round sent to one peer IP: every port, marked when a
-// grant-drawing packet used it, and how many ports are so marked.
+// A port can draw on the plan's grant and can have a completed write.
+// A peer_targets reservation alone sets neither flag.
+type portState struct{ planned, committed bool }
 type ipRound struct {
-	used map[uint16]bool
-	plan int
+	used      map[uint16]portState
+	plan      int
+	committed int
 }
 
 func newRoundMeter(fam protocol.Family, round uint8, side protocol.FamilySide, ceil *roundCeiling) *roundMeter {
@@ -191,9 +196,13 @@ func newRoundMeter(fam protocol.Family, round uint8, side protocol.FamilySide, c
 
 // meterCount is what a round meter counted, for round_result.
 type meterCount struct {
-	sent          int
-	distinctPorts int
-	budgetHit     bool
+	distinctTargets     int
+	newDestinations     int
+	reserved, attempted int
+	firstWrite          time.Time
+	sent                int
+	distinctPorts       int
+	budgetHit           bool
 }
 
 // sender is the only UDP write path of the library: every packet — punch,
@@ -212,23 +221,24 @@ type sender struct {
 	hits  *punchState // the remotes that answered, which the run guard knows
 	lanes [2]*lane    // by Family.Index
 
-	mu         sync.Mutex
-	budget     protocol.Budget // the session budget; zero until the summary
-	initiated  int
-	handshakes int
-	pps        bucket
-	newT       bucket
-	targets    map[netip.AddrPort]struct{}
-	perIP      map[netip.Addr]*ipPorts
-	marks      []classMark
-	replyAt    map[replyKey]time.Time
-	replyKept  int         // reply times left by the last sweep
-	recent     []time.Time // initiated sends within the last second, for PeakPPS
-	peakPPS    int
-	failSince  time.Time // first write failure since the last success
-	lastOK     time.Time
-	stopped    bool // local Confirm: initiation over
-	everFailed bool
+	mu           sync.Mutex
+	budget       protocol.Budget // the session budget; zero until the summary
+	initiated    int
+	handshakes   int
+	pps          bucket
+	newT         bucket
+	destinations map[replyKey]struct{} // successful initiated public socket/destination pairs, bounded by MaxPackets
+	targets      map[netip.AddrPort]struct{}
+	perIP        map[netip.Addr]*ipPorts
+	marks        []classMark
+	replyAt      map[replyKey]time.Time
+	replyKept    int         // reply times left by the last sweep
+	recent       []time.Time // initiated sends within the last second, for PeakPPS
+	peakPPS      int
+	failSince    time.Time // first write failure since the last success
+	lastOK       time.Time
+	stopped      bool // local Confirm: initiation over
+	everFailed   bool
 
 	pool sync.Pool
 }
@@ -237,7 +247,11 @@ type sender struct {
 func (s *sender) meterStats(m *roundMeter) meterCount {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return meterCount{sent: m.sent, distinctPorts: m.distinctPorts(), budgetHit: m.budgetHit}
+	distinct := 0
+	for _, r := range m.ports {
+		distinct += r.committed
+	}
+	return meterCount{distinctTargets: distinct, newDestinations: m.newDestinations, reserved: m.reserved, attempted: m.attempted, firstWrite: m.firstWrite, sent: m.sent, distinctPorts: m.distinctPorts(), budgetHit: m.budgetHit}
 }
 
 // ppsBurst is the depth of a pps bucket: max(pps/10, 8).
@@ -247,7 +261,7 @@ func ppsBurst(pps int) float64 { return float64(max(pps/10, 8)) }
 func (m *roundMeter) distinctPorts() int {
 	n := 0
 	for _, r := range m.ports {
-		n = max(n, len(r.used))
+		n = max(n, r.committed)
 	}
 	return n
 }
@@ -278,29 +292,27 @@ func (m *roundMeter) portOKLocked(ip netip.Addr, port uint16, q sendQuota) bool 
 	if p := m.ports[ip]; p != nil {
 		r = *p
 	}
-	planned, seen := r.used[port]
+	status, seen := r.used[port]
 	if q == quotaTargets {
 		return seen || m.ceil.ports == 0 || len(r.used) < m.ceil.ports
 	}
-	return planned || m.maxPorts == 0 || r.plan < m.maxPorts
+	return status.planned || m.maxPorts == 0 || r.plan < m.maxPorts
 }
 
 // useLocked records a packet to ip:port.
 func (m *roundMeter) useLocked(ip netip.Addr, port uint16, q sendQuota) {
 	r := m.ports[ip]
 	if r == nil {
-		r = &ipRound{used: map[uint16]bool{}}
+		r = &ipRound{used: map[uint16]portState{}}
 		m.ports[ip] = r
 	}
-	if q == quotaTargets {
-		if _, seen := r.used[port]; !seen {
-			r.used[port] = false
-		}
-	} else if !r.used[port] {
-		r.used[port] = true
+	status := r.used[port]
+	if q != quotaTargets && !status.planned {
+		status.planned = true
 		r.plan++
 	}
-	m.sent++
+	r.used[port] = status
+	m.reserved++
 	if q == quotaTargets {
 		m.ceil.packets--
 	} else {
@@ -333,7 +345,6 @@ func (p *ipPorts) prune(now time.Time) {
 }
 
 func (p *ipPorts) use(port uint16, now time.Time) {
-	p.ever[port] = struct{}{}
 	p.last[port] = now
 	p.q = append(p.q, portUse{port, now})
 }
@@ -363,10 +374,10 @@ type sendHost interface {
 func newSender(codec *udpwire.Codec, clk timeshim.Clock, pace *pacer, cnt [2]*famCounters, host sendHost, hits *punchState) *sender {
 	return &sender{
 		codec: codec, clk: clk, pace: pace, cnt: cnt, host: host, hits: hits, lanes: [2]*lane{newLane(), newLane()},
-		targets: map[netip.AddrPort]struct{}{},
-		perIP:   map[netip.Addr]*ipPorts{},
-		replyAt: map[replyKey]time.Time{},
-		pool:    sync.Pool{New: func() any { b := make([]byte, 0, udpwire.MinProbePacket+udpwire.MaxPlaintext); return &b }},
+		targets:      map[netip.AddrPort]struct{}{},
+		perIP:        map[netip.Addr]*ipPorts{},
+		destinations: map[replyKey]struct{}{}, replyAt: map[replyKey]time.Time{},
+		pool: sync.Pool{New: func() any { b := make([]byte, 0, udpwire.MinProbePacket+udpwire.MaxPlaintext); return &b }},
 	}
 }
 
@@ -427,7 +438,7 @@ func (s *sender) sentPorts(ip netip.Addr) map[uint16]struct{} {
 func (s *sender) everSent(ip netip.Addr) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.perIP[ip] != nil
+	return s.perIP[ip] != nil && len(s.perIP[ip].ever) > 0
 }
 
 // gateInitiateLocked checks an initiated packet against every limit and
@@ -530,21 +541,21 @@ type sendOpt struct {
 // packet the run guard holds back returns errRun before the gate has
 // counted anything.
 func (s *sender) Send(ctx context.Context, sock *udpSock, to netip.AddrPort, h *udpwire.Header, t *udpwire.TLVs, o sendOpt) error {
-	wrapped, wrote, err := s.sendLaned(ctx, sock, to, h, t, &o)
+	wrote, err := s.sendLaned(ctx, sock, to, h, t, &o)
 	if !wrote {
 		return err
 	}
-	return s.account(ctx, sock, &o, wrapped, err)
+	return s.account(ctx, sock, &o, err)
 }
 
 // sendLaned is Send up to the write, in the family's lane. wrote reports
 // that the write happened, err then being its outcome; otherwise err says
 // why the packet stopped. A write error may come from the caller's conn,
 // so it is inspected (account) only after the lane is released.
-func (s *sender) sendLaned(ctx context.Context, sock *udpSock, to netip.AddrPort, h *udpwire.Header, t *udpwire.TLVs, o *sendOpt) (wrapped, wrote bool, err error) {
+func (s *sender) sendLaned(ctx context.Context, sock *udpSock, to netip.AddrPort, h *udpwire.Header, t *udpwire.TLVs, o *sendOpt) (wrote bool, err error) {
 	l, now, err := s.enterLane(ctx, sock, to, o)
 	if err != nil {
-		return false, false, err
+		return false, err
 	}
 	defer l.release()
 	fc := s.cnt[sock.fam.Index()]
@@ -555,16 +566,16 @@ func (s *sender) sendLaned(ctx context.Context, sock *udpSock, to netip.AddrPort
 	case errors.Is(err, errRejected):
 		fc.targetRejected.Add(1)
 		fc.drop(dropTargetRejected)
-		return false, false, err
+		return false, err
 	case errors.Is(err, errBudget):
 		fc.drop(dropBudget)
-		return false, false, err
+		return false, err
 	case err != nil:
-		return false, false, err
+		return false, err
 	}
 	if wait > 0 {
 		if err := sleepOn(ctx, s.clk, s.pace.spread(wait, 0.2)); err != nil {
-			return false, false, err
+			return false, err
 		}
 	}
 	h.Role = s.codec.Role()
@@ -578,40 +589,69 @@ func (s *sender) sendLaned(ctx context.Context, sock *udpSock, to netip.AddrPort
 	defer s.pool.Put(bp)
 	pkt, err := s.codec.Seal((*bp)[:0], h, t, 0)
 	if err != nil {
-		return false, false, err
+		return false, err
 	}
 	*bp = pkt[:0]
 	if o.class == classProbe {
 		if err := faultinject.Point(fiProbeSend); err != nil {
-			return false, false, err
+			return false, err
 		}
 	}
-	wrapped, err = s.write(ctx, l, sock, to, pkt, o.hops)
-	return wrapped, true, err
+	attempted, err := s.write(ctx, l, sock, to, pkt, o.hops)
+	if o.class == classInitiate && attempted {
+		completed := s.clk.Now()
+		s.mu.Lock()
+		m := o.round
+		m.attempted++
+		if err == nil {
+			m.sent++
+			if m.sent == 1 {
+				m.firstWrite = completed
+			}
+			ip, port := to.Addr(), to.Port()
+			r := m.ports[ip]
+			status := r.used[port]
+			if !status.committed {
+				status.committed = true
+				r.used[port] = status
+				r.committed++
+			}
+			s.perIP[ip].ever[port] = struct{}{}
+			if netaddr.Public(ip) {
+				k := replyKey{sock: sock.id, to: to}
+				if _, seen := s.destinations[k]; !seen {
+					m.newDestinations++
+					s.destinations[k] = struct{}{}
+				}
+			}
+		}
+		s.mu.Unlock()
+	}
+	return true, err
 }
 
 // SendRaw writes an already sealed probe-class datagram (the prober seals
 // its own probes) through the family's lane.
 func (s *sender) SendRaw(ctx context.Context, sock *udpSock, to netip.AddrPort, pkt []byte) error {
 	o := sendOpt{class: classProbe, stage: txProbe}
-	wrapped, wrote, err := s.rawLaned(ctx, sock, to, pkt, &o)
+	wrote, err := s.rawLaned(ctx, sock, to, pkt, &o)
 	if !wrote {
 		return err
 	}
-	return s.account(ctx, sock, &o, wrapped, err)
+	return s.account(ctx, sock, &o, err)
 }
 
 // rawLaned is SendRaw up to the write, in the family's lane; see sendLaned.
 // The prober has passed the probe.send fault point for this datagram
 // already, so it is not passed again here.
-func (s *sender) rawLaned(ctx context.Context, sock *udpSock, to netip.AddrPort, pkt []byte, o *sendOpt) (wrapped, wrote bool, err error) {
+func (s *sender) rawLaned(ctx context.Context, sock *udpSock, to netip.AddrPort, pkt []byte, o *sendOpt) (wrote bool, err error) {
 	l, _, err := s.enterLane(ctx, sock, to, o)
 	if err != nil {
-		return false, false, err
+		return false, err
 	}
 	defer l.release()
-	wrapped, err = s.write(ctx, l, sock, to, pkt, 0)
-	return wrapped, true, err
+	_, err = s.write(ctx, l, sock, to, pkt, 0)
+	return true, err
 }
 
 // enterLane is the prologue of every send: ctx still live, sock's family
@@ -636,16 +676,15 @@ func (s *sender) enterLane(ctx context.Context, sock *udpSock, to netip.AddrPort
 
 // write writes pkt to `to` on sock inside the held lane l and records a
 // successful write in the lane.
-func (s *sender) write(ctx context.Context, l *lane, sock *udpSock, to netip.AddrPort, pkt []byte, hops int) (wrapped bool, err error) {
-	wrapped, err = sock.write(ctx, pkt, to, hops)
+func (s *sender) write(ctx context.Context, l *lane, sock *udpSock, to netip.AddrPort, pkt []byte, hops int) (attempted bool, err error) {
+	attempted, err = sock.write(ctx, pkt, to, hops)
 	if err == nil {
 		l.wrote(to, s.clk.Now())
 	}
-	return wrapped, err
+	return attempted, err
 }
 
-// account counts the outcome of a write; one that left as an opener
-// (wrapped) is still one packet of its class. A write that never started —
+// account counts the outcome of a write. A write that never started —
 // ctx ended while it waited for the socket's write turn — or found the
 // socket handed over failed nothing. A write that fails
 // with the ICMP report of an earlier datagram (Windows, or a connected conn)
@@ -653,7 +692,7 @@ func (s *sender) write(ctx context.Context, l *lane, sock *udpSock, to netip.Add
 // report says nothing about this destination, so it neither drops the
 // target nor counts towards udp_blocked. Only "no route" names this
 // destination.
-func (s *sender) account(ctx context.Context, sock *udpSock, o *sendOpt, wrapped bool, err error) error {
+func (s *sender) account(ctx context.Context, sock *udpSock, o *sendOpt, err error) error {
 	fc := s.cnt[sock.fam.Index()]
 	now := s.clk.Now()
 	if err != nil {
@@ -682,9 +721,6 @@ func (s *sender) account(ctx context.Context, sock *udpSock, o *sendOpt, wrapped
 		stage = txWarmup
 	}
 	fc.byStage[stage].Add(1)
-	if wrapped {
-		fc.openers.Add(1)
-	}
 	s.mu.Lock()
 	s.lastOK = now
 	if o.class == classInitiate {
@@ -718,5 +754,8 @@ func (s *sender) usage() (distinct, peak, pct int) {
 	if s.budget.MaxPackets > 0 {
 		pct = s.initiated * 100 / int(s.budget.MaxPackets)
 	}
-	return len(s.targets), s.peakPPS, pct
+	for _, p := range s.perIP {
+		distinct += len(p.ever)
+	}
+	return distinct, s.peakPPS, pct
 }

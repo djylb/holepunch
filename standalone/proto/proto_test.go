@@ -29,7 +29,7 @@ func samples() []Message {
 			Policy: AccessPolicy{Targets: []string{"127.0.0.1:22", "db.internal:5432"}}},
 		&Incoming{SessionID: "abc_DEF-123", Ticket: "TICKET", DialerID: "laptop", DialerMetadata: map[string]string{"user": "ann"}},
 		&Heartbeat{},
-		&Transport{SessionID: "abc_DEF-123", OK: true, Detail: "quic"},
+		&Transport{SessionID: "abc_DEF-123", State: TransportAuthenticated, Detail: "quic"},
 		&Fail{Code: CodeHostNotFound, Message: "no such host"},
 	}
 }
@@ -88,7 +88,7 @@ func TestDecodeErrors(t *testing.T) {
 		frame []byte
 		want  error
 	}{
-		{"version", frameOf(2, byte(TypeHeartbeat), "{}"), ErrVersion},
+		{"version", frameOf(Version+1, byte(TypeHeartbeat), "{}"), ErrVersion},
 		{"unknown type", frameOf(Version, 0, "{}"), ErrType},
 		{"unknown type high", frameOf(Version, byte(TypeFail+1), "{}"), ErrType},
 		{"announced larger than sent", big, io.ErrUnexpectedEOF},
@@ -153,7 +153,7 @@ func TestLargestMessages(t *testing.T) {
 			&SessionInfo{SessionID: name, HostID: name, DialerID: name, HostMetadata: meta, DialerMetadata: meta,
 				Policy: AccessPolicy{Targets: targets}},
 			&Incoming{SessionID: name, Ticket: secret, DialerID: name, DialerMetadata: meta},
-			&Transport{SessionID: name, Detail: repeat(MaxTextLen)},
+			&Transport{SessionID: name, State: TransportAuthenticated, Detail: repeat(MaxTextLen)},
 			&Fail{Code: Code(strings.Repeat("c", 32)), Message: repeat(MaxTextLen)},
 		} {
 			frame, err := Encode(m)
@@ -199,7 +199,8 @@ func TestValidation(t *testing.T) {
 		&Join{SessionID: strings.Repeat("s", MaxNameLen+1), Ticket: "t"},
 		&SessionInfo{SessionID: "s", HostID: "h", Policy: AccessPolicy{Targets: make([]string, MaxTargets+1)}},
 		&Incoming{SessionID: "s"},
-		&Transport{SessionID: "s", Detail: strings.Repeat("d", MaxTextLen+1)},
+		&Transport{SessionID: "s", State: "unknown"},
+		&Transport{SessionID: "s", State: TransportFailed, Detail: strings.Repeat("d", MaxTextLen+1)},
 		&Fail{Code: ""},
 		&Fail{Code: "x-y"},
 		&Fail{Code: Code(strings.Repeat("x", 33))},

@@ -125,7 +125,7 @@ func poissonLimit(mean, alpha float64) int {
 // shapeAcross runs the two sessions and returns the violations.
 func shapeAcross(t *testing.T, p shapePair, seed int64) (v []string) {
 	t.Helper()
-	w := newWorld(t, worldConfig{seed: seed})
+	w := newWorld(t, worldConfig{seed: seed, secondObserver: p.sprayPorts})
 	defer func() {
 		if err := w.close(); err != nil {
 			v = append(v, err.Error())

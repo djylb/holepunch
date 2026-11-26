@@ -277,7 +277,7 @@ func TestPeerTargetsKinds(t *testing.T) {
 	w := &worker{fam: protocol.FamilyUDP4, fs: rt.fam(protocol.FamilyUDP4), samePublic: true,
 		verified: map[netip.Addr]bool{pub: true}, endpoints: map[netip.AddrPort]bool{}, lan: map[netip.Addr]bool{},
 		reported: map[netip.Addr]bool{}}
-	rt.fam(protocol.FamilyUDP4).worker = w
+	rt.fam(protocol.FamilyUDP4).worker.Store(w)
 	a := protocol.Assist{Kind: protocol.AssistPeerTargets, Family: protocol.FamilyUDP4, Source: protocol.TargetsPortmap,
 		Targets: []netip.AddrPort{netipAP("198.51.100.7", 5000), netipAP("100.64.1.2", 6000), netipAP("192.0.2.9", 7000)},
 		Window:  &protocol.PortWindow{IP: pub, Lo: 6000, Hi: 6001}}

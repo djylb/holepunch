@@ -11,7 +11,7 @@ const (
 	// Mode is the TransportMode of quicforward sessions.
 	Mode = "quic"
 	// ALPN is the QUIC application protocol of quicforward.
-	ALPN = "holepunch-quicforward"
+	ALPN = "holepunch-quicforward/2"
 )
 
 // ErrTransport is the error of a session whose transport decision or peer

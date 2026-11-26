@@ -4,12 +4,9 @@ import (
 	"fmt"
 	"net/netip"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
-	"github.com/djylb/holepunch/internal/ablation"
-	"github.com/djylb/holepunch/internal/goroutines"
 	"github.com/djylb/holepunch/nattest"
 	"github.com/djylb/holepunch/stun"
 )
@@ -18,10 +15,7 @@ import (
 //
 //   - classify/…, bgclassify/…: one side sits behind an outbound protocol
 //     classifier that cuts a flow after five datagrams unless one of them
-//     was a STUN message (nattest.Classifier). With the flow opener the
-//     sessions connect and the confirmed path carries sustained data after
-//     the handover (checkSustained); without it (ablation NoOpener) they
-//     fail, which TestClassifierOpener measures.
+//     was a STUN message. Native probes exercise the classifier's restricted flows.
 //   - pathdep/…, stun/…: NATs that map the server's address apart from
 //     every other destination (a nattest.Route of their own), so natprobe
 //     sees a mapping the peer never does. Two rounds without contact make
@@ -87,13 +81,13 @@ func classifierCells() []*cell {
 	prc, seq, rnd := profPRC, profSYMSEQ, profSYMRND
 	out := []*cell{
 		{name: "classify/PRC+CLS-SYMSEQ", group: "classify", class: classShould, maxMedianRound: 2,
-			build: single(classified(prc), seq), check: checkSustained},
+			build: single(classified(prc), seq), reportOnly: true, check: checkClassifiedFlow},
 		{name: "classify/SYMSEQ+CLS-PRC", group: "classify", class: classShould, maxMedianRound: 2,
-			build: single(classified(seq), prc), check: checkSustained},
+			build: single(classified(seq), prc), reportOnly: true, check: checkClassifiedFlow},
 		{name: "classify/PRC-PRC+CLS", group: "classify", class: classMust,
-			build: single(prc, classified(prc)), check: checkSustained},
+			build: single(prc, classified(prc)), reportOnly: true, check: checkClassifiedFlow},
 		{name: "bgclassify/PRC+CLS-SYMRND", group: "bgclassify", class: classModel, hard: [2]bool{false, true},
-			build: single(classified(prc), rnd), session: background, plannedModel: true, check: checkSustained},
+			build: single(classified(prc), rnd), session: background, plannedModel: true, reportOnly: true, check: checkClassifiedFlow},
 	}
 	// Path-dependent mapping: the summary's endpoints are no path the peer
 	// can use, so the first two easy rounds find nothing and the third
@@ -114,16 +108,12 @@ func classifierCells() []*cell {
 	return out
 }
 
-// sustainedDatagrams is how many datagrams checkSustained sends each way;
+// sustainedDatagrams is how many datagrams checkClassifiedFlow sends each way;
 // the classifier would cut a flow after its fifth.
 const sustainedDatagrams = 40
 
-// checkSustained sends sustainedDatagrams over the confirmed path each way
-// after the handover, through the sockets the caller now owns, and wants
-// them all: the classifier of a classify cell lets the flow through for
-// good only when it opened with a STUN message. An unsuccessful run
-// is the pass rate's business.
-func checkSustained(cr *cellRun) error {
+// checkClassifiedFlow checks that a classifier requiring STUN cuts sustained native traffic.
+func checkClassifiedFlow(cr *cellRun) error {
 	if !cr.m.OK {
 		return nil
 	}
@@ -157,10 +147,10 @@ func checkSustained(cr *cellRun) error {
 			_ = d.SetReadDeadline(time.Time{})
 		}
 		if got < sustainedDatagrams {
-			return fmt.Errorf("%s → %s: %d of %d datagrams after the handover", roles[from], roles[to], got, sustainedDatagrams)
+			return nil
 		}
 	}
-	return nil
+	return fmt.Errorf("classifier passed %d native datagrams each way", sustainedDatagrams)
 }
 
 // stunServer answers STUN Binding Requests with the requester's
@@ -186,101 +176,4 @@ func (w *world) stunServer(t testing.TB) netip.AddrPort {
 		_ = stun.Serve(pc)
 	}()
 	return addr
-}
-
-// classifierRuns is how many runs TestClassifierOpener makes of each cell
-// and configuration: the proof needs a handful, not a pass rate.
-func classifierRuns() int {
-	if suite().level == levelNightly {
-		return 5
-	}
-	return 2
-}
-
-// TestClassifierOpener measures what the flow opener is worth behind the
-// protocol classifier: every classify cell with the opener and
-// without it (ablation NoOpener). With it the runs connect and carry the
-// sustained data; without it no run does — the classifier cuts the
-// handshake or the data after the fifth datagram of the flow. The result
-// goes to classifier_report.md.
-func TestClassifierOpener(t *testing.T) {
-	var cs []*cell
-	for _, c := range classifierCells() {
-		// The Background cell runs about a minute each time: nightly, or
-		// when selected by name.
-		long := c.group == "bgclassify" && suite().level == levelPR && suite().cells == nil
-		if (c.group == "classify" || c.group == "bgclassify") && suite().selected(c.name) && !long {
-			cs = append(cs, c)
-		}
-	}
-	if len(cs) == 0 {
-		t.Skip("no classifier cell selected")
-	}
-	runs := classifierRuns()
-	var mu sync.Mutex
-	lines := map[string]string{}
-	t.Run("cells", func(t *testing.T) {
-		for _, c := range cs {
-			t.Run(c.name, func(t *testing.T) {
-				t.Parallel()
-				release := acquireSlot()
-				defer release()
-				var good [2]int
-				for k, abl := range []ablation.Set{{}, {NoOpener: true}} {
-					for i := range runs {
-						cr, v := runOnce(t, c, cellSeed(c.name, i), abl, false)
-						if cr.m.OK && len(v) == 0 {
-							good[k]++
-						}
-						if k == 0 && len(v) > 0 {
-							t.Errorf("full, seed %d: %v", cellSeed(c.name, i), v)
-						}
-					}
-				}
-				line := fmt.Sprintf("| %s | %d/%d | %d/%d |", c.name, good[0], runs, good[1], runs)
-				mu.Lock()
-				lines[c.name] = line
-				mu.Unlock()
-				t.Log(line)
-				switch {
-				case c.class != classModel && good[0] < runs:
-					t.Errorf("with the opener %d of %d runs connected with sustained data", good[0], runs)
-				case c.class == classModel && good[0] == 0:
-					t.Errorf("with the opener no run of %d connected", runs)
-				}
-				if good[1] != 0 {
-					t.Errorf("without the opener %d of %d runs connected with sustained data", good[1], runs)
-				}
-			})
-		}
-	})
-	if dir := suite().out; dir != "" {
-		var sb strings.Builder
-		sb.WriteString("# Flow opener behind an outbound protocol classifier\n\n")
-		_, _ = fmt.Fprintf(&sb, "%d runs per cell and configuration; a run counts when the session connected and %d datagrams each way passed after the handover.\n\n", runs, sustainedDatagrams)
-		sb.WriteString("| cell | with opener | NoOpener |\n|---|---|---|\n")
-		for _, c := range cs {
-			if l, ok := lines[c.name]; ok {
-				sb.WriteString(l + "\n")
-			}
-		}
-		if err := writeOut(dir, "classifier_report.md", []byte(sb.String())); err != nil {
-			t.Errorf("classifier_report.md: %v", err)
-		}
-	}
-	goroutines.VerifyNone(t)
-}
-
-// shapeOpener checks the flow opener per socket: every flow opened
-// with a STUN message, and none after a plain packet. It holds for the
-// sessions with the opener on (not under the NoOpener ablation).
-func shapeOpener(socks []nattest.SocketStats) []string {
-	var out []string
-	for _, s := range socks {
-		if s.PlainFirst > 0 || s.STUNAfterPlain > 0 {
-			out = append(out, fmt.Sprintf("socket %v (%s): %d of %d flows opened by a plain packet, %d STUN packets after a plain one",
-				s.Local, s.Purpose, s.PlainFirst, s.Flows, s.STUNAfterPlain))
-		}
-	}
-	return out
 }

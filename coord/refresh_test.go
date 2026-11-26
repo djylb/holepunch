@@ -37,7 +37,6 @@ func TestRefreshEvents(t *testing.T) {
 	s.regAt = 100 * time.Millisecond
 	st.refresh = refreshState{pending: true, k: 2, until: time.Hour, cap: time.Hour}
 	st.refresh.want[1][0] = true
-	st.refresh.asked = st.refresh.want
 	s.refreshEventLocked(ev(protocol.RoleResponder, 3, nat.RefreshFirst, 1, time.Second), 0) // another round
 	s.refreshEventLocked(ev(protocol.RoleInitiator, 2, nat.RefreshFirst, 1, time.Second), 0) // not asked
 	s.refreshEventLocked(ev(protocol.RoleResponder, 2, nat.RefreshFirst, 40010, time.Second), 0)
@@ -290,7 +289,7 @@ func TestRefreshMapped(t *testing.T) {
 	cur.n = 2
 	cur.plans[1].Sides = []protocol.FamilySide{{Family: f, Role: protocol.SideReplyOnly, Sockets: 1, Stages: []protocol.Stage{{Kind: protocol.StageReplyOnly}}}}
 	s.st.refresh = refreshState{k: 2}
-	s.st.refresh.asked[1][0] = true
+	s.st.refresh.got[1][0] = [2]refreshProbe{{addr: pubI}, {addr: pubR}}
 	if got := s.mappedLocked(1, f); got != refreshProbes {
 		t.Fatalf("mapped %d, want %d", got, refreshProbes)
 	}

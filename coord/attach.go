@@ -265,7 +265,7 @@ func (s *Session) commitAttach(l *link, now time.Time) effects {
 		start.Timeouts.SummaryWaitMs = summaryWaitMs(st.deadline-t, s.to, s.ttl)
 		st.state = StateBinding
 	}
-	fx.merge(s.sendMarkedLocked(r, start, &l.markStart))
+	fx.merge(s.sendMarkedLocked(r, start, &l.markStart, nil))
 	fx.merge(s.sendPingLocked(r))
 	if !st.loop {
 		st.loop = true

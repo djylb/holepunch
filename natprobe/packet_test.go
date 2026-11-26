@@ -11,6 +11,7 @@ import (
 
 	"github.com/djylb/holepunch/internal/nat"
 	"github.com/djylb/holepunch/internal/probetest"
+	"github.com/djylb/holepunch/internal/ratelimit"
 	"github.com/djylb/holepunch/internal/udpwire"
 	"github.com/djylb/holepunch/protocol"
 )
@@ -253,9 +254,9 @@ func TestSourceRateAndUnknownRoutes(t *testing.T) {
 		t.Fatal("the same /32 not limited")
 	}
 	// v6 /64 aggregation
-	l := newSourceLimiter(Rate{PerSec: 1, Burst: 1}, 64)
+	l := ratelimit.NewPrefixes(Rate{PerSec: 1, Burst: 1}, 64)
 	a1, a2, b := netip.MustParseAddr("2001:db8:1:2::1"), netip.MustParseAddr("2001:db8:1:2::ffff"), netip.MustParseAddr("2001:db8:1:3::1")
-	if !l.allow(a1, 0) || l.allow(a2, 0) || !l.allow(b, 0) {
+	if !l.Allow(a1, 0) || l.Allow(a2, 0) || !l.Allow(b, 0) {
 		t.Fatal("v6 /64 aggregation")
 	}
 	// 10⁴ random datagrams in the holepunch range: no reply, no AEAD attempt
@@ -281,35 +282,6 @@ func TestSourceRateAndUnknownRoutes(t *testing.T) {
 	r2.deliver(0, buf[:100], netip.AddrPortFrom(netip.IPv4Unspecified(), 9))
 	if r2.stats.short.Load() != 1 || r2.stats.foreign.Load() != 4 || r2.stats.unknownRoute.Load() != 10000 {
 		t.Fatalf("short %d foreign %d", r2.stats.short.Load(), r2.stats.foreign.Load())
-	}
-}
-
-// The source limiter's LRU: a full shard evicts its least recently used
-// prefix, whose state starts over.
-func TestSourceLimiterLRU(t *testing.T) {
-	l := newSourceLimiter(Rate{PerSec: 1, Burst: 1}, srcShards) // one node per shard
-	var a, b netip.Addr
-	for i := 1; ; i++ { // two prefixes of the same shard
-		x := netip.AddrFrom4([4]byte{198, 51, 100, byte(i)})
-		k := prefixKey(x)
-		if !a.IsValid() {
-			a = x
-			continue
-		}
-		if (k.p*0x9E3779B97F4A7C15)>>60 == (prefixKey(a).p*0x9E3779B97F4A7C15)>>60 {
-			b = x
-			break
-		}
-	}
-	if !l.allow(a, 0) || l.allow(a, 0) {
-		t.Fatal("bucket of a")
-	}
-	if !l.allow(b, 0) || !l.allow(a, 0) {
-		t.Fatal("the evicted prefix must start over")
-	}
-	var nilL *sourceLimiter
-	if !nilL.allow(a, 0) {
-		t.Fatal("a disabled limiter refuses")
 	}
 }
 
@@ -541,7 +513,7 @@ func TestGCRAStaleTimestampDoesNotReset(t *testing.T) {
 	const period = int64(10 * time.Second)
 	burst := 0
 	for range 4000 {
-		if gcra(&tat, period, r) {
+		if ratelimit.Allow(&tat, period, r) {
 			burst++
 		}
 	}
@@ -549,13 +521,13 @@ func TestGCRAStaleTimestampDoesNotReset(t *testing.T) {
 		t.Fatalf("burst %d, want %d", burst, r.Burst)
 	}
 	for _, back := range []time.Duration{time.Microsecond, time.Millisecond, 500 * time.Millisecond} {
-		if gcra(&tat, period-int64(back), r) {
+		if ratelimit.Allow(&tat, period-int64(back), r) {
 			t.Fatalf("an event stamped %v early was admitted from a full bucket", back)
 		}
 	}
 	again := 0
 	for range 4000 {
-		if gcra(&tat, period, r) {
+		if ratelimit.Allow(&tat, period, r) {
 			again++
 		}
 	}
@@ -563,7 +535,7 @@ func TestGCRAStaleTimestampDoesNotReset(t *testing.T) {
 		t.Fatalf("%d admitted again at period: the bucket was reset", again)
 	}
 	// a real clock step back restarts the bucket rather than stalling it
-	if !gcra(&tat, period-int64(10*time.Minute), r) {
+	if !ratelimit.Allow(&tat, period-int64(10*time.Minute), r) {
 		t.Fatal("refused after a 10 min clock step back")
 	}
 }
@@ -572,7 +544,7 @@ func TestGCRAStaleTimestampDoesNotReset(t *testing.T) {
 // clock, without sockets: what the readers of a started Server share.
 func realClockPath(regCfg RegistryConfig, src Rate, n int) (*Registry, []*reader, *readerStats) {
 	reg := NewRegistry(regCfg)
-	s := &Server{cfg: ServerConfig{Registry: reg}, reg: reg, src: newSourceLimiter(src, 4096)}
+	s := &Server{cfg: ServerConfig{Registry: reg}, reg: reg, src: ratelimit.NewPrefixes(src, 4096)}
 	p := &pool{conns: []packetConn{discardConn{}}, ports: []uint16{40999}}
 	st := &readerStats{}
 	var rds []*reader
@@ -760,7 +732,7 @@ func TestGCRAExtremeBurst(t *testing.T) {
 	for _, r := range []Rate{{PerSec: 1, Burst: math.MaxInt}, {PerSec: 1, Burst: math.MaxInt / 1000}, {PerSec: math.MaxInt, Burst: math.MaxInt}} {
 		var tat int64
 		for i := range 10000 {
-			if !gcra(&tat, period, r) {
+			if !ratelimit.Allow(&tat, period, r) {
 				t.Fatalf("%+v: event %d refused at one instant", r, i)
 			}
 		}
@@ -768,10 +740,10 @@ func TestGCRAExtremeBurst(t *testing.T) {
 	for _, burst := range []int{0, -5} {
 		var tat int64
 		r := Rate{PerSec: 1, Burst: burst}
-		if !gcra(&tat, period, r) || gcra(&tat, period, r) {
+		if !ratelimit.Allow(&tat, period, r) || ratelimit.Allow(&tat, period, r) {
 			t.Fatalf("burst %d does not admit exactly one event at once", burst)
 		}
-		if !gcra(&tat, period+int64(time.Second), r) {
+		if !ratelimit.Allow(&tat, period+int64(time.Second), r) {
 			t.Fatalf("burst %d: no event a second later", burst)
 		}
 	}

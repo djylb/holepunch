@@ -11,6 +11,7 @@ import (
 	"github.com/djylb/holepunch/internal/goroutines"
 	"github.com/djylb/holepunch/internal/nat"
 	"github.com/djylb/holepunch/internal/probetest"
+	"github.com/djylb/holepunch/internal/ratelimit"
 	"github.com/djylb/holepunch/internal/testkit"
 	"github.com/djylb/holepunch/internal/udpwire"
 	"github.com/djylb/holepunch/protocol"
@@ -92,7 +93,7 @@ func newRig(t *testing.T, o rigOpts) *rig {
 	if o.srcRate == (Rate{}) {
 		o.srcRate = Rate{PerSec: -1}
 	}
-	r.s = &Server{cfg: ServerConfig{Registry: r.reg, NoExtraReply: o.noExtra}, reg: r.reg, src: newSourceLimiter(o.srcRate, 4096)}
+	r.s = &Server{cfg: ServerConfig{Registry: r.reg, NoExtraReply: o.noExtra}, reg: r.reg, src: ratelimit.NewPrefixes(o.srcRate, 4096)}
 	mk := func(a string) *captureConn {
 		return &captureConn{local: netip.MustParseAddrPort(a), mu: &r.outMu, out: &r.out}
 	}

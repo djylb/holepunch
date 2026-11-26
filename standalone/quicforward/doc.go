@@ -10,7 +10,8 @@
 // and forwards every connection accepted on a local listener over a new
 // stream; when the QUIC connection is lost, the next local connection opens a
 // new session. A stream starts with a small request naming the target and the
-// host's answer, then carries the bytes both ways with half-closes.
+// host's answer, and, until the connection is confirmed, the dialer's receipt. Then
+// the host relay bytes in both directions with half-closes.
 //
 // The QUIC layer is quicpath, which runs QUIC on the session's punched
 // socket. Both sides use a quicpath Identity: a self-signed certificate whose
@@ -25,11 +26,15 @@
 //   - The host waits at most the session's TransportTimeout for the dialer's
 //     QUIC connection, from the punched peer address only; then it closes
 //     the listener, the QUIC transport and the session's socket.
-//   - The dialer makes at most three attempts within the same bound and stops
+//   - The dialer makes at most three attempts per confirmed path within one shared time limit and stops
 //     at once when the socket is closed.
-//   - The host reports the transport's outcome to the server
-//     (client.Session.ReportTransport); a failed report is only logged and
-//     never closes an established QUIC connection.
+//   - The host reports TransportAuthenticated after the pinned QUIC handshake.
+//     On a successful target dial it answers the stream request with a fresh
+//     challenge. After receiving the matching receipt on that stream, the
+//     host records and reports TransportConfirmed once per session. The
+//     dialer records confirmation after reading the answer and writing its
+//     receipt. The application can route new streams on this evidence.
+//     Reporting failures are logged and the connection remains available.
 //   - The QUIC keepalive and idle timeout follow the session's keepalive
 //     advice.
 //

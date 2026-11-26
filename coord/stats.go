@@ -8,9 +8,12 @@ import (
 
 // Stats is a snapshot of the coordinator's counters.
 type Stats struct {
+	DestinationLimited            int64 // family plans and assists refused by the per-IP packet quota
 	SessionsActive, SessionsTotal int64
 	ByOutcome                     [3]int64                  // succeeded, failed, aborted
 	ByReason                      map[protocol.Reason]int64 // failures by reason
+	BothHandedOver                int64                     // successes with two final handover reports
+	QuietHandover                 int64                     // successful sessions with a primary handover inferred from silence
 	HalfConfirmed                 int64                     // successes with only one confirmation
 	RoundsByClass                 [6]int64                  // indexed by RoundClass
 	ConfirmAtRound                [9]int64                  // 0: never confirmed; 1..8: the confirming round
@@ -43,6 +46,8 @@ type counters struct {
 	sessionsTotal   atomic.Int64
 	byOutcome       [3]atomic.Int64
 	byReason        [26]atomic.Int64 // in protocol.Reasons() order
+	bothHandedOver  atomic.Int64
+	quietHandover   atomic.Int64
 	halfConfirmed   atomic.Int64
 	roundsByClass   [6]atomic.Int64
 	confirmAtRound  [9]atomic.Int64
@@ -96,6 +101,22 @@ func (c *counters) record(res *Result) {
 	if res.Outcome == OutcomeSucceeded && res.Confirmed[0] != res.Confirmed[1] {
 		c.halfConfirmed.Add(1)
 	}
+	if res.Outcome == OutcomeSucceeded {
+		reports := 0
+		quiet := false
+		for _, f := range res.Clients {
+			if f != nil && f.OK {
+				reports++
+				quiet = quiet || (f.Path != nil && f.Path.ConfirmedBy == protocol.ConfirmedByQuiet)
+			}
+		}
+		if reports == 2 {
+			c.bothHandedOver.Add(1)
+		}
+		if quiet {
+			c.quietHandover.Add(1)
+		}
+	}
 	for _, rr := range res.Rounds {
 		if int(rr.Class) < len(c.roundsByClass) {
 			c.roundsByClass[rr.Class].Add(1)
@@ -138,6 +159,8 @@ func (c *counters) snapshot() Stats {
 		SessionsTotal:   c.sessionsTotal.Load(),
 		ByReason:        map[protocol.Reason]int64{},
 		HalfConfirmed:   c.halfConfirmed.Load(),
+		BothHandedOver:  c.bothHandedOver.Load(),
+		QuietHandover:   c.quietHandover.Load(),
 		MemoryHits:      c.memoryHits.Load(),
 		AssistForwarded: c.assistForwarded.Load(),
 		AssistDropped:   c.assistDropped.Load(),

@@ -31,12 +31,17 @@ type Config struct {
 	// that routes out (Network.OutboundAddr). Default 1 s.
 	DiscoverTimeout time.Duration
 
-	// Gateway returns the IPv4 default gateway; nil reads the operating
-	// system's routing table. The lookup runs in a goroutine of the Mapper,
-	// one at a time, behind a recover boundary, and its result is cached for a
-	// minute (a failure for 5 s). A Map stops waiting for it after
-	// DiscoverTimeout; ctx ends when the Mapper is closed.
-	Gateway func(ctx context.Context) (netip.Addr, error)
+	// MaxGatewayLookups bounds concurrent lookups for distinct source addresses.
+	// The default is 16. A new source at capacity gets ErrNoGateway.
+	MaxGatewayLookups int
+
+	// Gateway returns the IPv4 default gateway for the local source address.
+	// A nil function selects the operating system's routing table. Concurrent
+	// lookups for a source share a single call. The Mapper caches its result
+	// for one minute on success or five seconds on failure. A Map stops
+	// waiting after DiscoverTimeout. Each lookup also has its own DiscoverTimeout
+	// deadline and is canceled when the Mapper closes.
+	Gateway func(ctx context.Context, local netip.Addr) (netip.Addr, error)
 }
 
 const (
@@ -45,6 +50,9 @@ const (
 )
 
 func (c Config) withDefaults() Config {
+	if c.MaxGatewayLookups <= 0 {
+		c.MaxGatewayLookups = 16
+	}
 	if c.AttemptTimeout <= 0 {
 		c.AttemptTimeout = defaultAttemptTimeout
 	}

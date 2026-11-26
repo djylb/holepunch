@@ -1,6 +1,8 @@
 package coord
 
 import (
+	"maps"
+	"slices"
 	"time"
 
 	"github.com/djylb/holepunch/plan"
@@ -13,7 +15,7 @@ type Outcome uint8
 // Outcomes.
 const (
 	// OutcomeSucceeded means at least one client confirmed a UDP path, which
-	// proves it both ways (half-confirmed successes included).
+	// includes one-sided confirmations and quiet handovers.
 	OutcomeSucceeded Outcome = iota + 1
 	// OutcomeFailed means the punch failed — a NATHard reason, or
 	// probe_timeout, not_synchronized, udp_blocked, no_common_family,
@@ -66,6 +68,37 @@ type Result struct {
 	Labels      map[string]string // SessionOptions.Labels
 }
 
+func (r Result) clone() Result {
+	r.Warn = slices.Clone(r.Warn)
+	r.Rounds = slices.Clone(r.Rounds)
+	r.Timeline = slices.Clone(r.Timeline)
+	r.Labels = maps.Clone(r.Labels)
+	if r.Winner != nil {
+		w := *r.Winner
+		for i := range w.Path {
+			w.Path[i] = clonePath(w.Path[i])
+			w.ExtraPaths[i] = slices.Clone(w.ExtraPaths[i])
+		}
+		r.Winner = &w
+	}
+	for i, c := range r.Clients {
+		if c == nil {
+			continue
+		}
+		out := *c
+		out.Path = clonePath(out.Path)
+		out.ExtraPaths = slices.Clone(out.ExtraPaths)
+		out.Warn = slices.Clone(out.Warn)
+		out.Stats.Drops = maps.Clone(out.Stats.Drops)
+		out.Traits = slices.Clone(out.Traits)
+		for j := range out.Traits {
+			out.Traits[j] = out.Traits[j].Clone()
+		}
+		r.Clients[i] = &out
+	}
+	return r
+}
+
 // WarmStart is how a side of a session started (Config.NoWarm).
 type WarmStart string
 
@@ -90,15 +123,32 @@ const (
 
 // RoundRecord describes one round.
 type RoundRecord struct {
-	StartedAt time.Time
-	Budget    protocol.BudgetClass // the class actually granted
-	Granted   [2]int               // MaxPackets granted to each side
-	Sent      [2]int               // initiated packets each side reported
-	Round     int
-	Duration  time.Duration
-	Variant   plan.VariantID
-	Rescue    bool
-	Class     plan.RoundClass
+	// GoQueued and GoWritten are the native-clock instants of queue admission
+	// and full socket write by role. A missing event has a zero timestamp.
+	// StartedAt and Duration use the coordinator's configured protocol clock.
+	GoQueued, GoWritten [2]time.Time
+	Usage               [2][2]RoundFamilyUsage // indexed by role and Family.Index()
+	StartedAt           time.Time
+	Budget              protocol.BudgetClass // the class actually granted
+	Granted             [2]int               // MaxPackets granted to each side
+	Sent                [2]int               // initiated packets each side reported
+	Round               int
+	Duration            time.Duration
+	Variant             plan.VariantID
+	Rescue              bool
+	Class               plan.RoundClass
+}
+
+// RoundFamilyUsage is the planned and reported work of one role and family.
+type RoundFamilyUsage struct {
+	SocketLimit                      protocol.SocketLimit
+	DistinctTargets, NewDestinations uint16
+	PlannedSockets, SocketsUsed      uint16
+	// For clients reporting only Sent, Reserved and Attempted are lower bounds equal to Sent.
+	Reserved, Attempted, Sent           uint32
+	DistinctPorts, BindFailed, Rejected uint16
+	Hit, BudgetHit                      bool
+	FirstWrite                          time.Duration // since this client's go read, meaningful when Sent > 0
 }
 
 // WinnerInfo is the confirmed path.

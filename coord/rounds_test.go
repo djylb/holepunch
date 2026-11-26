@@ -1,6 +1,7 @@
 package coord
 
 import (
+	"net"
 	"net/netip"
 	"reflect"
 	"slices"
@@ -11,8 +12,10 @@ import (
 
 	"github.com/djylb/holepunch/coord/internal/simclient"
 	"github.com/djylb/holepunch/internal/ablation"
+	"github.com/djylb/holepunch/internal/faultconn"
 	engine "github.com/djylb/holepunch/internal/plan"
 	"github.com/djylb/holepunch/internal/testkit"
+	"github.com/djylb/holepunch/internal/wiretype"
 	"github.com/djylb/holepunch/natprobe"
 	"github.com/djylb/holepunch/plan"
 	"github.com/djylb/holepunch/protocol"
@@ -347,8 +350,10 @@ func TestRoundInputEvidence(t *testing.T) {
 	// initiator heard the responder at pubR (round_result).
 	send(t, p.cl[1], peerSeen(p, 1, 1, pubI))
 	expect[protocol.Assist](t, p.cl[0])
-	heard := simclient.Outcome{Family: protocol.FamilyUDP4, Sent: 3, SeenFrom: []netip.AddrPort{pubR, pubR}}
-	p.endRound(1, [2]simclient.Outcome{heard, fired(3)})
+	heard := simclient.Outcome{Family: protocol.FamilyUDP4, Reserved: 5, Attempted: 4, Sent: 3, NewDestinations: 1, SeenFrom: []netip.AddrPort{pubR, pubR}}
+	other := fired(3)
+	other.Reserved, other.Attempted, other.NewDestinations = 3, 3, 1
+	p.endRound(1, [2]simclient.Outcome{heard, other})
 	in2, _ := rp.round(2)
 	want := [2][]plan.MappingSample{{{Addr: pubI, At: fire1, Round: 1}}, {{Addr: pubR, At: fire1, Round: 1}}}
 	if !reflect.DeepEqual(in2.Mappings, want) {
@@ -378,66 +383,35 @@ func TestRoundInputEvidence(t *testing.T) {
 	r.wait(p.s)
 }
 
-// TestMappedAccounting: what a side mapped in a family in a round
-// is its granted plan's new (socket, destination) pairs — a Direct target
-// once per socket that never sent to it, minus the sockets it failed to
-// bind, never a LAN target; spray ports no more than the distinct ports it
-// reported — plus the peer_targets ports it was sent, the two sandwich
-// probes of its fresh helper socket and a re-observation probe that found
-// a new mapping. The Direct targets enter the side's ledger.
+// A grant and a forwarded assist are insufficient evidence of a mapping.
 func TestMappedAccounting(t *testing.T) {
-	f := protocol.FamilyUDP4
-	pub := []netip.AddrPort{netip.MustParseAddrPort("198.51.100.20:50000"), netip.MustParseAddrPort("198.51.100.20:50010")}
-	lan := netip.MustParseAddrPort("192.168.7.2:4000")
-	ip := pub[0].Addr()
-	side := func(sockets uint16, span uint16) protocol.FamilySide {
-		return protocol.FamilySide{Family: f, Role: protocol.SideBoth, Sockets: sockets, Stages: []protocol.Stage{
-			{Kind: protocol.StageDirect, Targets: []netip.AddrPort{lan}, Repeats: 2},
-			{Kind: protocol.StageDirect, Targets: pub, Repeats: 3},
-			{Kind: protocol.StagePredict, IP: ip, Anchor: 50020, Steps: []int16{1}, Span: span},
-		}}
-	}
-	result := func(o protocol.FamilyOutcome) *protocol.RoundResult {
-		o.Family = f
-		return &protocol.RoundResult{Families: []protocol.FamilyOutcome{o}}
-	}
 	s := &Session{}
+	f := protocol.FamilyUDP4
 	cur := &s.st.rounds.cur
-
-	// Round 1: two sockets, one of which failed to bind; 9 distinct ports
-	// sent (2 Direct + 7 of the 16 predicted: the side heard its peer and
-	// stopped); 3 window ports pushed; sandwich; a new mapping re-observed.
-	cur.plans[0].Sides = []protocol.FamilySide{side(2, 16)}
-	cur.plans[0].Sides[0].Sandwich, cur.sandwich[0][0] = true, true
+	cur.n = 1
 	cur.pushed[0][0] = 3
-	cur.results[0] = result(protocol.FamilyOutcome{DistinctPorts: 9, BindFailed: 1,
-		Remap: &protocol.Remap{Observer: 0, Observed: netip.MustParseAddrPort("203.0.113.9:7000"), Cookie: 5}})
-	if got, want := s.mappedLocked(0, f), 2+7+3+sandwichProbes+1; got != want {
-		t.Fatalf("round 1: mapped %d, want %d", got, want)
+	cur.sandwich[0][0] = true
+	if got := s.mappedLocked(0, f); got != 0 {
+		t.Fatalf("no writes or observations, mapped %d", got)
 	}
-	// No report from the other side: its grant counts.
-	cur.plans[1].Sides = []protocol.FamilySide{side(1, 16)}
-	if got := s.mappedLocked(1, f); got != 2+16 {
-		t.Fatalf("round 1, no result: mapped %d, want 18", got)
+	s.st.sand.half[0][0] = sandwichHalf{round: 1, before: pubI}
+	cur.results[0] = &protocol.RoundResult{Families: []protocol.FamilyOutcome{{Family: f, Reserved: 8, Attempted: 8, Sent: 8, NewDestinations: 5}}}
+	if got := s.mappedLocked(0, f); got != 6 {
+		t.Fatalf("mapped %d, want 5 new public destinations and one observed probe", got)
 	}
+}
 
-	// Round 2: four sockets now; the one socket that sent last round holds
-	// both targets' mappings.
-	s.st.rounds.cur = roundState{}
-	cur.plans[0].Sides = []protocol.FamilySide{side(4, 48)}
-	cur.results[0] = result(protocol.FamilyOutcome{DistinctPorts: 200})
-	if got, want := s.mappedLocked(0, f), 3*2+48; got != want {
-		t.Fatalf("round 2: mapped %d, want %d", got, want)
-	}
-	if got := s.st.rounds.directSent[0][0][pub[1]]; got != 4 {
-		t.Fatalf("ledger %v", s.st.rounds.directSent[0][0])
-	}
-	// A reply-only side maps only what it was pushed.
-	cur.plans[1].Sides = []protocol.FamilySide{{Family: f, Role: protocol.SideReplyOnly, Sockets: 1,
-		Stages: []protocol.Stage{{Kind: protocol.StageReplyOnly}}}}
-	cur.pushed[1][0] = 2
-	if got := s.mappedLocked(1, f); got != 2 {
-		t.Fatalf("reply only: mapped %d, want 2", got)
+func TestRecordWriteCounts(t *testing.T) {
+	var s Session
+	for _, f := range []protocol.FamilyOutcome{
+		{Family: protocol.FamilyUDP4, Sent: 2},
+		{Family: protocol.FamilyUDP4, Sent: 2, Attempted: 3, Reserved: 4},
+	} {
+		s.st.rounds.cur.results[0] = &protocol.RoundResult{Families: []protocol.FamilyOutcome{f}}
+		got := s.recordLocked(plan.RoundNoContact, time.Now()).Usage[0][f.Family.Index()]
+		if got.Sent != f.Sent || got.Attempted != max(f.Sent, f.Attempted) || got.Reserved != max(f.Sent, f.Reserved) {
+			t.Fatalf("recorded %+v for %+v", got, f)
+		}
 	}
 }
 
@@ -659,4 +633,77 @@ func (c armedClock) Now() time.Time {
 		return now.Add(time.Millisecond)
 	}
 	return now
+}
+
+// A blocked write on one link separates its queue admission from write
+// completion. The injected session clock stays frozen throughout the round.
+func TestGoWriteTiming(t *testing.T) {
+	r := newRig(t)
+	p := &pair{r: r, s: r.session(readyGated())}
+	p.cl[0] = r.attach(p.s, roleOf(0))
+	p.starts[0] = expect[protocol.PunchStart](t, p.cl[0])
+	srv, cli := net.Pipe()
+	link := faultconn.Wrap(srv)
+	blocked, gate := make(chan struct{}), make(chan struct{})
+	var first, unblock sync.Once
+	release := func() { unblock.Do(func() { close(gate) }) }
+	defer release()
+	link.OnWrite(func(b []byte) {
+		if len(b) > 3 && wiretype.Type(b[3]) == wiretype.PunchGo {
+			first.Do(func() { close(blocked); <-gate })
+		}
+	})
+	if err := p.s.Attach(roleOf(1), link, AttachOptions{Security: protocol.ControlSecurityInsecureForTesting}); err != nil {
+		t.Fatal(err)
+	}
+	c, err := simclient.New(cli, roleOf(1), simclient.Options{Now: r.clk.Now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	p.cl[1] = c
+	p.starts[1] = expect[protocol.PunchStart](t, c)
+	sums := p.summaries()
+	beforeReady := time.Now()
+	for i := range 2 {
+		send(t, p.cl[i], simclient.Ready(sums[i], roleOf(i), 3))
+	}
+	select {
+	case <-blocked:
+	case <-ctx(t).Done():
+		t.Fatal("responder write did not reach barrier")
+	}
+	expect[protocol.PunchGo](t, p.cl[0])
+	left, right := &p.s.st.links[0].goTiming[1], &p.s.st.links[1].goTiming[1]
+	testkit.WaitFor(t, "first link completed its write", func() bool { _, at := left.Times(); return !at.IsZero() })
+	q0, w0 := left.Times()
+	q1, w1 := right.Times()
+	if q0.Before(beforeReady) || q1.Before(q0) || w0.Before(q0) || !w1.IsZero() {
+		t.Fatalf("at barrier queued %v/%v, written %v/%v", q0, q1, w0, w1)
+	}
+	releasedAt := time.Now()
+	release()
+	expect[protocol.PunchGo](t, p.cl[1])
+	testkit.WaitFor(t, "released link completed its write", func() bool { _, at := right.Times(); return !at.IsZero() })
+	for i := range 2 {
+		m := simclient.RoundEnd(p.s.ID(), roleOf(i), 1, protocol.RoundWindowEnd, fired(2))
+		if i == 1 {
+			m.FireSkewMs = 40
+		}
+		send(t, p.cl[i], m)
+	}
+	for i := range 2 {
+		expect[protocol.PunchGo](t, p.cl[i])
+	}
+	p.s.mu.Lock()
+	estimate := p.s.st.rtt[1].dispatchLag
+	p.s.mu.Unlock()
+	p.s.Abort(protocol.ReasonCanceled, "")
+	rec := r.wait(p.s).Rounds[0]
+	if rec.GoQueued != [2]time.Time{q0, q1} || rec.GoWritten[0] != w0 || rec.GoWritten[1].Before(releasedAt) {
+		t.Fatalf("result queued %v, written %v, release %v", rec.GoQueued, rec.GoWritten, releasedAt)
+	}
+	if want := min(rec.GoWritten[1].Sub(q0)+40*time.Millisecond, jitterCap); estimate != want {
+		t.Fatalf("next-round correction %v, measured %v", estimate, want)
+	}
 }

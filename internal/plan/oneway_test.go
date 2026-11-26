@@ -88,6 +88,7 @@ func oneWay(round int, dec api.RoundDecision, seer int, rescue bool) api.RoundOu
 // a Background one the slow birthday.
 func TestOneWaySwitch(t *testing.T) {
 	a, b := mediumEIM(1), mediumEIM(2)
+	a.CrossIP = true
 	heard := netip.AddrPortFrom(a.Observed.Addr(), 40007)
 	for _, bg := range []bool{false, true} {
 		in := classifyInput(a, b)

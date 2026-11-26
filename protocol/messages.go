@@ -141,6 +141,10 @@ type PunchReady struct {
 
 // PunchGo starts a round: fire at (the instant the frame was read) + DelayMs.
 type PunchGo struct {
+	// AddFamily introduces one newly verified family from round two onward.
+	// It travels with every go using that family, so a skipped go is harmless.
+	AddFamily *FamilyAddition `json:"add_family,omitempty"`
+
 	Plan      *RoundPlan `json:"plan,omitempty"` // round 1: absent (the plan is summary.plan.round1); round >= 2: required
 	SessionID string     `json:"session_id"`
 	DelayMs   uint16     `json:"delay_ms"`         // clamped to [0, 2000]
@@ -148,6 +152,14 @@ type PunchGo struct {
 	RTTMs     uint16     `json:"rtt_ms,omitempty"` // server's estimate of this link's RTT
 	Round     uint8      `json:"round"`            // 1..8, strictly increasing; a larger round preempts
 	Final     bool       `json:"final,omitempty"`
+}
+
+// FamilyAddition carries the cookie-verified public primary endpoint of each
+// peer and the measured traits of that family. Both sides have finished the
+// corresponding local probe before the coordinator can send it.
+type FamilyAddition struct {
+	Self FamilyView `json:"self"`
+	Peer FamilyView `json:"peer"`
 }
 
 // ---- 6 punch_progress (C→S, telemetry only) ----
@@ -184,6 +196,8 @@ const (
 // terminal report is punch_result, and a punch_abort arriving at the server is
 // a wrong-direction frame, discarded and counted.
 type Abort struct {
+	Advice       Advice `json:"advice,omitempty"`
+	PairClass    string `json:"pair_class,omitempty"`
 	SessionID    string `json:"session_id"`
 	By           Role   `json:"by"`                       // initiator | responder | server: where the failure came from
 	Reason       Reason `json:"code"`                     // empty or unknown: the client fails with aborted_by_<by>

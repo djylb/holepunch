@@ -1,6 +1,6 @@
 //go:build darwin
 
-package portmapper
+package hostaddr
 
 import (
 	"net/netip"

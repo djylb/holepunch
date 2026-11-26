@@ -105,14 +105,14 @@ func TestProtocolTable(t *testing.T) {
 		{MsgPunchReady, "punch_ready", "client", 1 << 10, typeOf[PunchReady](),
 			[]string{"session_id", "role", "elapsed_ms", "families"}},
 		{MsgPunchGo, "punch_go", "server", 8 << 10, typeOf[PunchGo](),
-			[]string{"session_id", "round", "delay_ms", "window_ms", "final?", "rtt_ms?", "plan?"}},
+			[]string{"session_id", "round", "delay_ms", "window_ms", "final?", "rtt_ms?", "plan?", "add_family?"}},
 		{MsgProgress, "punch_progress", "client", 2 << 10, typeOf[Progress](),
 			[]string{"session_id", "role", "seq", "stage", "status", "round?", "at_ms", "detail?", "counters?", "meta?"}},
 		{MsgAssist, "punch_assist", "both", 1 << 10, typeOf[Assist](),
 			[]string{"session_id", "role", "from", "kind", "round", "family", "remote", "local", "sock", "cand", "type", "first?",
 				"targets", "window", "source", "meta?"}},
 		{MsgAbort, "punch_abort", "server", 1 << 10, typeOf[Abort](),
-			[]string{"session_id", "by", "code", "detail?", "retry_after_ms?"}},
+			[]string{"session_id", "by", "code", "detail?", "retry_after_ms?", "advice?", "pair_class?"}},
 		{MsgPing, "ping", "server", 256, typeOf[Ping](), []string{"seq"}},
 		{MsgPong, "pong", "client", 256, typeOf[Pong](), []string{"seq", "hold_us", "client_unix_ms"}},
 		{MsgRoundResult, "round_result", "client", 4 << 10, typeOf[RoundResult](),
@@ -177,7 +177,7 @@ func TestProtocolTable(t *testing.T) {
 	checkFields(t, "ready.families", typeOf[FamilyReady](), "family", "sockets", "clamped?", "rejected?", "port_map?")
 	checkFields(t, "assist.window", typeOf[PortWindow](), "ip", "lo", "hi")
 	checkFields(t, "round_result.families", typeOf[FamilyOutcome](), "family", "hit", "seen_from", "peer_seen_us", "sent", "recv",
-		"distinct_ports", "icmp_unreach?", "bind_failed?", "budget_hit?", "drift?", "rejected?", "remap?", "halted?")
+		"distinct_ports", "icmp_unreach?", "bind_failed?", "budget_hit?", "drift?", "rejected?", "remap?", "halted?", "socket_limit?", "distinct_targets?", "new_destinations?", "reserved?", "attempted?", "first_write_ms?", "sockets_used?")
 	checkFields(t, "round_result.families.remap", typeOf[Remap](), "o", "a", "c")
 	checkFields(t, "stats", typeOf[Stats](), "sent", "recv", "replies", "rounds", "hits", "drops", "budget_hit?")
 	checkFields(t, "timing", typeOf[Timing](), "probe_ms", "summary_wait_ms", "go_wait_ms", "punch_ms", "handover_ms")
@@ -333,4 +333,25 @@ func strs[T ~string](vs ...T) []string {
 		out[i] = string(v)
 	}
 	return out
+}
+
+func TestRoundUsageConsistency(t *testing.T) {
+	for _, tc := range []struct {
+		f     FamilyOutcome
+		valid bool
+	}{
+		{FamilyOutcome{Sent: 3}, true}, {FamilyOutcome{Sent: 3, Attempted: 4, Reserved: 5, DistinctTargets: 2, NewDestinations: 3}, true},
+		{FamilyOutcome{Sent: 1, NewDestinations: 1}, false}, {FamilyOutcome{Sent: 1, SocketsUsed: 1}, false},
+		{FamilyOutcome{Reserved: 1, Sent: 1}, false}, {FamilyOutcome{Attempted: 1}, false},
+		{FamilyOutcome{Reserved: 1}, true}, {FamilyOutcome{Reserved: 1, Attempted: 1}, true},
+		{FamilyOutcome{SocketLimit: 128}, false}, {FamilyOutcome{Attempted: 4, Reserved: 3}, false},
+		{FamilyOutcome{Sent: 2, NewDestinations: 3}, false}, {FamilyOutcome{Sent: 2, DistinctTargets: 3}, false},
+		{FamilyOutcome{Sent: 3, Attempted: 2}, false}, {FamilyOutcome{FirstWriteMs: 1}, false},
+	} {
+		tc.f.Family = FamilyUDP4
+		m := RoundResult{SessionID: testSession, Role: RoleResponder, Round: 1, Status: RoundWindowEnd, Families: []FamilyOutcome{tc.f}}
+		if err := m.Validate(); (err == nil) != tc.valid {
+			t.Errorf("%+v: %v", tc.f, err)
+		}
+	}
 }

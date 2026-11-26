@@ -134,7 +134,7 @@ func (m *Mapper) mapConn(ctx context.Context, conn net.PacketConn, policy protoc
 		return nil, m.ctxErr(ctx)
 	}
 	if gwErr == nil {
-		m.invalidateGateway(gw) // nothing answered: look the gateway up again next time
+		m.invalidateGateway(local, gw) // nothing answered: look the gateway up again next time
 	}
 	upnpOff := !policy.Enabled(protocol.PortMapUPnP)
 	if gwErr != nil && (upnpOff || errors.Is(errs, errNoIGD)) {
@@ -161,7 +161,7 @@ func (m *Mapper) locate(ctx context.Context, bind netip.Addr) (local, gw netip.A
 			return netip.Addr{}, netip.Addr{}, nil, err
 		}
 	}
-	gw, gwErr = m.lookupGateway(dctx)
+	gw, gwErr = m.lookupGateway(dctx, local)
 	switch {
 	case ctx.Err() != nil:
 		err = m.ctxErr(ctx)

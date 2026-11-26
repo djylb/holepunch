@@ -99,7 +99,7 @@ func SessionBudgetLimit(allowExtreme bool) Budget {
 //     counts as off);
 //   - the result is clamped to CeilingBudget.
 //
-// With no levels the result is DefaultBudget.
+// With no levels the result is DefaultBudget. Set BirthdayOff to disable birthday rounds.
 func TightenBudget(levels ...Budget) Budget {
 	def, ceil := DefaultBudget(), CeilingBudget()
 	out := def
@@ -366,7 +366,7 @@ func (t BirthdayTier) Rank() int {
 }
 
 // Spec is the tier's scale: conservative 32×384 (heavy), balanced 64×768
-// (extreme), aggressive 128×1000 + two-sided 16×256 (extreme, handshake >=
+// (extreme), aggressive adds two-sided 16×256 (extreme, handshake >=
 // 30 s).
 // ok is false for off and invalid tiers.
 func (t BirthdayTier) Spec() (s BirthdaySpec, ok bool) {
@@ -376,8 +376,9 @@ func (t BirthdayTier) Spec() (s BirthdaySpec, ok bool) {
 	case BirthdayBalanced:
 		return BirthdaySpec{OneSidedSockets: 64, OneSidedTargets: 768, Class: BudgetExtreme, RequiresExtreme: true}, true
 	case BirthdayAggressive:
-		return BirthdaySpec{OneSidedSockets: 128, OneSidedTargets: 1000, TwoSidedSockets: 16, TwoSidedTargets: 256,
-			Class: BudgetExtreme, RequiresExtreme: true, MinHandshakeMs: 30000}, true
+		s, _ = BirthdayBalanced.Spec()
+		s.TwoSidedSockets, s.TwoSidedTargets, s.MinHandshakeMs = 16, 256, 30000
+		return s, true
 	}
 	return BirthdaySpec{}, false
 }

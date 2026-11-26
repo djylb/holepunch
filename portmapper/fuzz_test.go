@@ -55,19 +55,3 @@ func FuzzSSDPResponse(f *testing.F) {
 		}
 	})
 }
-
-func FuzzRouteTables(f *testing.F) {
-	f.Add([]byte("Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n" +
-		"eth0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0\n"))
-	f.Add(ipForwardTable(2, ipForwardRow{"0.0.0.0", "0.0.0.0", "192.168.0.1", 25}))
-	f.Fuzz(func(t *testing.T, b []byte) {
-		for name, parse := range map[string]func([]byte) (netip.Addr, error){
-			"proc/net/route":     parseProcNetRoute,
-			"MIB_IPFORWARDTABLE": parseIPForwardTable,
-		} {
-			if a, err := parse(b); err == nil && (!a.Is4() || a.IsUnspecified()) {
-				t.Fatalf("%s: gateway %s from %x", name, a, b)
-			}
-		}
-	})
-}

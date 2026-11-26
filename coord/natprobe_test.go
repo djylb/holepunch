@@ -66,7 +66,15 @@ func newUDPClient(t *testing.T, host *nattest.Host, start *protocol.PunchStart) 
 }
 
 func (c *udpClient) open(id uint8) *udpSock {
-	conn, err := c.host.ListenUDP(context.Background(), "udp4", netip.AddrPortFrom(c.host.Addrs()[0], 0), "listen")
+	f := nat.SocketFamily(id)
+	var local netip.Addr
+	for _, a := range c.host.Addrs() {
+		if f.Matches(a) {
+			local = a
+			break
+		}
+	}
+	conn, err := c.host.ListenUDP(context.Background(), string(f), netip.AddrPortFrom(local, 0), "listen")
 	if err != nil {
 		c.t.Fatal(err)
 	}
@@ -108,10 +116,14 @@ func (c *udpClient) close() {
 // probeReport probes natprobe like the client runtime and returns the
 // probe_report.
 func (c *udpClient) probeReport(start *protocol.PunchStart) protocol.ProbeReport {
-	primary := c.open(nat.SocketID(protocol.FamilyUDP4, nat.IndexPrimary))
-	spec := probe.Spec{Codec: c.codec, Family: protocol.FamilyUDP4, Timeout: 2 * time.Second, Probe: start.Probe}
+	return c.familyReport(start, protocol.FamilyUDP4)
+}
+
+func (c *udpClient) familyReport(start *protocol.PunchStart, fam protocol.Family) protocol.ProbeReport {
+	primary := c.open(nat.SocketID(fam, nat.IndexPrimary))
+	spec := probe.Spec{Codec: c.codec, Family: fam, Timeout: 2 * time.Second, Probe: start.Probe}
 	p := probe.New(spec, primary, nil, func() (probe.SocketHandle, error) {
-		return c.open(nat.SocketID(protocol.FamilyUDP4, nat.IndexSecond)), nil
+		return c.open(nat.SocketID(fam, nat.IndexSecond)), nil
 	})
 	c.mu.Lock()
 	c.p = p
@@ -124,11 +136,11 @@ func (c *udpClient) probeReport(start *protocol.PunchStart) protocol.ProbeReport
 	}
 	fr := res.Table.Snapshot()
 	fr.Traits = res.Traits
-	fr.LocalAddrs = []netip.Addr{c.host.Addrs()[0]}
+	fr.LocalAddrs = []netip.Addr{primary.Local().Addr()}
 	return protocol.ProbeReport{
 		SessionID: start.SessionID, Role: start.Role,
 		Control:  protocol.ControlSpec{Version: 1, Features: protocol.AcceptFeatures(start.Control.Features, protocol.SupportedFeatures())},
-		Caps:     protocol.ClientCaps{Impl: "test", MaxSockets: 64, Families: []protocol.FamilyCaps{{Family: protocol.FamilyUDP4, LowTTL: true}}},
+		Caps:     protocol.ClientCaps{Impl: "test", MaxSockets: 64, Families: []protocol.FamilyCaps{{Family: fam, LowTTL: true}}},
 		Families: []protocol.FamilyReport{fr}, Clock: res.Clock, Transport: protocol.Transport{Mode: "quic"},
 	}
 }

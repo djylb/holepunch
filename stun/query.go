@@ -3,9 +3,12 @@ package stun
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"net/netip"
 	"time"
+
+	"github.com/djylb/holepunch/internal/life"
 )
 
 // ErrNoResponse is the error of a Query that sent every retransmission and
@@ -34,9 +37,9 @@ const (
 // counts.
 //
 // Query reads conn, so nobody else may read it meanwhile; the datagrams it
-// reads that are not the answer are lost. It sets conn's read deadline and
-// clears it before returning.
-func Query(ctx context.Context, conn net.PacketConn, server netip.AddrPort) (netip.AddrPort, error) {
+// reads that are not the answer are lost. It sets both socket deadlines and
+// clears them before returning.
+func Query(ctx context.Context, conn net.PacketConn, server netip.AddrPort) (mapping netip.AddrPort, err error) {
 	if !server.IsValid() {
 		return netip.AddrPort{}, errors.New("stun: invalid server address")
 	}
@@ -46,26 +49,41 @@ func Query(ctx context.Context, conn net.PacketConn, server netip.AddrPort) (net
 	req := AppendBindingRequest(nil, id)
 	to := net.UDPAddrFromAddrPort(server)
 
-	// ctx's end interrupts a blocked read; the deadline is cleared only
+	// ctx's end interrupts a blocked read or write; the deadline is cleared only
 	// once that callback can no longer run.
-	interrupted := make(chan struct{})
-	stop := context.AfterFunc(ctx, func() {
-		defer close(interrupted)
-		_ = conn.SetReadDeadline(time.Unix(1, 0))
-	})
+	if err := context.Cause(ctx); err != nil {
+		return netip.AddrPort{}, err
+	}
+	end := time.Now().Add(initialRTO*((1<<(requests-1))-1) + lastWait)
+	if d, ok := ctx.Deadline(); ok && d.Before(end) {
+		end = d
+	}
+	if err := conn.SetWriteDeadline(end); err != nil {
+		return netip.AddrPort{}, err
+	}
+	restore := life.InterruptDeadline(ctx, conn.SetDeadline)
 	defer func() {
-		if !stop() {
-			<-interrupted
+		if cleanup := restore(); cleanup != nil {
+			mapping = netip.AddrPort{}
+			err = errors.Join(err, cleanup)
 		}
-		_ = conn.SetReadDeadline(time.Time{})
 	}()
 
 	buf := make([]byte, maxMessage)
 	rto, soft := initialRTO, 0
 	for i := range requests {
+		if err := context.Cause(ctx); err != nil {
+			return netip.AddrPort{}, err
+		}
+		if !time.Now().Before(end) {
+			return netip.AddrPort{}, queryTimeout(ctx)
+		}
 		if _, err := conn.WriteTo(req, to); err != nil {
 			if ctx.Err() != nil {
 				return netip.AddrPort{}, context.Cause(ctx)
+			}
+			if !time.Now().Before(end) {
+				return netip.AddrPort{}, queryTimeout(ctx)
 			}
 			return netip.AddrPort{}, err
 		}
@@ -74,8 +92,8 @@ func Query(ctx context.Context, conn net.PacketConn, server netip.AddrPort) (net
 			wait = lastWait
 		}
 		deadline := time.Now().Add(wait)
-		if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
-			deadline = d
+		if end.Before(deadline) {
+			deadline = end
 		}
 		if err := conn.SetReadDeadline(deadline); err != nil {
 			return netip.AddrPort{}, err
@@ -91,10 +109,8 @@ func Query(ctx context.Context, conn net.PacketConn, server netip.AddrPort) (net
 				case ctx.Err() != nil:
 					return netip.AddrPort{}, context.Cause(ctx)
 				case errors.As(err, &ne) && ne.Timeout():
-					if d, ok := ctx.Deadline(); ok && !time.Now().Before(d) {
-						// The read hit ctx's deadline before ctx's own timer.
-						<-ctx.Done()
-						return netip.AddrPort{}, context.Cause(ctx)
+					if !time.Now().Before(end) {
+						return netip.AddrPort{}, queryTimeout(ctx)
 					}
 				case errors.Is(err, net.ErrClosed) || soft >= maxSoftErrors:
 					return netip.AddrPort{}, err
@@ -103,6 +119,9 @@ func Query(ctx context.Context, conn net.PacketConn, server netip.AddrPort) (net
 					continue
 				}
 				break
+			}
+			if n < 0 || n > len(buf) {
+				return netip.AddrPort{}, io.ErrUnexpectedEOF
 			}
 			if !sameAddr(src, from) {
 				continue
@@ -114,6 +133,14 @@ func Query(ctx context.Context, conn net.PacketConn, server netip.AddrPort) (net
 		rto *= 2
 	}
 	return netip.AddrPort{}, ErrNoResponse
+}
+
+func queryTimeout(ctx context.Context) error {
+	if d, ok := ctx.Deadline(); ok && !time.Now().Before(d) {
+		<-ctx.Done()
+		return context.Cause(ctx)
+	}
+	return ErrNoResponse
 }
 
 // sameAddr reports whether from is server.

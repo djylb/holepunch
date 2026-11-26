@@ -35,6 +35,7 @@ const envLoadN = "HOLEPUNCH_E2E_LOAD_N"
 
 // loadN is the number of sessions of a load test.
 func loadN(t *testing.T) int {
+	t.Helper()
 	v, err := envCount(envLoadN)
 	if err != nil {
 		t.Fatal(err)
@@ -48,7 +49,7 @@ func loadN(t *testing.T) int {
 // usage is the process's resource use.
 type usage struct {
 	cpu    time.Duration // user + system
-	maxRSS int64         // bytes
+	maxRSS float64       // bytes
 }
 
 // processUsage reads getrusage(RUSAGE_SELF).
@@ -57,7 +58,7 @@ func processUsage() usage {
 	if err := syscall.Getrusage(syscall.RUSAGE_SELF, &ru); err != nil {
 		return usage{}
 	}
-	rss := int64(ru.Maxrss)
+	rss := float64(ru.Maxrss)
 	if runtime.GOOS == "linux" {
 		rss *= 1024 // KiB on Linux, bytes on darwin
 	}
@@ -314,7 +315,7 @@ func TestLoadControlPlane(t *testing.T) {
 	sessions := make([]sess, n)
 	var wg sync.WaitGroup
 	var failed atomic.Int64
-	var firstErr atomic.Value
+	var firstErr error
 	tick := time.NewTicker(time.Second / ctlLoadStartRate)
 	for i := range n {
 		<-tick.C
@@ -337,14 +338,11 @@ func TestLoadControlPlane(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				if err := cl.run(ctx, peer, park); err != nil {
-					failed.Add(1)
-					firstErr.CompareAndSwap(nil, err)
+			wg.Go(func() {
+				if err := cl.run(ctx, peer, park); err != nil && failed.Add(1) == 1 {
+					firstErr = err
 				}
-			}()
+			})
 		}
 	}
 	tick.Stop()
@@ -402,10 +400,10 @@ func TestLoadControlPlane(t *testing.T) {
 	st := co.Stats()
 	t.Logf("control plane: %d sessions, NewSession %.0f/s, server goroutines %.2f/session (park), heap %.1f KiB/session (park, clients and pipes included), "+
 		"dispatch p50 %.2f ms p99 %.2f ms (n=%d), idle frames %d in 1 s, CPU %v, max RSS %.1f MiB, peak goroutines %d, peak heap %.1f MiB, ok %d, failed %d (%v)",
-		n, rate, serverG, perSession/1024, q.P50, pctl(lat, 0.99), q.N, f1-f0, u1.cpu-u0.cpu, float64(u1.maxRSS)/(1<<20),
-		smp.goroutines.Load(), float64(smp.heapInuse.Load())/(1<<20), st.ByOutcome[0], failed.Load(), firstErr.Load())
+		n, rate, serverG, perSession/1024, q.P50, pctl(lat, 0.99), q.N, f1-f0, u1.cpu-u0.cpu, u1.maxRSS/(1<<20),
+		smp.goroutines.Load(), float64(smp.heapInuse.Load())/(1<<20), st.ByOutcome[0], failed.Load(), firstErr)
 	if failed.Load() != 0 {
-		t.Errorf("%d scripted clients failed: %v", failed.Load(), firstErr.Load())
+		t.Errorf("%d scripted clients failed: %v", failed.Load(), firstErr)
 	}
 	if serverG > ctlLoadGoroutinesPerSess+float64(ctlLoadGoroutineSlack)/float64(n) {
 		t.Errorf("%.2f server goroutines per session, bound %d", serverG, ctlLoadGoroutinesPerSess)
@@ -519,11 +517,7 @@ func TestLoadClients(t *testing.T) {
 	start := time.Now()
 	var wg sync.WaitGroup
 	for _, r := range runs {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			r.execute()
-		}()
+		wg.Go(r.execute)
 	}
 	wg.Wait()
 	elapsed := time.Since(start)
@@ -550,7 +544,7 @@ func TestLoadClients(t *testing.T) {
 	perClient := float64(int64(peakHeap)-int64(heap0)) / float64(2*len(runs))
 	t.Logf("clients: %d pairs in %v, CPU %v (%.1f cores), max RSS %.1f MiB, peak goroutines %d (baseline %d), peak heap %.1f MiB, %.1f KiB per client session",
 		len(runs), elapsed.Round(time.Millisecond), u1.cpu-u0.cpu, (u1.cpu-u0.cpu).Seconds()/elapsed.Seconds(),
-		float64(u1.maxRSS)/(1<<20), smp.goroutines.Load(), g0, float64(peakHeap)/(1<<20), perClient/1024)
+		u1.maxRSS/(1<<20), smp.goroutines.Load(), g0, float64(peakHeap)/(1<<20), perClient/1024)
 	for _, m := range clientLoadMix {
 		rate := float64(ok[m.cell]) / float64(max(total[m.cell], 1))
 		t.Logf("%s: %d/%d (%.1f%%), single-pair baseline %.0f%%", m.cell, ok[m.cell], total[m.cell], 100*rate, 100*base[m.cell])

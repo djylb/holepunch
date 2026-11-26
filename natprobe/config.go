@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"slices"
 
+	"github.com/djylb/holepunch/internal/ratelimit"
 	"github.com/djylb/holepunch/protocol"
 )
 
@@ -135,8 +136,8 @@ func normalize(cfg ServerConfig) (ServerConfig, error) {
 		return cfg, fmt.Errorf("natprobe: config: ReadersPerListener %d not in [1, %d]", cfg.ReadersPerListener, maxReaders)
 	case cfg.SourceRate.PerSec == 0:
 		return cfg, errors.New("natprobe: config: SourceRate.PerSec is 0")
-	case cfg.SourceTableSize < srcShards:
-		return cfg, fmt.Errorf("natprobe: config: SourceTableSize %d below %d", cfg.SourceTableSize, srcShards)
+	case cfg.SourceTableSize < ratelimit.Shards:
+		return cfg, fmt.Errorf("natprobe: config: SourceTableSize %d below %d", cfg.SourceTableSize, ratelimit.Shards)
 	case len(cfg.Groups) == 0:
 		return cfg, errors.New("natprobe: config: no group")
 	}

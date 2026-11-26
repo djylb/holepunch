@@ -14,7 +14,7 @@ import (
 // overlay toward its overlay address, lan toward its LAN address, public
 // otherwise. k is the pair's candidate kind.
 func (rt *runtime) pathKind(fam protocol.Family, remote netip.AddrPort, k candidate.Kind) protocol.PathKind {
-	w := rt.fam(fam).worker
+	w := rt.fam(fam).worker.Load()
 	if rt.punch.isPortmap(remote) || w != nil && w.portmap[remote] {
 		return protocol.PathPortmap
 	}
@@ -85,11 +85,11 @@ func (rt *runtime) result(primary handPath) Result {
 // port mapping call for, and the pair's measured minimum RTT.
 func (rt *runtime) path(info protocol.PathInfo, hp handPath) Path {
 	var self, peer protocol.Traits
-	if w := rt.fam(info.Family).worker; w != nil {
+	if w := rt.fam(info.Family).worker.Load(); w != nil {
 		self, peer = w.selfTraits, w.peerTraits
 	}
 	hs := hp.s
-	return Path{Conn: hs.sock.conn, Family: info.Family, Kind: info.Kind, LocalAddr: hs.sock.local, RemoteAddr: info.Remote,
+	return Path{SocketIndex: hs.index, Conn: hs.sock.conn, Family: info.Family, Kind: info.Kind, LocalAddr: hs.sock.local, RemoteAddr: info.Remote,
 		RTT: hp.c.MinRTT, Keepalive: keepaliveFor(info.Family, info.Kind, self, peer, hs.info), PortMapping: hs.info}
 }
 

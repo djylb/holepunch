@@ -13,20 +13,20 @@ import (
 // Clone returns a deep copy of p.
 func (p Policy) Clone() Policy {
 	p.PortMapping = p.PortMapping.Clone()
-	p.LowTTL = cloneBool(p.LowTTL)
+	p.LowTTL = clonePtr(p.LowTTL)
 	p.LowTTLHops = slices.Clone(p.LowTTLHops)
 	return p
 }
 
 // Clone returns a deep copy of p.
 func (p PortMappingPolicy) Clone() PortMappingPolicy {
-	p.EnableUPnP = cloneBool(p.EnableUPnP)
-	p.EnablePCP = cloneBool(p.EnablePCP)
-	p.EnableNATPMP = cloneBool(p.EnableNATPMP)
+	p.EnableUPnP = clonePtr(p.EnableUPnP)
+	p.EnablePCP = clonePtr(p.EnablePCP)
+	p.EnableNATPMP = clonePtr(p.EnableNATPMP)
 	return p
 }
 
-func cloneBool(b *bool) *bool {
+func clonePtr[T any](b *T) *T {
 	if b == nil {
 		return nil
 	}
@@ -115,4 +115,16 @@ func (s Stage) Clone() Stage {
 	s.Targets = slices.Clone(s.Targets)
 	s.Steps = slices.Clone(s.Steps)
 	return s
+}
+
+// Clone returns independent copies of every field in the correction.
+func (u TraitsUpdate) Clone() TraitsUpdate {
+	u.Mapping = clonePtr(u.Mapping)
+	u.MappingConf = clonePtr(u.MappingConf)
+	u.Filtering = clonePtr(u.Filtering)
+	u.FilteringConf = clonePtr(u.FilteringConf)
+	u.PortStep = clonePtr(u.PortStep)
+	u.PortVelocity = clonePtr(u.PortVelocity)
+	u.Hairpin = clonePtr(u.Hairpin)
+	return u
 }

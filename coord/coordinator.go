@@ -150,6 +150,7 @@ func (c *Coordinator) Len() int {
 // Stats returns a snapshot of the coordinator's counters.
 func (c *Coordinator) Stats() Stats {
 	s := c.ctr.snapshot()
+	s.DestinationLimited = c.limiter.destinationLimited.Load()
 	s.SessionsActive = int64(c.Len())
 	s.KeyEntries, s.ActiveByKey, s.KeysEvicted, s.KeyTableFull = c.limiter.keyStats()
 	if m, ok := c.set.memory.(*memory); ok {

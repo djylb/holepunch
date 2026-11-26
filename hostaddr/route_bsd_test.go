@@ -1,6 +1,6 @@
 //go:build darwin || dragonfly || freebsd || netbsd || openbsd
 
-package portmapper
+package hostaddr
 
 import (
 	"encoding/binary"
@@ -27,20 +27,20 @@ func TestDefaultRouteGateway(t *testing.T) {
 		{flags: upGW, dst: any4, gw: v4("192.168.1.1")},                // the default route, mask omitted
 		{flags: upGW, dst: any4, gw: v4("192.168.9.9"), hasMask: true}, // a later unscoped default
 	}
-	got, err := defaultRouteGateway(routes, true)
+	got, err := defaultRouteGateway(routes, true, 0)
 	if err != nil || got != v4("192.168.1.1") {
 		t.Fatalf("darwin: defaultRouteGateway() = %s, %v; want the first unscoped default 192.168.1.1", got, err)
 	}
-	got, err = defaultRouteGateway(routes, false)
+	got, err = defaultRouteGateway(routes, false, 0)
 	if err != nil || got != v4("10.0.0.1") {
 		t.Fatalf("other BSD: defaultRouteGateway() = %s, %v; want the first default 10.0.0.1", got, err)
 	}
 	// Scoped routes still count when there is nothing else.
-	if got, err := defaultRouteGateway([]bsdRoute{scopedDefault}, true); err != nil || got != v4("10.0.0.1") {
+	if got, err := defaultRouteGateway([]bsdRoute{scopedDefault}, true, 0); err != nil || got != scopedDefault.gw {
 		t.Fatalf("only scoped: %s, %v", got, err)
 	}
-	if _, err := defaultRouteGateway(routes[:6], true); !errors.Is(err, errNoDefaultRoute) {
-		t.Fatalf("no default route: err = %v, want errNoDefaultRoute", err)
+	if _, err := defaultRouteGateway(routes[:6], true, 0); !errors.Is(err, ErrNoDefaultRoute) {
+		t.Fatalf("no default route: err = %v, want ErrNoDefaultRoute", err)
 	}
 }
 
@@ -104,7 +104,13 @@ func TestParseRIB(t *testing.T) {
 	old := ribMsg(syscall.RTM_GET, nil)
 	old[2] = syscall.RTM_VERSION + 1
 	rib := slices.Concat(other, old, subnet, def)
-	routes := parseRIB(append(rib, 0xff, 0xff, 0, 0)) // a length past the end
+	if _, err := parseRIB(append(rib, 0xff, 0xff, 0, 0)); !errors.Is(err, ErrRouteTableIncomplete) {
+		t.Fatal(err)
+	}
+	routes, err := parseRIB(rib)
+	if err != nil {
+		t.Fatal(err)
+	} // a length past the end
 	if len(routes) != 2 {
 		t.Fatalf("routes %+v", routes)
 	}
@@ -114,7 +120,7 @@ func TestParseRIB(t *testing.T) {
 	if r := routes[1]; r.flags != upGW || r.dst != any4 || r.gw != v4("192.168.1.1") || !r.hasMask || r.mask != [4]byte{} {
 		t.Fatalf("default %+v", r)
 	}
-	if got, err := defaultRouteGateway(routes, false); err != nil || got != v4("192.168.1.1") {
+	if got, err := defaultRouteGateway(routes, false, 0); err != nil || got != routes[1].gw {
 		t.Fatalf("defaultRouteGateway = %s, %v", got, err)
 	}
 }

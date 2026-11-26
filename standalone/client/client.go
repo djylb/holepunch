@@ -110,6 +110,7 @@ func New(cfg Config) (*Client, error) {
 
 // OpenRequest asks for a session with a host.
 type OpenRequest struct {
+	Mode     protocol.SessionMode // background requires both clients to accept the offer
 	HostID   string
 	DialerID string // optional, shown to the host
 	Metadata map[string]string
@@ -129,7 +130,10 @@ func (c *Client) Open(ctx context.Context, req OpenRequest) (*Session, error) {
 	if c.group.Context().Err() != nil {
 		return nil, ErrClosed
 	}
-	conn, info, err := c.request(ctx, &proto.Open{HostID: req.HostID, DialerID: req.DialerID, AuthToken: c.cfg.AuthToken, Metadata: req.Metadata})
+	if !req.Mode.Valid() {
+		return nil, fmt.Errorf("client: invalid session mode %q", req.Mode)
+	}
+	conn, info, err := c.request(ctx, &proto.Open{Background: req.Mode == protocol.ModeBackground, HostID: req.HostID, DialerID: req.DialerID, AuthToken: c.cfg.AuthToken, Metadata: req.Metadata})
 	if err != nil {
 		return nil, err
 	}

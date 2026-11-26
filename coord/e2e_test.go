@@ -48,15 +48,26 @@ func newE2E(t *testing.T, opts ...func(*coord.Config)) *e2eWorld {
 // the traits memory an endpoint-independent mapping.
 func newE2EWorld(t *testing.T, alt bool, opts ...func(*coord.Config)) *e2eWorld {
 	t.Helper()
+	return familyWorld(t, alt, false, opts...)
+}
+
+func familyWorld(t *testing.T, alt, dual bool, opts ...func(*coord.Config)) *e2eWorld {
+	t.Helper()
 	n := nattest.NewNetwork()
 	addrs := []netip.Addr{netip.IPv4Unspecified()}
 	if alt {
 		addrs = append(addrs, netip.IPv4Unspecified())
 	}
+	if dual {
+		addrs = append(addrs, netip.IPv6Unspecified())
+	}
 	server := n.PublicHost(addrs...)
 	groups := []natprobe.ObserverGroup{{Bind: server.Addrs()[0]}}
 	if alt {
 		groups = append(groups, natprobe.ObserverGroup{Bind: server.Addrs()[1], Alt: true})
+	}
+	if dual {
+		groups = append(groups, natprobe.ObserverGroup{Bind: server.Addrs()[len(addrs)-1]})
 	}
 	reg := natprobe.NewRegistry(natprobe.RegistryConfig{})
 	srv, err := natprobe.NewServer(natprobe.ServerConfig{Registry: reg, Groups: groups,
@@ -68,7 +79,7 @@ func newE2EWorld(t *testing.T, alt bool, opts ...func(*coord.Config)) *e2eWorld 
 		t.Fatal(err)
 	}
 	cfg := coord.Config{Registry: reg, Timeouts: e2eTimeouts(),
-		DefaultProbe: protocol.ProbeSpec{Observers: srv.Observers(protocol.FamilyUDP4), ExtraReply: true}}
+		DefaultProbe: protocol.ProbeSpec{Observers: append(srv.Observers(protocol.FamilyUDP4), srv.Observers(protocol.FamilyUDP6)...), ExtraReply: true}}
 	for _, o := range opts {
 		o(&cfg)
 	}
@@ -320,5 +331,59 @@ func TestE2ERebindWhilePunching(t *testing.T) {
 	})
 	if round != 3 {
 		t.Fatalf("confirmed in round %d, want 3", round)
+	}
+}
+
+// An observer family can reach both clients after go 1. The first round's
+// IPv4 peer traffic is blackholed. Neither client can use the IPv6 path
+// until the coordinator accepts both final reports and sends a later go.
+func TestE2EWarmFamilyAfterGo(t *testing.T) {
+	t.Run("IPv6 joins round two", func(t *testing.T) { warmFamilyPath(t, true) })
+	t.Run("IPv4 handoff with pending IPv6", func(t *testing.T) { warmFamilyPath(t, false) })
+}
+
+func warmFamilyPath(t *testing.T, releaseV6 bool) {
+	t.Helper()
+	mem := natprobe.NewTraitsMemory(natprobe.TraitsMemoryConfig{})
+	var fired atomic.Bool
+	w := familyWorld(t, false, true, func(c *coord.Config) {
+		c.TraitsMemory = mem
+		c.Timeouts.ProbeTimeoutMs = 2500
+		c.Observer = func(e coord.Event) {
+			if e.Kind == coord.EvGo && e.Round == 1 {
+				fired.Store(true)
+			}
+		}
+	})
+	cfg := nattest.PublicOpen()
+	cfg.IPv6 = &nattest.IPv6Config{Mode: nattest.NoNAT, Firewall: nattest.Open}
+	opts := coord.SessionOptions{ClientKeys: [2]string{"initiator", "responder"}}
+	var hosts [2]*nattest.Host
+	for i := range hosts {
+		dev := w.n.NAT(cfg)
+		hosts[i] = dev.Host()
+		ip := hosts[i].Addrs()[0]
+		mem.Observe(natprobe.TraitsKey{ClientKey: opts.ClientKeys[i], Family: protocol.FamilyUDP4, PublicIP: ip, LocalIP: ip},
+			protocol.Traits{Family: protocol.FamilyUDP4, Mapping: protocol.MapEIM, MappingConf: protocol.ConfHigh, CrossIP: true, PortAlloc: protocol.AllocPreserving, PortAllocConf: protocol.ConfHigh}, true)
+		dev.DropUpstream(func(a netip.AddrPort) bool {
+			if a.Addr().Is4() {
+				return releaseV6 && !slices.Contains(w.server.Addrs(), a.Addr())
+			}
+			return !releaseV6 || !fired.Load()
+		})
+	}
+	res, sess := w.punchWith(opts, hosts, [2]holepunch.PortMapper{})
+	if res.Warm != [2]coord.WarmStart{coord.WarmHit, coord.WarmHit} {
+		t.Fatal(res.Warm)
+	}
+	want := protocol.FamilyUDP4
+	if releaseV6 {
+		want = protocol.FamilyUDP6
+	}
+	for _, s := range sess {
+		p := s.Result().Path
+		if p.Family != want || res.Winner == nil || releaseV6 && res.Winner.Round < 2 || !releaseV6 && res.Winner.Round != 1 {
+			t.Fatalf("late-family path %+v", p)
+		}
 	}
 }

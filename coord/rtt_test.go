@@ -78,6 +78,9 @@ func TestGoAlignmentAsymmetric(t *testing.T) {
 		p.cl[i] = r.attach(p.s, roleOf(i), simclient.Options{NoPong: true})
 		p.starts[i] = expect[protocol.PunchStart](t, p.cl[i])
 	}
+	// The writer records the start time after writing the frame. Receipt of
+	// the following ping guarantees both timestamps precede the clock advance.
+	testkit.WaitFor(t, "initial pings", func() bool { return p.cl[0].Pings() == 1 && p.cl[1].Pings() == 1 })
 	r.clk.Advance(10 * time.Millisecond)
 	p.report(0)
 	testkit.WaitFor(t, "report 0", func() bool { return p.s.Snapshot().Reported[0] })

@@ -23,7 +23,7 @@
 //
 // # Framing
 //
-// A frame is a 4-byte header — the protocol version (1), the message Type and
+// A frame is a 4-byte header — the protocol version (2), the message Type and
 // the payload length as a big-endian uint16 — followed by a JSON payload of at
 // most MaxPayload bytes. Decode reads exactly one frame and nothing more, so
 // the bytes that follow SessionInfo stay on the stream for holepunch.

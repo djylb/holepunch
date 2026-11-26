@@ -209,17 +209,21 @@ type planState struct {
 	transport string
 	// warm is how each side started; a WarmHit side's final report is
 	// still to refine the plan when it comes (refine).
-	warm [2]WarmStart
+	warm       [2]WarmStart
+	lateFamily [2]protocol.FamilyView // verified public views, indexed by role
+	familyFrom [2]int
 }
 
 // admission is what each side's peer may aim at (admission.index): the
 // pair facts and the addresses admitted per side and family.
 type admission struct {
-	pair     protocol.PairFacts
-	verified [2]map[protocol.Family][]netip.Addr
-	lan      [2]map[protocol.Family][]netip.Addr
-	overlay  [2]map[protocol.Family][]netip.Addr     // overlay addresses
-	upstream [2]map[protocol.Family][]netip.AddrPort // private port mappings: upstream-LAN candidates
+	reported  [2]map[protocol.Family][]netip.Addr
+	endpoints [2]map[netip.AddrPort]bool
+	pair      protocol.PairFacts
+	verified  [2]map[protocol.Family][]netip.Addr
+	lan       [2]map[protocol.Family][]netip.Addr
+	overlay   [2]map[protocol.Family][]netip.Addr     // overlay addresses
+	upstream  [2]map[protocol.Family][]netip.AddrPort // private port mappings: upstream-LAN candidates
 }
 
 // audit is each side's packet account (auditLocked).
@@ -246,7 +250,6 @@ type roundsState struct {
 	recentPorts   [protocol.MaxRound + 1][2]int        // distinct ports granted per round and side (10 s window)
 	fireAt        [protocol.MaxRound + 1]time.Duration // each round's expected fire time, session time
 	mappings      [2][]plan.MappingSample              // each side's mappings its peer saw while punching
-	directSent    [2][2]map[netip.AddrPort]int         // per side and family: the most round sockets each Direct target went out from
 
 	portmap [2][]protocol.Assist    // port mappings for each side, sent with the next go (≤ maxQueuedAssists)
 	pending [2][]protocol.Assist    // drifted mappings for each side, sent with the next go (≤ maxQueuedAssists)
@@ -342,7 +345,7 @@ func (s *Session) Done() <-chan struct{} { return s.done }
 func (s *Session) Result() (Result, bool) {
 	select {
 	case <-s.done:
-		return *s.result.Load(), true
+		return s.result.Load().clone(), true
 	default:
 		return Result{}, false
 	}
@@ -353,7 +356,7 @@ func (s *Session) Result() (Result, bool) {
 func (s *Session) Wait(ctx context.Context) (Result, error) {
 	select {
 	case <-s.done:
-		return *s.result.Load(), nil
+		return s.result.Load().clone(), nil
 	case <-ctx.Done():
 		return Result{}, context.Cause(ctx)
 	}
@@ -424,7 +427,7 @@ func (s *Session) release() {
 	s.c.emit(Event{Kind: EvClosed, At: res.Timing.Closed, SessionID: s.id, Reason: res.Reason, Detail: res.Detail,
 		Labels: s.labels, Result: res})
 	if fn := s.c.cfg.OnResult; fn != nil {
-		s.callout("coord.on_result", fiCallback, func() { fn(*res) })
+		s.callout("coord.on_result", fiCallback, func() { fn(res.clone()) })
 	}
 }
 

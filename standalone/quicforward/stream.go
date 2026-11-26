@@ -31,10 +31,12 @@ type streamRequest struct {
 	Target string `json:"target,omitempty"` // "" means the host's default target
 }
 
-// streamAnswer answers it (host → dialer); an empty Error means the target
-// is connected and the relay begins.
+// streamAnswer reports the target dial. The dialer echoes a challenge, when
+// present, before writing application data.
 type streamAnswer struct {
-	Error string `json:"error,omitempty"`
+	Connected bool   `json:"connected,omitempty"`
+	Challenge string `json:"challenge,omitempty"` // echoed by the dialer before application bytes
+	Error     string `json:"error,omitempty"`
 }
 
 // ErrRefused is the error of a stream the host refused; the host's reason
@@ -77,32 +79,37 @@ func (c *Conn) openStream(ctx context.Context, target string) (_ net.Conn, unans
 		_ = sc.Close()
 		return nil, false, fmt.Errorf("%w: %s", ErrRefused, ans.Error)
 	}
+	c.confirm()
 	return sc, false, nil
 }
 
 // request writes a stream's request and reads the host's answer within ctx,
 // whose end interrupts the wait; the stream is left without deadlines.
-func request(ctx context.Context, st *quic.Stream, target string) (streamAnswer, error) {
-	var ans streamAnswer
-	deadline, _ := ctx.Deadline()
-	if err := st.SetWriteDeadline(deadline); err != nil {
-		return ans, err
-	}
+func request(ctx context.Context, st *quic.Stream, target string) (ans streamAnswer, err error) {
+	// The context owns the setup deadline. Its interrupt runs after Done closes,
+	// so a QUIC timeout cannot win a race with publication of the context error.
+	restore := life.Interrupt(ctx, st.SetDeadline)
+	defer func() {
+		rerr := restore()
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		} else if err == nil {
+			err = rerr
+		}
+	}()
 	if err := writeFrame(st, streamRequest{Target: target}); err != nil {
 		return ans, err
 	}
-	if err := st.SetWriteDeadline(time.Time{}); err != nil {
+	if err = readFrame(st, &ans); err != nil || ans.Error != "" {
 		return ans, err
 	}
-	restore := life.InterruptRead(ctx, st)
-	err := readFrame(st, &ans)
-	if rerr := restore(); err == nil {
-		err = rerr
+	if !ans.Connected {
+		return ans, errors.New("quicforward: missing target confirmation")
 	}
-	if err != nil && ctx.Err() != nil {
-		err = ctx.Err()
+	if ans.Challenge == "" {
+		return ans, nil
 	}
-	return ans, err
+	return ans, writeFrame(st, ans.Challenge)
 }
 
 // streamConn presents a QUIC stream as a net.Conn with half-closes.

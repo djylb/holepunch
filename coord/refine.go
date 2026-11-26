@@ -1,6 +1,8 @@
 package coord
 
 import (
+	"slices"
+
 	"github.com/djylb/holepunch/internal/nat"
 	"github.com/djylb/holepunch/plan"
 	"github.com/djylb/holepunch/protocol"
@@ -39,10 +41,8 @@ type refineOut struct {
 // was wrong — the side is WarmContradicted and the rounds from the next
 // one on are planned on the final report's traits, classified again.
 // Otherwise the plan keeps its traits: the recalled ones stand for what
-// the early sample could not show. The endpoints stay the summary's: the
-// peer admits no other. Probing ends when the summary arrives, so a final
-// report often measured little more than the early one; the check is a
-// safety net, not a second probe.
+// the early sample could not show. A new family goes into the planner and the
+// clients' admission sets together at a later go (activateLateFamily).
 func (s *Session) refine(r int) {
 	var in refineIn
 	ok := func() bool {
@@ -167,4 +167,74 @@ func adoptTraits(v *protocol.PeerView, from protocol.PeerView) {
 			v.Families[i].Traits = fv.Traits
 		}
 	}
+}
+
+// activateLateFamily runs on the session goroutine between rounds. Both
+// endpoints must come from a cookie-verified public primary observation of
+// this registration. Existing admission sets (including drift and port
+// mappings) stay live. No unverified or LAN endpoints cross this boundary.
+func (s *Session) activateLateFamily() {
+	s.mu.Lock()
+	st := &s.st
+	if st.state != StatePunching || st.plan.lateFamily[0].Family.Valid() || s.handle == nil || len(st.adm.pair.SharedFamilies) != 1 {
+		s.mu.Unlock()
+		return
+	}
+	f := protocol.FamilyUDP6
+	if st.adm.pair.SharedFamilies[0] == f {
+		f = protocol.FamilyUDP4
+	}
+	var views [2]protocol.FamilyView
+	for r := range views {
+		fv, ok := familyView(st.plan.rawViews[r], f)
+		if !ok {
+			s.mu.Unlock()
+			return
+		}
+		idx := slices.IndexFunc(fv.Endpoints, func(e protocol.Endpoint) bool { return e.VerifiedPublicPrimary(f) })
+		if idx < 0 {
+			s.mu.Unlock()
+			return
+		}
+		fv.Endpoints = []protocol.Endpoint{fv.Endpoints[idx]}
+		views[r] = fv
+	}
+	cin := st.plan.cin.Clone()
+	cin.Pair.SharedFamilies = []protocol.Family{protocol.FamilyUDP6, protocol.FamilyUDP4}
+	for r, pv := range []*protocol.PeerView{&cin.Initiator, &cin.Responder} {
+		*pv = withFamily(*pv, views[r])
+		cin.Measured[r] = withFamily(cin.Measured[r], views[r])
+	}
+	p, gen := st.plan.planner, st.plan.gen
+	s.mu.Unlock()
+
+	cls, planner, ok := s.classify(p, cin)
+	if !ok || cls.Reject != "" || !slices.Contains(cls.Families, f) {
+		return
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if st.state != StatePunching || st.plan.gen != gen {
+		return
+	}
+	st.plan.lateFamily, st.plan.familyFrom[f.Index()] = views, len(st.rounds.prev)
+	st.plan.cin, st.plan.cls, st.plan.planner = cin, cls, planner
+	st.plan.order, st.plan.promoted = slices.Clone(cls.Ladder), false
+	// A round now spans a different pair of networks. Its feedback cannot
+	// be attributed to the strategy key chosen for the original pair.
+	st.plan.hasKey, st.plan.bgOnly = false, false
+	st.adm.pair.SharedFamilies = slices.Clone(cin.Pair.SharedFamilies)
+	for r, fv := range views {
+		st.plan.views[r] = withFamily(st.plan.views[r], fv)
+		st.plan.pviews[r] = withFamily(st.plan.pviews[r], fv)
+		st.adm.indexFamily(r, fv)
+	}
+	st.plan.pairRND = pairRND(st.plan.views, cls)
+}
+
+func withFamily(v protocol.PeerView, fv protocol.FamilyView) protocol.PeerView {
+	v = withoutFamily(v, fv.Family)
+	v.Families = append(v.Families, fv)
+	return v
 }

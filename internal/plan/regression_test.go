@@ -688,7 +688,14 @@ func TestMediumFallbackDoesNotEndSession(t *testing.T) {
 		d1 := p.Round(roundInput(cl, medPDF, peer, 1, nil))
 		in2 := roundInput(cl, medPDF, peer, 2, []api.RoundOutcome{outcomeOf(1, d1, api.RoundNoContact)})
 		in2.Evidence = honestEvidence(d1)
-		if d2 := p.Round(in2); d2.Stop != "" {
+		d2 := p.Round(in2)
+		if peer.PortAlloc == protocol.AllocRandom {
+			if d2.Stop != protocol.ReasonCandidateTimeout {
+				t.Fatalf("single-address mapping evidence opened a birthday round: %+v", d2)
+			}
+			continue
+		}
+		if d2.Stop != "" {
 			t.Fatalf("%s: stops after round 1 with %s (budget_hit %v)", cl.PairClass, d2.Stop, in2.Evidence.BudgetHit)
 		}
 	}

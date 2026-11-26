@@ -44,7 +44,8 @@ type famState struct {
 	probed    bool // Run returned with at least one sample usable for the report
 	bindErr   error
 
-	worker *worker // set at the summary
+	worker    atomic.Pointer[worker] // published by the orchestrator at summary or go
+	probeDone chan struct{}          // closed after the prober publishes its result
 }
 
 // table is the family's observation table, once probing produced one.
@@ -85,9 +86,8 @@ func (h sockHandle) WriteTo(b []byte, to netip.AddrPort) error {
 // probe_timeout_ms + probeSlack and writes probe_report — or, when no family
 // produced a usable result, punch_result{ok:false}. A warm session
 // (ProbeSpec.Warm) writes an early report as soon as the primary socket of
-// every probed family has an answer, and ends probing when the summary
-// arrives: the server planned on the early report, and the final report
-// then carries what probing measured until then.
+// one probed family has an answer. Once the summary arrives, unacknowledged
+// families finish probing in parallel with punching and send the final report.
 func (rt *runtime) probePhase() error {
 	ctx := rt.g.Context()
 	var fams []*famState
@@ -109,7 +109,7 @@ func (rt *runtime) probePhase() error {
 	}
 	var bound []*famState
 	for _, fs := range fams {
-		if rt.bindProbeSockets(ctx, fs) {
+		if rt.bindProbePrimary(ctx, fs) {
 			bound = append(bound, fs)
 		}
 	}
@@ -125,10 +125,13 @@ func (rt *runtime) probePhase() error {
 	if err != nil {
 		return fail(protocol.ReasonLocalPortBindFailed, "local_port", err)
 	}
-	pctx, pcancel := context.WithCancel(ctx)
-	defer pcancel()
+	for _, fs := range bound {
+		rt.bindSiblings(ctx, fs)
+	}
+	rt.probes = life.New(ctx)
+	pctx, pcancel := context.WithCancel(rt.probes.Context())
 	probeEnd := rt.clk.AfterFunc(time.Duration(rt.timeouts.ProbeTimeoutMs)*time.Millisecond+probeSlack, pcancel)
-	defer probeEnd.Stop()
+	var afterSummary atomic.Bool
 	var live, acked atomic.Int32
 	done := make(chan struct{})
 	wake := make(chan struct{}, 1)
@@ -141,20 +144,16 @@ func (rt *runtime) probePhase() error {
 	live.Store(int32(len(bound)))
 	exited := func() {
 		if live.Add(-1) == 0 {
+			probeEnd.Stop()
+			pcancel()
 			close(done)
 			notify()
 		}
 	}
 	warm := rt.start.Probe.Warm
-	var onFirstAck func()
 	if warm {
 		rt.ctl.warmWake(wake)
 		defer rt.ctl.warmWake(nil)
-		onFirstAck = func() {
-			if acked.Add(1) == int32(len(bound)) {
-				notify()
-			}
-		}
 	}
 	for _, fs := range bound {
 		// A shared socket gets no mapping: one session's release would
@@ -162,37 +161,78 @@ func (rt *runtime) probePhase() error {
 		if _, shared := fs.primary.conn.(*sharedConn); !shared && len(rt.portMapMethods()) > 0 {
 			fs.mapping = rt.startPortMap(fs.primary, rt.policy.PortMapping)
 		}
+		var onFirstAck func()
+		if warm {
+			onFirstAck = func() {
+				acked.Or(1 << fs.fam.Index())
+				if afterSummary.Load() {
+					fs.prober.Load().Stop()
+				}
+				notify()
+			}
+		}
 		pr := rt.newProber(fs, onFirstAck)
 		fs.prober.Store(pr)
-		if !rt.g.Go("probe:"+string(fs.fam), func(context.Context) {
+		fs.probeDone = make(chan struct{})
+		if !rt.probes.Go("probe:"+string(fs.fam), func(context.Context) {
 			defer exited()
+			defer close(fs.probeDone)
 			res := pr.Run(pctx)
 			fs.mu.Lock()
 			fs.result = res
 			fs.probed = res.Traits.Samples > 0
 			fs.mu.Unlock()
 		}) {
+			close(fs.probeDone)
 			exited()
 		}
 	}
 	// The probers return at the latest when probeEnd cancels their ctx.
 	// Meanwhile the control link is watched: a failure, an abort or a fault
 	// ends the session now rather than after probing.
-	reported, stopped := false, false
+	var reported int32
 	for live.Load() > 0 {
-		if warm && !reported && acked.Load() == int32(len(bound)) {
-			if err := rt.writeReport(bound, unprobed, true); err != nil {
+		if ready := acked.Load(); ready != reported && !rt.ctl.summarySeen() {
+			var readyFamilies []*famState
+			for _, fs := range bound {
+				if ready&(1<<fs.fam.Index()) != 0 {
+					readyFamilies = append(readyFamilies, fs)
+				}
+			}
+			if err := rt.writeReport(readyFamilies, unprobed, true); err != nil {
 				pcancel()
 				<-done
 				return err
 			}
-			reported = true
+			reported = ready
 		}
-		if reported && !stopped && rt.ctl.summarySeen() {
+		if reported != 0 && rt.ctl.summarySeen() {
+			afterSummary.Store(true)
+			// Only the probers supplying evidence for the first round must
+			// release their sockets before prepare starts hairpin or firing.
+			pending := false
 			for _, fs := range bound {
-				fs.prober.Load().Stop()
+				if acked.Load()&(1<<fs.fam.Index()) != 0 {
+					fs.prober.Load().Stop()
+					<-fs.probeDone
+				} else {
+					pending = true
+				}
 			}
-			stopped = true
+			if !pending || live.Load() == 0 {
+				<-done
+				break
+			}
+			rt.timing.probe = rt.clk.Now().Sub(rt.startAt)
+			rt.probes.Go("probe:final-report", func(ctx context.Context) {
+				<-done
+				if ctx.Err() == nil {
+					if err := rt.writeReport(bound, unprobed, false); err != nil {
+						rt.ctl.fault(classify(rt.callerCtx, err))
+					}
+				}
+			})
+			return nil
 		}
 		if _, _, early := waitControl(ctx, rt.ctl, wake, nil, nil); early != nil {
 			pcancel()
@@ -200,6 +240,7 @@ func (rt *runtime) probePhase() error {
 			return early
 		}
 	}
+	rt.timing.probe = rt.clk.Now().Sub(rt.startAt)
 	return rt.writeReport(bound, unprobed, false)
 }
 
@@ -232,17 +273,18 @@ func (rt *runtime) bindUnobserved(ctx context.Context) ([]*famState, error) {
 	return out, nil
 }
 
-// bindProbeSockets binds the primary socket of fs (on Options.LocalAddr or
-// the preferred interface when they name this family) and up to two sibling
-// sockets on the host's other LAN addresses of the family — never on an
-// overlay address, whose route to the observers is the tunnel's.
-func (rt *runtime) bindProbeSockets(ctx context.Context, fs *famState) bool {
+// bindProbePrimary reserves the family primary before siblings consume socket capacity.
+func (rt *runtime) bindProbePrimary(ctx context.Context, fs *famState) bool {
 	s, err := rt.socks.openPrimary(ctx, fs.fam, rt.preferredAddr(fs.fam))
 	if err != nil {
 		fs.bindErr = err
 		return false
 	}
 	fs.primary = s
+	return true
+}
+
+func (rt *runtime) bindSiblings(ctx context.Context, fs *famState) {
 	want := min(int(rt.start.Probe.Siblings), protocol.MaxSiblings)
 	idx := nat.IndexSibling
 	for _, h := range rt.hosts {
@@ -250,7 +292,7 @@ func (rt *runtime) bindProbeSockets(ctx context.Context, fs *famState) bool {
 			break
 		}
 		a := h.addr
-		if !h.lanAddr() || !fs.fam.Matches(a) || netaddr.Unusable(a) || a.IsLinkLocalUnicast() || a == s.local.Addr() {
+		if !h.lanAddr() || !fs.fam.Matches(a) || netaddr.Unusable(a) || a.IsLinkLocalUnicast() || a == fs.primary.local.Addr() {
 			continue
 		}
 		sib, err := rt.socks.open(ctx, fs.fam, netip.AddrPortFrom(a, 0), PurposeSibling, idx, primaryRecvBuffer)
@@ -260,7 +302,6 @@ func (rt *runtime) bindProbeSockets(ctx context.Context, fs *famState) bool {
 		fs.siblings = append(fs.siblings, sib)
 		idx++
 	}
-	return true
 }
 
 // preferredAddr is the bind address of a family's primary socket.
@@ -394,10 +435,9 @@ func (rt *runtime) writeReport(bound, unprobed []*famState, early bool) error {
 	if err := sendElapsed(rt.ctl, rep, rt.startAt, func(r *protocol.ProbeReport, ms uint32) { r.ElapsedMs = ms }); err != nil {
 		return rt.ctl.sendFailure("probe_report", err)
 	}
-	if !early {
-		rt.timing.probe = rt.clk.Now().Sub(rt.startAt)
+	if rt.phases.current() == protocol.PhaseProbing {
+		rt.phases.advance(protocol.PhaseReported, "probe_reported", rt.clk.Now())
 	}
-	rt.phases.advance(protocol.PhaseReported, "probe_reported", rt.clk.Now())
 	return nil
 }
 

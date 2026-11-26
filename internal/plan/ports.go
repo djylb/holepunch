@@ -1,6 +1,10 @@
 package plan
 
-import "github.com/djylb/holepunch/internal/netaddr"
+import (
+	"slices"
+
+	"github.com/djylb/holepunch/internal/netaddr"
+)
 
 // Port filtering shared by every generated stage. The sensitive-UDP list is the
 // one the previous implementation's portspray used, carried over verbatim.
@@ -18,20 +22,16 @@ const portRange = netaddr.PortRange
 // generated stage never targets such a port unless it is exactly an observed
 // peer mapping.
 func SensitivePort(p uint16) bool {
-	switch p {
-	case 0, 53, 67, 68, 69, 111, 123, 135, 137, 138, 139, 161, 162, 389, 427,
-		500, 514, 520, 546, 547, 623, 631, 1434, 1900, 4500, 5353, 5355, 11211:
-		return true
-	default:
-		return false
-	}
+	_, found := slices.BinarySearch(sensitivePorts[:], p)
+	return found
 }
 
-// sensitiveUserPorts returns the entries of the avoid-list at or above
-// minUserPort, the only ones a generated range can contain (SensitivePort is
-// the definition; a test keeps the two in step).
-func sensitiveUserPorts() [6]uint16 {
-	return [6]uint16{1434, 1900, 4500, 5353, 5355, 11211}
+var sensitivePorts = [...]uint16{0, 53, 67, 68, 69, 111, 123, 135, 137, 138, 139, 161, 162, 389, 427,
+	500, 514, 520, 546, 547, 623, 631, 1434, 1900, 4500, 5353, 5355, 11211}
+
+func sensitiveUserPorts() []uint16 {
+	start, _ := slices.BinarySearch(sensitivePorts[:], uint16(minUserPort))
+	return sensitivePorts[start:]
 }
 
 // avoidPort reports whether a generated stage must skip p. allow is the set of

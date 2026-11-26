@@ -59,21 +59,16 @@ func (w *worker) admit(rt *runtime, ap netip.AddrPort, kind protocol.StageKind) 
 		return ap.Port() != 0 && w.admitIP(rt, ap.Addr()), 0
 	}
 	a := ap.Addr()
-	if !w.fam.UsableTarget(ap) || rt.isLocal(a) && !w.sameHost(rt, ap) {
+	if rt.isLocal(a) && !w.sameHost(rt, ap) {
 		return false, 0
 	}
-	if (ap.Port() < 1024 || plan.SensitivePort(ap.Port())) && !w.endpoints[ap] && !w.isRemapped(ap) {
-		return false, 0
-	}
-	switch {
-	case w.verifiedIP(a):
-		return true, 0
-	case w.lan[a] || w.overlay[a]:
-		return true, protocol.LANRepeats
-	case w.unverified && w.reported[a]:
-		return true, protocol.UnverifiedRepeats
-	}
-	return false, 0
+	limit, rule := plan.DirectTarget(w.fam, ap, plan.TargetFacts{
+		KnownEndpoint: w.endpoints[ap] || w.isRemapped(ap),
+		Verified:      w.verifiedIP(a),
+		LAN:           w.lan[a], Overlay: w.overlay[a],
+		Reported: w.unverified && w.reported[a],
+	})
+	return rule == "", limit
 }
 
 // admitIP is the admission of an IP the side sprays ports of — a predict,
@@ -81,7 +76,8 @@ func (w *worker) admit(rt *runtime, ap netip.AddrPort, kind protocol.StageKind) 
 // IP of the peer that is not private and not one of this host's.
 func (w *worker) admitIP(rt *runtime, a netip.Addr) bool {
 	a = a.Unmap().WithZone("")
-	return w.fam.Matches(a) && !netaddr.Unusable(a) && !rt.isLocal(a) && w.verifiedIP(a) && !netaddr.Private(a)
+	ok, _ := plan.PortSearchTarget(w.fam, a, w.verifiedIP(a))
+	return ok && !rt.isLocal(a)
 }
 
 // stageAdmission is what admission leaves of one stage of a side.

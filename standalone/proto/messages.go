@@ -28,9 +28,10 @@ type Registered struct {
 
 // Open asks for a session with a registered host (client → server).
 type Open struct {
-	HostID    string `json:"host_id"`
-	DialerID  string `json:"dialer_id,omitempty"` // optional, self-declared; shown to the host
-	AuthToken string `json:"auth_token,omitempty"`
+	Background bool   `json:"background,omitempty"` // offered session mode, subject to both clients accepting it
+	HostID     string `json:"host_id"`
+	DialerID   string `json:"dialer_id,omitempty"` // optional, self-declared; shown to the host
+	AuthToken  string `json:"auth_token,omitempty"`
 	// Metadata is passed to SessionInfo.DialerMetadata on both sides.
 	Metadata map[string]string `json:"metadata,omitempty"`
 }
@@ -76,13 +77,23 @@ type Incoming struct {
 // Heartbeat keeps a registration link alive (both ways).
 type Heartbeat struct{}
 
-// Transport reports, on the host's registration link, whether the upper-layer
-// transport of a session came up on the punched path (client → server). It
-// is telemetry only: the server is no longer part of the session.
+// TransportState distinguishes authentication from evidence that the
+// application exchanged a request and a matching response.
+type TransportState string
+
+// Transport evidence reported by the host.
+const (
+	TransportFailed        TransportState = "failed"        // transport setup failed
+	TransportAuthenticated TransportState = "authenticated" // peer authentication succeeded
+	TransportConfirmed     TransportState = "confirmed"     // authenticated application round trip succeeded
+	TransportDiagnostic    TransportState = "diagnostic"    // a measurement, such as a UDP echo count
+)
+
+// Transport reports the host's transport evidence on the registration link.
 type Transport struct {
-	SessionID string `json:"session_id"`
-	OK        bool   `json:"ok"`
-	Detail    string `json:"detail,omitempty"`
+	SessionID string         `json:"session_id"`
+	State     TransportState `json:"state"`
+	Detail    string         `json:"detail,omitempty"`
 }
 
 // Type returns TypeRegister.
@@ -167,6 +178,11 @@ func (m *Incoming) validate() error {
 func (*Heartbeat) validate() error { return nil }
 
 func (m *Transport) validate() error {
+	switch m.State {
+	case TransportFailed, TransportAuthenticated, TransportConfirmed, TransportDiagnostic:
+	default:
+		return invalid("transport.state", "unknown state")
+	}
 	return firstError(
 		checkSessionID("transport.session_id", m.SessionID),
 		checkText("transport.detail", m.Detail),

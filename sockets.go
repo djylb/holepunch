@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"os"
@@ -67,13 +68,6 @@ type udpSock struct {
 	id       uint8 // header sock value: family<<7 | index
 	detached bool  // guarded by the turn
 	noLowTTL atomic.Bool
-
-	// The flow opener (opener.go): the session's, nil when it is off; the
-	// remotes this socket opened and the buffer of an opener being written,
-	// both guarded by the turn.
-	op     *opener
-	opened map[netip.AddrPort]struct{}
-	obuf   []byte
 
 	stopping atomic.Bool   // set by stopRead: a read timeout now ends the loop
 	readDone chan struct{} // closed when the read loop returns
@@ -153,10 +147,8 @@ func (s *udpSock) acquire(ctx context.Context) error {
 
 func (s *udpSock) releaseTurn() { <-s.turn }
 
-// write sends pkt to `to` with hops (0: normal TTL) under the write turn,
-// as an opener when it is the first datagram of the flow (opener.go).
-// wrapped reports that it left as one.
-func (s *udpSock) write(ctx context.Context, pkt []byte, to netip.AddrPort, hops int) (wrapped bool, err error) {
+// write sends pkt to `to` with hops (0: normal TTL) under the write turn.
+func (s *udpSock) write(ctx context.Context, pkt []byte, to netip.AddrPort, hops int) (attempted bool, err error) {
 	if err := s.acquire(ctx); err != nil {
 		return false, err
 	}
@@ -172,7 +164,6 @@ func (s *udpSock) write(ctx context.Context, pkt []byte, to netip.AddrPort, hops
 			if hops > 0 {
 				s.noLowTTL.Store(true)
 			}
-			hops = s.curHop
 		} else {
 			s.curHop = hops
 		}
@@ -180,19 +171,22 @@ func (s *udpSock) write(ctx context.Context, pkt []byte, to netip.AddrPort, hops
 	if err := s.conn.SetWriteDeadline(time.Now().Add(writeDeadline)); err != nil {
 		return false, err
 	}
-	out, wrapped := s.form(pkt, to)
+	if err := context.Cause(ctx); err != nil {
+		return false, err
+	}
 	w, ok := s.conn.(interface {
 		WriteToUDPAddrPort([]byte, netip.AddrPort) (int, error)
 	})
+	var n int
 	if ok {
-		_, err = w.WriteToUDPAddrPort(out, to)
+		n, err = w.WriteToUDPAddrPort(pkt, to)
 	} else {
-		_, err = s.conn.WriteTo(out, netaddr.UDPAddr(to))
+		n, err = s.conn.WriteTo(pkt, netaddr.UDPAddr(to))
 	}
-	if err == nil && hops == 0 {
-		s.noteOpened(to)
+	if err == nil && n != len(pkt) {
+		err = io.ErrShortWrite
 	}
-	return wrapped, err
+	return true, err
 }
 
 // detach marks the socket handed over (finish step 1): it waits for a write
@@ -219,18 +213,33 @@ func (s *udpSock) stopRead() {
 	_ = s.conn.SetReadDeadline(aLongTimeAgo)
 }
 
-// read reads one datagram with its canonical source.
-func (s *udpSock) read(buf []byte) (int, netip.AddrPort, error) {
-	r, ok := s.conn.(interface {
-		ReadFromUDPAddrPort([]byte) (int, netip.AddrPort, error)
-	})
-	if ok {
-		n, from, err := r.ReadFromUDPAddrPort(buf)
-		return n, netaddr.Canon(from), err
+// readDatagram reads a bounded datagram and its canonical source address.
+func readDatagram(pc net.PacketConn, buf []byte) (int, netip.AddrPort, error) {
+	var n int
+	var from netip.AddrPort
+	var err error
+	if r, ok := pc.(addrPortReader); ok {
+		n, from, err = r.ReadFromUDPAddrPort(buf)
+		from = netaddr.Canon(from)
+	} else {
+		var addr net.Addr
+		n, addr, err = pc.ReadFrom(buf)
+		from, _ = netaddr.FromNetAddr(addr)
 	}
-	n, a, err := s.conn.ReadFrom(buf)
-	from, _ := netaddr.FromNetAddr(a)
+	if n < 0 || n > len(buf) {
+		return 0, from, io.ErrUnexpectedEOF
+	}
 	return n, from, err
+}
+
+// receive borrows buf for a dedicated socket. A shared reader already owns
+// the datagram and classified its ciphertext under the physical socket limit.
+func (s *udpSock) receive(buf []byte) receivedDatagram {
+	if shared, ok := s.conn.(*sharedConn); ok {
+		return shared.receive()
+	}
+	n, from, err := readDatagram(s.conn, buf)
+	return receivedDatagram{buf: buf[:n], from: from, err: err}
 }
 
 // readLoop is the socket's only reader (no polling, no AfterFunc).
@@ -247,8 +256,8 @@ func (s *udpSock) readLoop(sink packetSink, cnt *famCounters) {
 	defer close(s.readDone)
 	buf := make([]byte, readBufferSize)
 	for {
-		n, from, err := s.read(buf)
-		if err != nil {
+		d := s.receive(buf)
+		if err := d.err; err != nil {
 			var ne net.Error
 			switch {
 			case errors.As(err, &ne) && ne.Timeout() || errors.Is(err, os.ErrDeadlineExceeded):
@@ -275,7 +284,7 @@ func (s *udpSock) readLoop(sink packetSink, cnt *famCounters) {
 		if faultinject.Point(fiReadloopPacket) != nil {
 			continue
 		}
-		sink.dispatch(s, buf[:n], from)
+		sink.dispatch(s, d.buf[:min(len(d.buf), readBufferSize)], d.from, d.opened)
 	}
 }
 
@@ -286,20 +295,19 @@ func (s *udpSock) preRateAllow(now time.Time) bool { return s.rate.take(now, 0) 
 // packetSink is where a socket's read loop delivers every datagram, every
 // ICMP report and the read error that ends it. The runtime implements it.
 type packetSink interface {
-	dispatch(s *udpSock, pkt []byte, from netip.AddrPort)
+	dispatch(s *udpSock, pkt []byte, from netip.AddrPort, opened *openedPacket)
 	noteICMP(s *udpSock)
 	readFailed(s *udpSock)
 }
 
 // poolDeps are the session's parts the socket pool uses: the session group
 // that owns every socket and runs its read loop, the Network sockets are
-// bound on, the flow opener (nil when off), the per-family counters, the
+// bound on, the per-family counters, the
 // pacer drawing extra ports, the callback panic counter and the read loops'
 // sink.
 type poolDeps struct {
 	g      *life.Group
 	netw   Network
-	opener *opener
 	pace   *pacer
 	cnt    [2]*famCounters // by Family.Index
 	panics *atomic.Int64
@@ -420,7 +428,7 @@ func (p *socketPool) listenPinned(ctx context.Context, fam protocol.Family, ladd
 	if err := faultinject.Point(fiProbeBind); err != nil {
 		return nil, err
 	}
-	c, err := p.pin.shared.join(ctx, p.netw, famNetwork(fam), laddr, codecAccepts(p.pin.codec))
+	c, err := p.pin.shared.join(ctx, p.netw, famNetwork(fam), laddr, sharedDecoder(p.pin.codec))
 	if err != nil {
 		if _, ok := errors.AsType[*PanicError](err); ok {
 			p.panics.Add(1)
@@ -454,7 +462,7 @@ func (p *socketPool) openWith(ctx context.Context, fam protocol.Family, purpose 
 	}
 	s := &udpSock{
 		conn: conn, owner: owner, fam: fam, id: nat.SocketID(fam, index), local: local,
-		turn: make(chan struct{}, 1), readDone: make(chan struct{}), op: p.opener,
+		turn: make(chan struct{}, 1), readDone: make(chan struct{}),
 		rate: newBucket(preRatePerSec, preRateBurst),
 	}
 	s.hop = newHopCtl(conn, p.panics)
@@ -631,6 +639,53 @@ func (p *socketPool) pacedSocket(ctx context.Context, primary *udpSock, purpose 
 		return nil, err
 	}
 	return p.openExtra(ctx, primary, idx, purpose)
+}
+
+// fitRound budgets both families before opening more sockets. Every new
+// bind consumes one free slot and one family index. Ordinary round sockets
+// can reuse extras, while fresh and paced binds always need new slots.
+func (p *socketPool) fitRound(rp *protocol.RoundPlan) (limits [2]protocol.SocketLimit) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	free := max(0, p.limit-len(p.all))
+	for i := range rp.Sides {
+		side := &rp.Sides[i]
+		f := side.Family.Index()
+		indexes := max(0, int(nat.IndexLastExtra)+1-int(p.nextIndex[f]))
+		left := min(free, indexes)
+		reuse := 1
+		if side.OpenPerSec == 0 {
+			reuse += len(p.extras[f])
+		}
+		want := int(side.Sockets)
+		side.Sockets = uint16(min(want, reuse+left))
+		need := max(want-reuse, 0) + side.FreshSockets()
+		if need > indexes {
+			limits[f] |= protocol.SocketLimitIndex
+		}
+		if need > free {
+			limits[f] |= protocol.SocketLimitBudget
+		}
+		newBinds := max(int(side.Sockets)-reuse, 0)
+		for j, stage := range side.Stages {
+			if stage.Kind != protocol.StageFresh {
+				continue
+			}
+			count := min(int(stage.Count), left-newBinds)
+			newBinds += count
+			if count == int(stage.Count) {
+				break
+			}
+			if count == 0 {
+				side.Stages = slices.Delete(side.Stages, j, j+1)
+			} else {
+				side.Stages[j].Count = uint16(count)
+			}
+			break
+		}
+		free -= newBinds
+	}
+	return limits
 }
 
 // takeIndex takes the next round-socket index of family fam; errNoSockets

@@ -21,7 +21,6 @@ import (
 	"github.com/djylb/holepunch/standalone/internal/life"
 	"github.com/djylb/holepunch/standalone/internal/tlsid"
 	"github.com/djylb/holepunch/standalone/server"
-	"github.com/djylb/holepunch/stun"
 )
 
 func main() {
@@ -74,7 +73,7 @@ func parse(args []string) (options, error) {
 	var stunFlag cli.StringList
 	fs.Var(&stunFlag, "stun", "HOST:PORT or IP:PORT of a public STUN server the clients also ask, a second view of their mapping; repeatable; "+
 		"the clients ask up to 8 of each address family at once, and a slow or blocked one costs them nothing; "+
-		"none turns STUN off (default: a built-in list of servers on several continents, mainland China included)")
+		"disabled by default")
 	fs.IntVar(&o.probePort, "probe-port", 3478, "first UDP port of the natprobe observers")
 	fs.IntVar(&o.probePorts, "probe-ports", 3, "UDP ports per observer group (2..8)")
 	fs.BoolVar(&o.noExtraReply, "no-extra-reply", false, "do not send natprobe's extra replies")
@@ -95,7 +94,6 @@ func parse(args []string) (options, error) {
 	}
 	switch {
 	case len(stunFlag) == 0:
-		o.stun = stun.DefaultServers()
 	case len(stunFlag) == 1 && stunFlag[0] == stunOff:
 	default:
 		for _, v := range stunFlag {
@@ -166,7 +164,7 @@ func run(args []string) error {
 		Broker: b, TLS: tlsCfg, AuthToken: o.token, Logger: log,
 		Heartbeat: o.heartbeat, HandshakeTimeout: o.handshakeWait,
 		OnTransport: func(r server.TransportReport) {
-			log.Info("transport", "host", r.HostID, "session", r.SessionID, "ok", r.OK, "detail", r.Detail)
+			log.Info("transport", "host", r.HostID, "session", r.SessionID, "state", r.State, "detail", r.Detail)
 		},
 	})
 	if err != nil {

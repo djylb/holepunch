@@ -165,3 +165,6 @@ func PortDelta(a, b uint16) int {
 	}
 	return d
 }
+
+// MaxUDPPayload accommodates the full 16-bit UDP length on either IP family.
+const MaxUDPPayload = 1<<16 - 1

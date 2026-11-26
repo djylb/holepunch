@@ -18,7 +18,7 @@ import (
 
 const (
 	// Version is the protocol version carried in every frame header.
-	Version = 1
+	Version = 2
 	// HeaderSize is the size of a frame header: version, type and the
 	// big-endian uint16 payload length.
 	HeaderSize = 4

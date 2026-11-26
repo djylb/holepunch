@@ -22,6 +22,11 @@ func TestFamilyNoContact(t *testing.T) {
 	if familyNoContact([2]*protocol.RoundResult{quiet(), nil}, protocol.FamilyUDP4) {
 		t.Fatal("a missing result")
 	}
+	partial := quiet()
+	partial.Families = partial.Families[:1]
+	if familyNoContact([2]*protocol.RoundResult{quiet(), partial}, protocol.FamilyUDP6) {
+		t.Fatal("a family missing from one report counted as silent")
+	}
 	seen := quiet()
 	seen.Families[1].SeenFrom = []netip.AddrPort{netip.MustParseAddrPort("[2001:db8::1]:4000")}
 	if familyNoContact([2]*protocol.RoundResult{quiet(), seen}, protocol.FamilyUDP6) ||

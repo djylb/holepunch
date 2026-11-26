@@ -38,7 +38,9 @@ func TestWatch(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		watch(ctx, time.Millisecond, list, func(a []Addr) { got <- a })
+		if err := watch(ctx, time.Millisecond, list, noGateway, func(a []Addr) { got <- a }); err != nil {
+			t.Error(err)
+		}
 	}()
 	select {
 	case a := <-got:
@@ -53,5 +55,54 @@ func TestWatch(t *testing.T) {
 	<-done
 	if len(got) != 0 {
 		t.Fatalf("reported again: %v", <-got)
+	}
+}
+
+func TestWatchAfterPanic(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	n := 0
+	reports := 0
+	err := watch(ctx, time.Millisecond, func() ([]Addr, error) {
+		n++
+		if n%2 == 1 {
+			return nil, nil
+		}
+		return []Addr{{Prefix: netip.PrefixFrom(netip.IPv4Unspecified().Next(), 32), Interface: "test", Up: true, Kind: LAN}}, nil
+	}, noGateway, func([]Addr) {
+		reports++
+		if reports == 1 {
+			panic("notification failed")
+		}
+		cancel()
+	})
+	if err == nil {
+		t.Fatal("missing notification error")
+	}
+	if reports != 2 {
+		t.Fatalf("got %d notifications", reports)
+	}
+}
+
+func noGateway() (netip.Addr, error) { return netip.Addr{}, ErrNoDefaultRoute }
+
+func TestWatchGatewayChange(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	gw := netip.IPv4Unspecified().Next()
+	reads, notifications := 0, 0
+	err := watch(ctx, time.Millisecond, func() ([]Addr, error) { return nil, nil }, func() (netip.Addr, error) {
+		reads++
+		switch reads {
+		case 1, 3:
+			return gw, nil
+		case 2:
+			return netip.Addr{}, errors.New("transient failure")
+		default:
+			return gw.Next(), nil
+		}
+	}, func([]Addr) { notifications++; cancel() })
+	if err != nil || notifications != 1 || reads != 4 {
+		t.Fatalf("reads %d, notifications %d, error %v", reads, notifications, err)
 	}
 }

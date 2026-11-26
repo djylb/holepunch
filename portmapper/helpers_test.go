@@ -132,7 +132,7 @@ func newTestMapper(t testing.TB, cfg Config, env testEnv) *testMapper {
 	}
 	m := New(cfg)
 	if cfg.Gateway == nil {
-		m.discover = func(context.Context) (netip.Addr, error) { return loopback, nil }
+		m.discover = func(context.Context, netip.Addr) (netip.Addr, error) { return loopback, nil }
 	}
 	if env.clk != nil {
 		m.clk = env.clk

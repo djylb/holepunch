@@ -263,6 +263,7 @@ func (rt *runtime) gapDeadline(now, handshakeDeadline time.Time) time.Time {
 func abortFailure(ab protocol.Abort) *failure {
 	f := fail(msgframe.AbortReason(ab.By, ab.Reason), trunc.String(ab.Detail, protocol.MaxDetail), nil)
 	f.abortedBy = ab.By
+	f.advice, f.pairClass = ab.Advice, ab.PairClass
 	f.retryAfter = time.Duration(ab.RetryAfterMs) * time.Millisecond
 	return f
 }
@@ -280,6 +281,7 @@ func (rt *runtime) punchAbortFailure(ab protocol.Abort) *failure {
 	}
 	local := rt.attribute()
 	local.abortedBy, local.retryAfter = f.abortedBy, f.retryAfter
+	local.advice, local.pairClass = f.advice, f.pairClass
 	return local
 }
 
@@ -292,11 +294,23 @@ func (rt *runtime) punchAbortFailure(ab protocol.Abort) *failure {
 // read.
 func (rt *runtime) startRound(g stamped[protocol.PunchGo], pending carried) *roundRun {
 	gm := g.msg
+	if a := gm.AddFamily; a != nil {
+		fs := rt.fam(a.Self.Family)
+		fs.mu.Lock()
+		probed := fs.probed
+		fs.mu.Unlock()
+		if fs.primary != nil && probed && fs.worker.Load() == nil {
+			rt.installWorker(fs, &protocol.ProbeSummary{
+				Self: protocol.PeerView{Families: []protocol.FamilyView{a.Self}},
+				Peer: protocol.PeerView{Families: []protocol.FamilyView{a.Peer}},
+			})
+		}
+	}
 	goPlan := gm.Plan
 	if gm.Round == 1 && goPlan == nil {
 		goPlan = &rt.summary.Plan.Round1
 	}
-	rp, _ := rt.clampRound(*goPlan)
+	rp, _, socketLimits := rt.clampRound(*goPlan)
 	delay := min(time.Duration(gm.DelayMs)*time.Millisecond, maxGoDelay)
 	if rt.abl.NoRTTAlign {
 		delay = 0
@@ -312,11 +326,11 @@ func (rt *runtime) startRound(g stamped[protocol.PunchGo], pending carried) *rou
 	ceil := newRoundCeiling(limits, rp.Sides)
 	rt.sender.startRound(rt.clk.Now(), int(limits.MaxDistinctPorts))
 	for _, side := range rp.Sides {
-		w := rt.fam(side.Family).worker
+		w := rt.fam(side.Family).worker.Load()
 		if w == nil {
 			continue
 		}
-		fr := &familyRound{rt: rt, run: run, w: w, side: side, inject: make(chan []extraTarget, 16)}
+		fr := &familyRound{rt: rt, run: run, w: w, side: side, socketLimit: socketLimits[side.Family.Index()], inject: make(chan []extraTarget, 16)}
 		fr.meter = newRoundMeter(side.Family, rp.Round, side, ceil)
 		fr.socks, fr.bindFailed = rt.socks.roundSockets(rt.g.Context(), w.primary, side.SocketsBeforeFiring(), roundPurpose(side))
 		if side.OpenPerSec > 0 {
@@ -356,10 +370,20 @@ func (rt *runtime) startRound(g stamped[protocol.PunchGo], pending carried) *rou
 
 // clampRound is the round plan p as this side runs it: normalized and
 // clamped to the session budget. changed reports that either altered it.
-func (rt *runtime) clampRound(p protocol.RoundPlan) (rp protocol.RoundPlan, changed bool) {
-	rp, normalized := p.Normalize()
-	rp, tightened := rp.ClampTo(rt.sessBudget)
-	return rp, normalized || tightened
+func (rt *runtime) clampRound(p protocol.RoundPlan) (rp protocol.RoundPlan, changed bool, limits [2]protocol.SocketLimit) {
+	norm, normalized := p.Normalize()
+	rp, tightened := norm.ClampTo(rt.sessBudget)
+	limits = rt.socks.fitRound(&rp)
+	for i, side := range norm.Sides {
+		fi := side.Family.Index()
+		if side.Sockets < p.Sides[i].Sockets || side.FreshSockets() < p.Sides[i].FreshSockets() {
+			limits[fi] |= protocol.SocketLimitClass
+		}
+		if maxSockets := int(rt.sessBudget.MaxSockets); maxSockets > 0 && int(side.Sockets)+side.FreshSockets() > maxSockets {
+			limits[fi] |= protocol.SocketLimitBudget
+		}
+	}
+	return rp, normalized || tightened || limits != [2]protocol.SocketLimit{}, limits
 }
 
 func hasStage(side protocol.FamilySide, k protocol.StageKind) bool {
@@ -435,8 +459,13 @@ func (rt *runtime) outcomes(run *roundRun) []protocol.FamilyOutcome {
 	for _, fr := range run.fams {
 		ms := rt.sender.meterStats(fr.meter)
 		rs := rt.punch.roundEvidence(fr.w.fam)
+		var first uint32
+		if !ms.firstWrite.IsZero() {
+			first = uint32(max(ms.firstWrite.Sub(run.goAt).Milliseconds(), 0))
+		}
 		out = append(out, protocol.FamilyOutcome{
-			Family: fr.w.fam, Hit: rs.hit, SeenFrom: rs.seenFrom,
+			SocketLimit: fr.socketLimit, DistinctTargets: uint16(ms.distinctTargets), NewDestinations: uint16(ms.newDestinations), Reserved: uint32(ms.reserved), Attempted: uint32(ms.attempted), FirstWriteMs: first,
+			SocketsUsed: uint16(len(fr.socks) + int(fr.lateOpened.Load())), Family: fr.w.fam, Hit: rs.hit, SeenFrom: rs.seenFrom,
 			PeerSeenUs: rs.peerSeenUs, Sent: uint32(ms.sent), Recv: uint32(rs.recv),
 			DistinctPorts: uint16(min(ms.distinctPorts, 0xFFFF)), ICMPUnreach: uint16(min(rs.icmp, 0xFFFF)),
 			BindFailed: uint16(min(fr.bindFailed+int(fr.lateFailed.Load()), 0xFFFF)), BudgetHit: ms.budgetHit, Drift: rs.drift,

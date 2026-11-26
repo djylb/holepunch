@@ -16,6 +16,7 @@ import (
 // Error is the failure of Punch. Reason is one of the 26
 // protocol.Reason values; match the error with errors.As and compare Reason.
 type Error struct {
+	PairClass  string // coordinator classification, when available
 	Reason     protocol.Reason
 	Phase      Phase
 	Round      int           // the round the session was in; 0 before punching
@@ -63,6 +64,8 @@ type PanicError = life.PanicError
 // failure is the structured cause the runtime fails its groups with; the
 // final *Error is built from it.
 type failure struct {
+	advice     protocol.Advice
+	pairClass  string
 	reason     protocol.Reason
 	detail     string
 	abortedBy  protocol.Role

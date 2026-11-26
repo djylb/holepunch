@@ -33,9 +33,15 @@ type gateRig struct {
 
 func newGateRig(t *testing.T, b protocol.Budget, side protocol.FamilySide, classPorts int) *gateRig {
 	t.Helper()
+	return gateRigWithOptions(t, b, side, classPorts, Options{})
+}
+
+func gateRigWithOptions(t *testing.T, b protocol.Budget, side protocol.FamilySide, classPorts int, opts Options) *gateRig {
+	t.Helper()
 	fc := fakeClock(t)
 	n, h := simHost(t)
-	rt := newTestRuntime(t, fc, h)
+	opts.Clock, opts.Network = fc, h
+	rt := testRuntimeWithOptions(t, opts)
 	s := openPrimary(t, rt)
 	rt.sender.setBudget(b)
 	side.Family = protocol.FamilyUDP4
@@ -472,16 +478,17 @@ func TestGateCanceledWriteNotCounted(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancelCause(context.Background())
+	to := netip.MustParseAddrPort(silentPeer)
 	done := make(chan error, 1)
 	go func() {
 		h := udpwire.Header{Type: udpwire.TPunch, Round: 1}
-		done <- g.rt.sender.Send(ctx, g.sock, netip.MustParseAddrPort("198.51.100.1:5000"), &h, nil,
+		done <- g.rt.sender.Send(ctx, g.sock, to, &h, nil,
 			sendOpt{class: classInitiate, stage: txDirect, round: g.m, quota: quotaPlan})
 	}()
 	testkit.WaitFor(t, "the send to pass the gate", func() bool {
 		g.rt.sender.mu.Lock()
 		defer g.rt.sender.mu.Unlock()
-		return g.m.sent == 1
+		return g.m.reserved == 1
 	})
 	cause := errors.New("session over")
 	cancel(cause)
@@ -489,6 +496,9 @@ func TestGateCanceledWriteNotCounted(t *testing.T) {
 		t.Fatalf("send: %v", err)
 	}
 	g.sock.releaseTurn()
+	if g.m.attempted != 0 || g.m.sent != 0 || len(g.rt.sender.sentPorts(to.Addr())) != 0 {
+		t.Fatal("canceled reservation counted as a write")
+	}
 	if got := g.rt.fam(protocol.FamilyUDP4).cnt.drops[dropSendErr].Load(); got != 0 {
 		t.Fatalf("send_err %d", got)
 	}

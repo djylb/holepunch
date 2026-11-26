@@ -1,6 +1,7 @@
 package e2e
 
 import (
+	"slices"
 	"time"
 
 	"github.com/djylb/holepunch/protocol"
@@ -109,4 +110,15 @@ func (v linkView) peerTargets() (n int, bySource map[protocol.TargetSource]int) 
 		bySource[a.Source] += k
 	}
 	return n, bySource
+}
+
+// firstContactRound returns the earliest round with authenticated peer traffic.
+func (v linkView) firstContactRound() int {
+	first := 0
+	for _, rr := range v.rounds {
+		if (first == 0 || int(rr.Round) < first) && slices.ContainsFunc(rr.Families, protocol.FamilyOutcome.Contact) {
+			first = int(rr.Round)
+		}
+	}
+	return first
 }

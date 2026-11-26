@@ -1,4 +1,4 @@
-package portmapper
+package hostaddr
 
 import (
 	"syscall"

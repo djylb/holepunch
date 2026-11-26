@@ -1,6 +1,7 @@
 package holepunch
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net"
@@ -61,8 +62,45 @@ const (
 // The zero value is ready to use; a SharedPorts must not be copied after
 // first use. It is safe for concurrent use.
 type SharedPorts struct {
+	stats sharedPortCounters
 	mu    sync.Mutex
 	ports map[shareKey]*portShare
+}
+
+// SharedPortStats counts classification and delivery work across a registry.
+type SharedPortStats struct {
+	Datagrams, ClassifierAttempts, Authenticated, QueueDrops uint64
+	// ClassificationTime sums the time to identify authenticated datagrams.
+	ClassificationTime time.Duration
+	// AttemptHistogram counts datagrams with 0, 1, 2, 3–4 and 5+ trials.
+	AttemptHistogram [5]uint64
+	// ClassificationLimited counts datagrams whose search exhausted its tokens.
+	ClassificationLimited uint64
+	// AuthenticatedReads and DeliveryTime count and time classified datagrams
+	// from the start of classification through the member read (queueing included).
+	AuthenticatedReads uint64
+	DeliveryTime       time.Duration
+}
+
+type sharedPortCounters struct {
+	packets, attempts, authenticated, drops, elapsed atomic.Uint64
+	limited, reads, delivery                         atomic.Uint64
+	histogram                                        [5]atomic.Uint64
+}
+
+// Stats returns cumulative counters for every socket in sp.
+func (sp *SharedPorts) Stats() SharedPortStats {
+	s := &sp.stats
+	st := SharedPortStats{
+		Datagrams: s.packets.Load(), ClassifierAttempts: s.attempts.Load(),
+		Authenticated: s.authenticated.Load(), QueueDrops: s.drops.Load(),
+		ClassificationTime: time.Duration(s.elapsed.Load()), ClassificationLimited: s.limited.Load(),
+		AuthenticatedReads: s.reads.Load(), DeliveryTime: time.Duration(s.delivery.Load()),
+	}
+	for i := range st.AttemptHistogram {
+		st.AttemptHistogram[i] = s.histogram[i].Load()
+	}
+	return st
 }
 
 // shareKey names one shared socket. netw is the sessions' Network, which
@@ -82,14 +120,16 @@ func shareable(netw Network) bool { return reflect.ValueOf(netw).Comparable() }
 // from its creation until its conn is closed (retire), so a session never
 // binds the port while the library still holds it.
 type portShare struct {
-	sp    *SharedPorts
-	key   shareKey
-	conn  net.PacketConn // set by bind on success, before bound closes
-	local net.Addr       // conn's local address, read once by bind
-	g     *life.Group
-	bound chan struct{} // closed when bind is done
-	gone  chan struct{} // closed by retire once the conn is closed and the share forgotten
-	bufs  sync.Pool     // *[readBufferSize]byte
+	sp       *SharedPorts
+	key      shareKey
+	conn     net.PacketConn // set by bind on success, before bound closes
+	local    net.Addr       // conn's local address, read once by bind
+	g        *life.Group
+	bound    chan struct{}                    // closed when bind is done
+	gone     chan struct{}                    // closed by retire once the conn is closed and the share forgotten
+	owners   map[netip.AddrPort]*sharedConn   // guarded by mu
+	writers  map[netip.AddrPort][]*sharedConn // immutable per-source snapshots guarded by mu
+	punching []*sharedConn                    // immutable snapshot guarded by mu
 
 	turn   chan struct{} // the write turn across members: one hop change and write at a time
 	hop    hopCtl
@@ -106,9 +146,9 @@ type portShare struct {
 	readErr  error
 
 	// the reader's own
-	scratch  []*sharedConn // the members a datagram goes to
-	open     []*sharedConn // the members still punching
-	classify bucket        // classification trials, a pre-AEAD limit
+	cursor int // next member to try when a classification burst is exhausted
+
+	classify bucket // classification trials, a pre-AEAD limit
 }
 
 // join returns a member of the shared socket on laddr, binding it through
@@ -117,7 +157,7 @@ type portShare struct {
 // is being bound wait for that bind; when it fails they bind themselves, so
 // each gets its own error. A socket being closed is waited for, then bound
 // anew.
-func (sp *SharedPorts) join(ctx context.Context, netw Network, network string, laddr netip.AddrPort, accept func([]byte) bool) (*sharedConn, error) {
+func (sp *SharedPorts) join(ctx context.Context, netw Network, network string, laddr netip.AddrPort, accept packetDecoder) (*sharedConn, error) {
 	key := shareKey{netw: netw, network: network, laddr: laddr}
 	for {
 		sp.mu.Lock()
@@ -184,7 +224,7 @@ func (sh *portShare) bind(ctx context.Context) error {
 		_ = life.Safe("setreadbuffer", func() { _ = sb.SetReadBuffer(primaryRecvBuffer) })
 	}
 	sh.g = life.New(context.Background())
-	sh.bufs.New = func() any { return new([readBufferSize]byte) }
+	sh.owners = make(map[netip.AddrPort]*sharedConn)
 	sh.turn = make(chan struct{}, 1)
 	sh.readDone = make(chan struct{})
 	sh.dead = make(chan struct{})
@@ -208,22 +248,43 @@ func (sp *SharedPorts) forget(sh *portShare) {
 }
 
 // add makes a new member; nil when the socket is closing.
-func (sh *portShare) add(accept func([]byte) bool) *sharedConn {
-	c := &sharedConn{sh: sh, accept: accept, q: make(chan shareItem, shareQueue),
-		closed: make(chan struct{}), rd: newDeadline()}
+func (sh *portShare) add(accept packetDecoder) *sharedConn {
+	c := &sharedConn{sh: sh, accept: accept, q: make(chan receivedDatagram, shareQueue),
+		closed: make(chan struct{}), rd: newDeadline(), wdWait: newDeadline()}
 	sh.mu.Lock()
 	defer sh.mu.Unlock()
 	if sh.closing {
 		return nil
 	}
 	sh.members = append(slices.Clip(sh.members), c)
+	sh.punching = append(slices.Clip(sh.punching), c)
 	return c
+}
+
+// leavePunching removes c from future reader snapshots with mu held.
+func (sh *portShare) leavePunching(c *sharedConn) {
+	if i := slices.Index(sh.punching, c); i >= 0 {
+		sh.punching = slices.Delete(slices.Clone(sh.punching), i, i+1)
+	}
+	for ap := range c.wrote {
+		old := sh.writers[ap]
+		if len(old) == 1 {
+			delete(sh.writers, ap)
+			continue
+		}
+		sh.writers[ap] = slices.DeleteFunc(slices.Clone(old), func(x *sharedConn) bool { return x == c })
+	}
+	c.wrote = nil
 }
 
 // remove takes c out of the members; the last one retires the socket.
 func (sh *portShare) remove(c *sharedConn) {
 	sh.mu.Lock()
 	sh.members = slices.DeleteFunc(slices.Clone(sh.members), func(x *sharedConn) bool { return x == c })
+	sh.leavePunching(c)
+	for ap := range c.remotes() {
+		delete(sh.owners, ap)
+	}
 	last := len(sh.members) == 0
 	if last {
 		sh.closing = true
@@ -262,11 +323,10 @@ func (sh *portShare) retire(fromReader bool) {
 // it, every member's reads and the socket.
 func (sh *portShare) readLoop() {
 	defer close(sh.readDone)
+	buf := make([]byte, netaddr.MaxUDPPayload)
 	for {
-		b, _ := sh.bufs.Get().(*[readBufferSize]byte)
-		n, from, err := sh.read(b[:])
+		n, from, err := readDatagram(sh.conn, buf)
 		if err != nil {
-			sh.bufs.Put(b)
 			var ne net.Error
 			switch {
 			case errors.As(err, &ne) && ne.Timeout() || errors.Is(err, os.ErrDeadlineExceeded):
@@ -278,14 +338,17 @@ func (sh *portShare) readLoop() {
 			case udpsock.IsTruncated(err):
 				continue
 			}
-			if !errors.Is(err, net.ErrClosed) {
+			if !sh.retired.Load() {
+				sh.mu.Lock()
+				sh.closing = true
+				sh.mu.Unlock()
 				sh.readErr = err
 				close(sh.dead)
 				sh.retire(true)
 			}
 			return
 		}
-		sh.route(b, n, from)
+		sh.route(buf[:n], from)
 	}
 }
 
@@ -300,16 +363,6 @@ type (
 	}
 )
 
-func (sh *portShare) read(buf []byte) (int, netip.AddrPort, error) {
-	if r, ok := sh.conn.(addrPortReader); ok {
-		n, from, err := r.ReadFromUDPAddrPort(buf)
-		return n, netaddr.Canon(from), err
-	}
-	n, a, err := sh.conn.ReadFrom(buf)
-	from, _ := netaddr.FromNetAddr(a)
-	return n, from, err
-}
-
 // route gives the datagram in b to its member or members:
 //
 //  1. among the members still punching, the only one when no member
@@ -322,79 +375,67 @@ func (sh *portShare) read(buf []byte) (int, netip.AddrPort, error) {
 // Anything else is dropped. Only datagrams in holepunch's forms are
 // classified (an upper-layer packet never is), within a pre-AEAD rate
 // limit, so a claimed path costs its datagrams no decryption.
-func (sh *portShare) route(b *[readBufferSize]byte, n int, from netip.AddrPort) {
-	pkt := b[:n]
-	var owner *sharedConn
+func (sh *portShare) route(pkt []byte, from netip.AddrPort) {
+	sh.sp.stats.packets.Add(1)
 	sh.mu.Lock()
-	targets, open := sh.scratch[:0], sh.open[:0]
-	for _, c := range sh.members {
-		if c.claims == nil {
-			open = append(open, c)
-		} else if _, ok := c.claims[from]; ok {
-			owner = c
-		}
-	}
+	open, owner, writers := sh.punching, sh.owners[from], sh.writers[from]
 	sh.mu.Unlock()
-	switch {
-	case len(open) == 1 && owner == nil:
-		targets = append(targets, open[0])
-	case len(open) > 0 && (owner == nil || sh.wroteBy(open, from)) && holepunchForm(pkt) && sh.classify.take(time.Now(), 0):
-		for _, c := range open {
-			if c.accept != nil && c.accept(pkt) {
-				targets = append(targets, c)
-				break
+	var identified time.Time
+	var opened *openedPacket
+	trials := 0
+
+	if len(open) > 0 && (owner == nil || len(writers) > 0) {
+		if inner, d := peerPayload(pkt); d == udpwire.OK {
+			start := time.Now()
+			opened = &openedPacket{err: udpwire.ErrAuth}
+			for range open {
+				i := sh.cursor % len(open)
+				c := open[i]
+				if c.accept == nil {
+					sh.cursor = (i + 1) % len(open)
+					continue
+				}
+				if !sh.classify.take(start, 0) {
+					sh.sp.stats.limited.Add(1)
+					opened.err = udpwire.ErrRate
+					break
+				}
+				trials++
+				sh.cursor = (i + 1) % len(open)
+				opened.err = c.accept(inner, opened)
+				if opened.err == udpwire.OK || opened.err == udpwire.ErrPayload {
+					identified = start
+					sh.sp.stats.authenticated.Add(1)
+					sh.sp.stats.elapsed.Add(uint64(time.Since(start)))
+					owner = c
+					break
+				}
 			}
 		}
 	}
-	if len(targets) == 0 && owner != nil {
-		targets = append(targets, owner)
+	sh.sp.stats.attempts.Add(uint64(trials))
+	bin := min(trials, 4)
+	if trials == 4 {
+		bin = 3
 	}
-	if len(targets) == 0 && len(open) > 0 {
-		sh.mu.Lock()
-		for _, c := range open {
-			if _, ok := c.wrote[from]; ok {
-				targets = append(targets, c)
-			}
-		}
-		sh.mu.Unlock()
-	}
-	sh.scratch, sh.open = targets, open
-	defer clear(sh.open)
-	defer clear(sh.scratch)
-	if len(targets) == 0 {
-		sh.bufs.Put(b)
+	sh.sp.stats.histogram[bin].Add(1)
+	if owner == nil && opened != nil && opened.err == udpwire.ErrRate {
 		return
 	}
-	for _, c := range targets[1:] {
-		cb, _ := sh.bufs.Get().(*[readBufferSize]byte)
-		copy(cb[:n], pkt)
-		c.deliver(shareItem{buf: cb, n: n, from: from})
+	if owner == nil && len(open) == 1 {
+		owner = open[0]
 	}
-	targets[0].deliver(shareItem{buf: b, n: n, from: from})
-}
-
-// wroteBy reports whether a member of open wrote to from: a claimed source
-// is classified only then, so a Session's own traffic costs no decryption
-// and no classification budget.
-func (sh *portShare) wroteBy(open []*sharedConn, from netip.AddrPort) bool {
-	sh.mu.Lock()
-	defer sh.mu.Unlock()
-	for _, c := range open {
-		if _, ok := c.wrote[from]; ok {
-			return true
-		}
+	if owner == nil && len(writers) == 0 {
+		return
 	}
-	return false
-}
-
-// holepunchForm reports whether pkt may be a holepunch datagram: an opener
-// or a sealed packet by its first byte and length.
-func holepunchForm(pkt []byte) bool {
-	if udpwire.Wrapped(pkt) {
-		_, d := udpwire.Unwrap(pkt)
-		return d == udpwire.OK
+	item := receivedDatagram{buf: bytes.Clone(pkt), from: from, identified: identified, opened: opened}
+	if owner != nil {
+		owner.deliver(item)
+		return
 	}
-	return udpwire.Precheck(pkt, udpwire.MinPeerPacket) == udpwire.OK
+	for _, c := range writers {
+		c.deliver(item)
+	}
 }
 
 // report hands an ICMP report on when it can only concern one session: to
@@ -404,19 +445,12 @@ func holepunchForm(pkt []byte) bool {
 func (sh *portShare) report(err error) {
 	var to *sharedConn
 	sh.mu.Lock()
-	for _, c := range sh.members {
-		if c.claims != nil {
-			continue
-		}
-		if to != nil {
-			sh.mu.Unlock()
-			return
-		}
-		to = c
+	if len(sh.punching) == 1 {
+		to = sh.punching[0]
 	}
 	sh.mu.Unlock()
 	if to != nil {
-		to.deliver(shareItem{err: err})
+		to.deliver(receivedDatagram{err: err})
 	}
 }
 
@@ -425,25 +459,18 @@ func (sh *portShare) report(err error) {
 func (sh *portShare) acquire(c *sharedConn) error {
 	select {
 	case sh.turn <- struct{}{}:
-		return nil
-	default:
-	}
-	var expire <-chan time.Time
-	if d := c.writeDeadline(); !d.IsZero() {
-		wait := time.Until(d)
-		if wait <= 0 {
+		if isClosed(c.closed) {
+			<-sh.turn
+			return net.ErrClosed
+		}
+		if isClosed(c.wdWait.wait()) {
+			<-sh.turn
 			return os.ErrDeadlineExceeded
 		}
-		t := time.NewTimer(wait)
-		defer t.Stop()
-		expire = t.C
-	}
-	select {
-	case sh.turn <- struct{}{}:
 		return nil
 	case <-c.closed:
 		return net.ErrClosed
-	case <-expire:
+	case <-c.wdWait.wait():
 		return os.ErrDeadlineExceeded
 	}
 }
@@ -464,9 +491,10 @@ func (sh *portShare) write(c *sharedConn, out []byte, to netip.AddrPort) (int, e
 			return 0, err
 		}
 	}
-	if err := sh.conn.SetWriteDeadline(c.writeDeadline()); err != nil {
+	if err := c.beginWrite(); err != nil {
 		return 0, err
 	}
+	defer c.endWrite()
 	if w, ok := sh.conn.(addrPortWriter); ok {
 		return w.WriteToUDPAddrPort(out, to)
 	}
@@ -488,12 +516,13 @@ func (sh *portShare) setHop(c *sharedConn, hops int) error {
 	return nil
 }
 
-// shareItem is one queued datagram, or an error for the reader of a member.
-type shareItem struct {
-	buf  *[readBufferSize]byte
-	err  error
-	n    int
-	from netip.AddrPort
+// receivedDatagram is one queued datagram, or an error for the reader of a member.
+type receivedDatagram struct {
+	opened     *openedPacket
+	identified time.Time
+	buf        []byte
+	err        error
+	from       netip.AddrPort
 }
 
 // sharedConn is one session's member of a shared socket: a net.PacketConn
@@ -501,31 +530,45 @@ type shareItem struct {
 // out on the shared socket with its own hop limit and write deadline.
 type sharedConn struct {
 	sh     *portShare
-	accept func([]byte) bool // the session's classifier; read by the reader only
-	q      chan shareItem
+	accept packetDecoder // the session's classifier; read by the reader only
+	q      chan receivedDatagram
 	closed chan struct{}
 	rd     deadline
 
-	// guarded by sh.mu
-	claims map[netip.AddrPort]struct{} // set by claim: the handed-over remotes
-	wrote  map[netip.AddrPort]struct{}
+	claims atomic.Pointer[map[netip.AddrPort]struct{}] // immutable snapshot for readers
+	wrote  map[netip.AddrPort]struct{}                 // guarded by sh.mu
 
-	wdMu sync.Mutex
-	wd   time.Time
+	wdMu        sync.Mutex
+	wd          time.Time
+	wdWait      deadline
+	applying    bool           // a physical deadline update is in flight
+	deadlineOps sync.WaitGroup // joined before releasing the physical write turn
+	writing     bool           // guarded by wdMu for the duration of the physical write
 
-	closeOnce sync.Once
-	hops      atomic.Int32
+	deliveryMu sync.Mutex // orders queue delivery with close and drain
+	closing    atomic.Bool
+	hops       atomic.Int32
 }
 
 // deliver queues it, dropping it when the queue is full.
-func (c *sharedConn) deliver(it shareItem) {
+func (c *sharedConn) deliver(it receivedDatagram) {
+	c.deliveryMu.Lock()
+	defer c.deliveryMu.Unlock()
+	if isClosed(c.closed) {
+		return
+	}
 	select {
 	case c.q <- it:
 	default:
-		if it.buf != nil {
-			c.sh.bufs.Put(it.buf)
-		}
+		c.sh.sp.stats.drops.Add(1)
 	}
+}
+
+func (c *sharedConn) remotes() map[netip.AddrPort]struct{} {
+	if m := c.claims.Load(); m != nil {
+		return *m
+	}
+	return nil
 }
 
 // claim makes c the only receiver of the datagrams from remotes, and of
@@ -539,52 +582,71 @@ func (c *sharedConn) claim(remotes []netip.AddrPort) bool {
 	sh := c.sh
 	sh.mu.Lock()
 	defer sh.mu.Unlock()
-	for _, o := range sh.members {
-		if o == c || o.claims == nil {
-			continue
-		}
-		for r := range m {
-			if _, ok := o.claims[r]; ok {
-				return false
-			}
+	if isClosed(c.closed) {
+		return false
+	}
+	for r := range m {
+		if owner := sh.owners[r]; owner != nil && owner != c {
+			return false
 		}
 	}
-	c.claims, c.wrote = m, nil
+	for r := range c.remotes() {
+		delete(sh.owners, r)
+	}
+	for r := range m {
+		sh.owners[r] = c
+	}
+	sh.leavePunching(c)
+	c.claims.Store(&m)
 	return true
 }
 
-// ReadFromUDPAddrPort reads the next datagram routed to c.
+// ReadFromUDPAddrPort reads the original ciphertext or application datagram.
+// A punching runtime takes the immutable classification through receive.
 func (c *sharedConn) ReadFromUDPAddrPort(p []byte) (int, netip.AddrPort, error) {
-	if isClosed(c.closed) {
-		return 0, netip.AddrPort{}, net.ErrClosed
-	}
-	if isClosed(c.rd.wait()) {
-		return 0, netip.AddrPort{}, os.ErrDeadlineExceeded
-	}
-	select {
-	case it := <-c.q:
-		return c.take(p, it)
-	case <-c.closed:
-		return 0, netip.AddrPort{}, net.ErrClosed
-	case <-c.rd.wait():
-		return 0, netip.AddrPort{}, os.ErrDeadlineExceeded
-	case <-c.sh.dead:
-		select {
-		case it := <-c.q:
-			return c.take(p, it)
-		default:
-		}
-		return 0, netip.AddrPort{}, c.sh.readErr
-	}
+	d := c.receive()
+	return copy(p, d.buf), d.from, d.err
 }
 
-func (c *sharedConn) take(p []byte, it shareItem) (int, netip.AddrPort, error) {
-	if it.err != nil {
-		return 0, netip.AddrPort{}, it.err
+func (c *sharedConn) receive() receivedDatagram {
+	for {
+		if isClosed(c.closed) {
+			return receivedDatagram{err: net.ErrClosed}
+		}
+		deadline := c.rd.wait()
+		if isClosed(deadline) {
+			return receivedDatagram{err: os.ErrDeadlineExceeded}
+		}
+		var d receivedDatagram
+		var ok bool
+		select {
+		case d, ok = <-c.q:
+		case <-c.closed:
+			return receivedDatagram{err: net.ErrClosed}
+		case <-deadline:
+			return receivedDatagram{err: os.ErrDeadlineExceeded}
+		case <-c.sh.dead:
+			select {
+			case d, ok = <-c.q:
+			default:
+				return receivedDatagram{err: c.sh.readErr}
+			}
+		}
+		if !ok {
+			return receivedDatagram{err: net.ErrClosed}
+		}
+		// A routing decision may predate claim, even if delivery came later.
+		if remotes := c.remotes(); remotes != nil {
+			if _, ok := remotes[d.from]; !ok {
+				continue
+			}
+		}
+		if !d.identified.IsZero() {
+			c.sh.sp.stats.reads.Add(1)
+			c.sh.sp.stats.delivery.Add(uint64(time.Since(d.identified)))
+		}
+		return d
 	}
-	n := copy(p, it.buf[:it.n])
-	c.sh.bufs.Put(it.buf)
-	return n, it.from, nil
 }
 
 // ReadFrom implements net.PacketConn.
@@ -606,6 +668,9 @@ func (c *sharedConn) WriteToUDPAddrPort(p []byte, to netip.AddrPort) (int, error
 	if err == nil {
 		c.noteWrote(to)
 	}
+	if isClosed(c.closed) && err != nil {
+		return n, net.ErrClosed
+	}
 	return n, err
 }
 
@@ -624,7 +689,7 @@ func (c *sharedConn) noteWrote(to netip.AddrPort) {
 	sh := c.sh
 	sh.mu.Lock()
 	defer sh.mu.Unlock()
-	if c.claims != nil || len(c.wrote) >= shareMaxWrites {
+	if isClosed(c.closed) || c.claims.Load() != nil || len(c.wrote) >= shareMaxWrites {
 		return
 	}
 	if _, ok := c.wrote[to]; ok {
@@ -634,32 +699,30 @@ func (c *sharedConn) noteWrote(to netip.AddrPort) {
 		c.wrote = map[netip.AddrPort]struct{}{}
 	}
 	c.wrote[to] = struct{}{}
+	if sh.writers == nil {
+		sh.writers = make(map[netip.AddrPort][]*sharedConn)
+	}
+	sh.writers[to] = append(slices.Clip(sh.writers[to]), c)
 }
 
 // Close leaves the shared socket; the last member closes it.
 func (c *sharedConn) Close() error {
-	first := false
-	c.closeOnce.Do(func() {
-		first = true
-		close(c.closed)
-		c.rd.stop()
-		c.sh.remove(c)
-	drain:
-		for {
-			select {
-			case it := <-c.q:
-				if it.buf != nil {
-					c.sh.bufs.Put(it.buf)
-				}
-			default:
-				break drain
-			}
-		}
-	})
-	if !first {
+	if !c.closing.CompareAndSwap(false, true) {
 		return net.ErrClosed
 	}
-	return nil
+	close(c.closed)
+	c.rd.stop()
+	c.wdMu.Lock()
+	c.wdWait.stop()
+	c.wd = aLongTimeAgo
+	err := c.applyDeadlineLocked()
+	c.sh.remove(c)
+	c.deliveryMu.Lock()
+	close(c.q)
+	for range c.q {
+	}
+	c.deliveryMu.Unlock()
+	return err
 }
 
 // LocalAddr returns the shared socket's local address.
@@ -684,19 +747,67 @@ func (c *sharedConn) SetReadDeadline(t time.Time) error {
 // SetWriteDeadline sets c's own write deadline, applied to the shared
 // socket for each of c's writes.
 func (c *sharedConn) SetWriteDeadline(t time.Time) error {
+	c.wdMu.Lock()
 	if isClosed(c.closed) {
+		c.wdMu.Unlock()
 		return net.ErrClosed
 	}
-	c.wdMu.Lock()
 	c.wd = t
-	c.wdMu.Unlock()
+	c.wdWait.set(t)
+	return c.applyDeadlineLocked()
+}
+
+// applyDeadlineLocked releases wdMu. One caller applies the latest deadline
+// until it stays current across the external call. A reentrant setter only
+// publishes its deadline. endWrite retains the physical turn until the last
+// update completes, so an old owner cannot change the next owner's deadline.
+func (c *sharedConn) applyDeadlineLocked() error {
+	if !c.writing || c.applying {
+		c.wdMu.Unlock()
+		return nil
+	}
+	c.applying = true
+	c.deadlineOps.Add(1)
+	for {
+		at := c.wd
+		c.wdMu.Unlock()
+		var err error
+		if pe := life.Safe("shared.setwritedeadline", func() { err = c.sh.conn.SetWriteDeadline(at) }); pe != nil {
+			err = pe
+		}
+		c.wdMu.Lock()
+		if c.wd.Equal(at) {
+			c.applying = false
+			c.deadlineOps.Done()
+			c.wdMu.Unlock()
+			return err
+		}
+	}
+}
+
+func (c *sharedConn) beginWrite() error {
+	c.wdMu.Lock()
+	if isClosed(c.closed) {
+		c.wdMu.Unlock()
+		return net.ErrClosed
+	}
+	c.writing = true
+	if err := c.applyDeadlineLocked(); err != nil {
+		c.endWrite()
+		return err
+	}
+	if isClosed(c.closed) {
+		c.endWrite()
+		return net.ErrClosed
+	}
 	return nil
 }
 
-func (c *sharedConn) writeDeadline() time.Time {
+func (c *sharedConn) endWrite() {
 	c.wdMu.Lock()
-	defer c.wdMu.Unlock()
-	return c.wd
+	c.writing = false
+	c.wdMu.Unlock()
+	c.deadlineOps.Wait()
 }
 
 // SetHopLimit implements HopLimiter: c's writes leave with hops (0: the
@@ -708,24 +819,26 @@ func (c *sharedConn) SetHopLimit(hops int) error {
 	return c.sh.setHop(c, hops)
 }
 
-// codecAccepts returns the classifier of one member: the datagram, or the
-// packet inside its opener, opens with the session key. Its scratch keeps
-// the datagram intact; only that member's shared reader calls it, so each
-// member gets its own. A nil codec accepts nothing.
-func codecAccepts(codec *udpwire.Codec) func([]byte) bool {
+// openedPacket carries the physical reader's classification through to the
+// per-session role and replay checks, including failed opens of application
+// data whose wire shape could be a handshake.
+type openedPacket struct {
+	h   udpwire.Header
+	t   udpwire.TLVs
+	err udpwire.DecodeError
+}
+
+type packetDecoder func([]byte, *openedPacket) udpwire.DecodeError
+
+// sharedDecoder opens into private scratch, keeping ciphertext intact
+// for other members and applications. Only the physical reader calls it.
+func sharedDecoder(codec *udpwire.Codec) packetDecoder {
 	if codec == nil {
 		return nil
 	}
 	scratch := make([]byte, udpwire.MaxPlaintext)
-	return func(pkt []byte) bool {
-		if udpwire.Wrapped(pkt) {
-			inner, d := udpwire.Unwrap(pkt)
-			if d != udpwire.OK {
-				return false
-			}
-			pkt = inner
-		}
-		return codec.Open(pkt, scratch, nil, nil) == udpwire.OK
+	return func(pkt []byte, out *openedPacket) udpwire.DecodeError {
+		return codec.Open(pkt, scratch, &out.h, &out.t)
 	}
 }
 

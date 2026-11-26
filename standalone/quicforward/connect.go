@@ -8,13 +8,12 @@ import (
 	"sync"
 	"time"
 
+	"github.com/djylb/holepunch"
+	"github.com/djylb/holepunch/hostaddr"
+	"github.com/djylb/holepunch/protocol"
 	"github.com/djylb/holepunch/standalone/client"
 	"github.com/djylb/holepunch/standalone/internal/life"
 )
-
-// reopenGap is the shortest time between two attempts to open a session
-// after a failed one: local connections arriving meanwhile fail at once.
-const reopenGap = time.Second
 
 // ConnectConfig configures the dialer side.
 type ConnectConfig struct {
@@ -56,6 +55,14 @@ func Connect(ctx context.Context, c *client.Client, cfg ConnectConfig) error {
 		d.close()
 		_ = g.Close(closeJoin)
 	}()
+	g.Go("quicforward.network", func(ctx context.Context) {
+		_ = hostaddr.Watch(ctx, 0, func([]hostaddr.Addr) {
+			d.mu.Lock()
+			d.generation++
+			d.lastErr, d.failures, d.nextMode = nil, 0, ""
+			d.mu.Unlock()
+		})
+	})
 	if _, err := d.get(g.Context()); err != nil {
 		return err
 	}
@@ -105,12 +112,15 @@ type dialer struct {
 	id  *Identity
 	req client.OpenRequest
 
-	mu       sync.Mutex
-	cur      *forwarding
-	opening  chan struct{} // closed when the opening under way ends
-	lastErr  error
-	failedAt time.Time
-	closed   bool
+	mu         sync.Mutex
+	cur        *forwarding
+	opening    chan struct{} // closed when the opening under way ends
+	lastErr    error
+	retryAt    time.Time // zero with lastErr holds until a network change
+	failures   int
+	generation uint64 // network-change generation of the next open
+	nextMode   protocol.SessionMode
+	closed     bool
 }
 
 // get returns a live forward connection, opening a session if needed.
@@ -134,7 +144,7 @@ func (d *dialer) get(ctx context.Context) (*Conn, error) {
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			}
-		case d.lastErr != nil && time.Since(d.failedAt) < reopenGap:
+		case d.lastErr != nil && (d.retryAt.IsZero() || time.Now().Before(d.retryAt)):
 			err := d.lastErr
 			d.mu.Unlock()
 			return nil, err
@@ -143,16 +153,40 @@ func (d *dialer) get(ctx context.Context) (*Conn, error) {
 		d.cur = nil
 		opening := make(chan struct{})
 		d.opening = opening
+		attempt, generation := d.failures+1, d.generation
+		req := d.req
+		if d.nextMode != "" {
+			req.Mode = d.nextMode
+		}
 		d.mu.Unlock()
 		if stale != nil {
 			stale.close()
 		}
-		f, err := d.open(ctx)
+		f, err := d.open(ctx, req)
+		var step holepunch.Attempt
+		if err != nil {
+			if pe := life.Safe("quicforward.retry", func() { step = holepunch.NextAttempt(err, attempt) }); pe != nil {
+				err = pe
+			}
+		}
 		d.mu.Lock()
 		d.opening = nil
 		close(opening)
 		if err != nil {
-			d.lastErr, d.failedAt = err, time.Now()
+			if d.generation != generation {
+				d.mu.Unlock()
+				return nil, err
+			}
+			d.failures = attempt
+			d.lastErr, d.retryAt = err, time.Time{}
+			if step.Action != holepunch.ActionGiveUp {
+				d.retryAt = time.Now().Add(step.Delay)
+			}
+			if step.Action == holepunch.ActionBackground {
+				d.nextMode = protocol.ModeBackground
+			} else {
+				d.nextMode = req.Mode
+			}
 			d.mu.Unlock()
 			return nil, err
 		}
@@ -161,15 +195,15 @@ func (d *dialer) get(ctx context.Context) (*Conn, error) {
 			f.close()
 			return nil, net.ErrClosed
 		}
-		d.cur, d.lastErr = f, nil
+		d.cur, d.lastErr, d.failures, d.nextMode = f, nil, 0, ""
 		d.mu.Unlock()
 		return f.conn, nil
 	}
 }
 
 // open opens a session and dials QUIC on it.
-func (d *dialer) open(ctx context.Context) (*forwarding, error) {
-	sess, err := d.c.Open(ctx, d.req)
+func (d *dialer) open(ctx context.Context, req client.OpenRequest) (*forwarding, error) {
+	sess, err := d.c.Open(ctx, req)
 	if err != nil {
 		return nil, err
 	}
