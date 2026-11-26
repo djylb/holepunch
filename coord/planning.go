@@ -63,8 +63,8 @@ func (s *Session) planSession() {
 	if !round1 {
 		return
 	}
-	// The sink went on with the plan's effects, before round 1 is planned:
-	// its anchor refresh hands the probes over through it.
+	// The registration was renewed and the sink attached with the plan's
+	// effects, before round 1 is planned or its summaries become visible.
 	offLock(s, func(time.Duration) (planTicket, roundJob, bool) {
 		if !s.validLocked(t) {
 			return t, roundJob{}, false
@@ -547,9 +547,15 @@ func (s *Session) takePlanLocked(in planIn, out planOut, now time.Duration) (eff
 	if out.term == nil {
 		st.sand.negotiated = s.handle != nil && st.sand.echoed[0] && st.sand.echoed[1]
 		st.plan.pairRND = pairRND(st.plan.views, st.plan.cls)
-		// natprobe hands over the anchor refresh's probes from now on, the
-		// sandwich's once punching.
-		fx.sink = s.handle != nil
+		if s.handle != nil {
+			// Renew before publishing summaries and keep observing drift
+			// and sandwich probes through the latest punch deadline.
+			// Round 1 can still take the rest of the probing window to plan.
+			fx.extend = max(st.deadline-now, 0) + s.ttl.ready + ms(s.to.HandshakeTimeoutMs) + s.ttl.punchSlack + time.Second
+			// natprobe hands over anchor refresh probes and, once punching,
+			// the sandwich probes through this sink.
+			fx.sink = true
+		}
 		return fx, true
 	}
 	st.plan.end()
@@ -632,15 +638,6 @@ func (s *Session) applyRound1Locked(d decision, nowT time.Time) effects {
 	st.state = StateSummarized
 	st.summaryAt, st.summarized = now, true
 	st.deadline = now + s.ttl.ready
-	if s.handle != nil {
-		// The registration must outlive the punch: natprobe keeps watching
-		// the primary sockets for moved mappings and, when negotiated,
-		// takes the sandwich probes; the first confirmation closes it. An
-		// expired entry is gone, Extend cannot revive it: renew it now,
-		// while it is alive, to the latest possible punch deadline + 1 s.
-		fx.sink = st.sand.negotiated
-		fx.extend = s.ttl.ready + ms(s.to.HandshakeTimeoutMs) + s.ttl.punchSlack + time.Second
-	}
 	s.rearmLocked(now)
 	s.c.emit(Event{Kind: EvPlanned, At: nowT, SessionID: s.id, Labels: s.labels, Data: PlannedData{
 		PairClass: st.plan.cls.PairClass, Variant: st.rounds.cur.name, Budget: st.rounds.cur.class, MemoryHit: st.plan.memHit,

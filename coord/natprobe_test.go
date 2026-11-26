@@ -21,6 +21,7 @@ import (
 	"github.com/djylb/holepunch/nattest"
 	"github.com/djylb/holepunch/plan"
 	"github.com/djylb/holepunch/protocol"
+	"github.com/djylb/timeshim"
 )
 
 // udpClient is a client's UDP side for the natprobe tests: sockets on a
@@ -329,16 +330,32 @@ func ctxShort(t *testing.T) context.Context {
 	return c
 }
 
+type roundHookPlanner struct {
+	engine.DefaultPlanner
+	beforeRound func()
+}
+
+func (p roundHookPlanner) Round(in plan.RoundInput) plan.RoundDecision {
+	p.beforeRound()
+	return p.DefaultPlanner.Round(in)
+}
+
 // TestSandwichRegistrationOutlivesReadyWait: with sandwich probing the
-// registration is renewed when the summaries go out, while it is alive —
+// registration is renewed before the summaries go out, while it is alive —
 // Extend cannot revive an expired entry — so a ready that comes after
 // the registration's first expiry still finds it.
 func TestSandwichRegistrationOutlivesReadyWait(t *testing.T) {
 	var reg *natprobe.Registry
+	var regClock *timeshim.Fake
+	const readyDelay = 5700 * time.Millisecond
 	r := newRig(t, func(c *Config) {
-		reg = natprobe.NewRegistry(natprobe.RegistryConfig{Clock: c.Clock, MaxEntries: 1})
+		regClock = timeshim.NewFake(c.Clock.Now())
+		reg = natprobe.NewRegistry(natprobe.RegistryConfig{Clock: regClock, MaxEntries: 1})
 		c.Registry, c.NoObserver = reg, false
 		c.TTL.ReadyTimeout = maxReady
+		// The observer's clock crosses the original expiry during planning.
+		// The coordinator's fake clock keeps the round within its probe deadline.
+		c.Planner = roundHookPlanner{beforeRound: sync.OnceFunc(func() { regClock.Advance(readyDelay) })}
 	})
 	s := r.session(SessionOptions{})
 	// Registered for bind 15 s + probe 2 s + slack 3 s + 5 s = 25 s.
@@ -349,8 +366,9 @@ func TestSandwichRegistrationOutlivesReadyWait(t *testing.T) {
 		p.starts[i] = expect[protocol.PunchStart](t, p.cl[i])
 	}
 	r.clk.Advance(4900 * time.Millisecond) // just inside the probing deadline
+	regClock.AdvanceTo(r.clk.Now())
 	sums := p.summaries()
-	r.clk.Advance(5700 * time.Millisecond) // past the first expiry, inside the ready wait
+	r.clk.Advance(readyDelay) // past the first expiry, inside the ready wait
 	// A full Registry drops its expired entries before refusing: a live
 	// one keeps the only place.
 	other := nat.Registration{SessionID: "other", Route: protocol.RouteID{9}, Token: protocol.Token{9}}

@@ -538,16 +538,16 @@ type sharedConn struct {
 	claims atomic.Pointer[map[netip.AddrPort]struct{}] // immutable snapshot for readers
 	wrote  map[netip.AddrPort]struct{}                 // guarded by sh.mu
 
-	wdMu        sync.Mutex
-	wd          time.Time
-	wdWait      deadline
-	applying    bool           // a physical deadline update is in flight
-	deadlineOps sync.WaitGroup // joined before releasing the physical write turn
-	writing     bool           // guarded by wdMu for the duration of the physical write
-
 	deliveryMu sync.Mutex // orders queue delivery with close and drain
 	closing    atomic.Bool
 	hops       atomic.Int32
+
+	wdMu        sync.Mutex
+	wd          time.Time
+	wdWait      deadline
+	deadlineOps sync.WaitGroup // joined before releasing the physical write turn
+	applying    bool           // guarded by wdMu; a physical deadline update is in flight
+	writing     bool           // guarded by wdMu for the duration of the physical write
 }
 
 // deliver queues it, dropping it when the queue is full.

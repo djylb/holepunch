@@ -42,9 +42,6 @@ const (
 // Options configures Punch. The zero value is usable when the control
 // connection is TLS (see ControlSecurity).
 type Options struct {
-	// ThirdPartySTUN permits plaintext mapping queries to the STUN servers
-	// explicitly listed by the coordinator.
-	ThirdPartySTUN bool
 	// LocalAddr is the preferred local IP of its family's primary socket;
 	// the zero value binds every address.
 	LocalAddr netip.Addr
@@ -87,6 +84,9 @@ type Options struct {
 	// the slow birthday — up to about a minute, many sockets opened slowly.
 	// Without it every session runs interactive.
 	AcceptBackground bool
+	// ThirdPartySTUN permits plaintext mapping queries to the STUN servers
+	// explicitly listed by the coordinator.
+	ThirdPartySTUN bool
 	// LocalPort pins the local port of the primary sockets, one per family,
 	// on LocalAddr or the preferred interface; 0 lets the system choose.
 	// The other sockets — the second probe socket among them — keep

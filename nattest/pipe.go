@@ -315,6 +315,11 @@ func (c *PipeConn) Write(b []byte) (int, error) {
 			p.mu.Unlock()
 			b = b[k:]
 			written += k
+			// A close or deadline after the last byte was queued belongs
+			// to the next write.
+			if len(b) == 0 {
+				return written, nil
+			}
 			continue
 		}
 		writable := c.tx.writable

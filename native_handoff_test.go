@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -96,6 +97,21 @@ func (c gatedReply) WriteTo(p []byte, to net.Addr) (int, error) {
 	return c.PacketConn.WriteTo(p, to)
 }
 
+// nativeLoopbackNetwork binds real client sockets on the same loopbacks as
+// the observers, so the test also works without a public route for either family.
+type nativeLoopbackNetwork struct {
+	Network
+	v4, v6 netip.Addr
+}
+
+func (n nativeLoopbackNetwork) ListenPacket(ctx context.Context, network string, local netip.AddrPort, purpose string) (net.PacketConn, error) {
+	addr := n.v4
+	if network == "udp6" {
+		addr = n.v6
+	}
+	return n.Network.ListenPacket(ctx, network, netip.AddrPortFrom(addr, local.Port()), purpose)
+}
+
 func TestNativeWarmReportWithIPv6Blackhole(t *testing.T) {
 	v4 := listenLoopback(t, protocol.FamilyUDP4).LocalAddr().(*net.UDPAddr).AddrPort().Addr()
 	v6 := listenLoopback(t, protocol.FamilyUDP6).LocalAddr().(*net.UDPAddr).AddrPort().Addr()
@@ -148,7 +164,10 @@ func TestNativeWarmReportWithIPv6Blackhole(t *testing.T) {
 	defer func() { _ = a.Close() }()
 	link := newSrvLink(t, b)
 	defer link.close()
-	out := runClient(ctx, a, Options{ControlSecurity: protocol.ControlSecurityInsecureForTesting})
+	out := runClient(ctx, a, Options{
+		Network:         nativeLoopbackNetwork{Network: SystemNetwork(), v4: v4, v6: v6},
+		ControlSecurity: protocol.ControlSecurityInsecureForTesting,
+	})
 	defer func() {
 		cancel()
 		select {
@@ -167,16 +186,26 @@ func TestNativeWarmReportWithIPv6Blackhole(t *testing.T) {
 		}
 		return r
 	}
+	hasPrimaryAck := func(r *protocol.ProbeReport, family protocol.Family) bool {
+		for _, f := range r.Families {
+			if f.Family != family {
+				continue
+			}
+			for _, s := range f.Sockets {
+				if s.Kind == protocol.SocketPrimary && slices.ContainsFunc(s.Rows, func(row protocol.RowReport) bool { return row.Observed.IsValid() }) {
+					return true
+				}
+			}
+		}
+		return false
+	}
 	r := report()
-	if !r.Early || len(r.Families) != 1 || r.Families[0].Family != protocol.FamilyUDP4 || len(r.Families[0].Sockets) == 0 || len(r.Families[0].Sockets[0].Rows) == 0 {
+	if !r.Early || len(r.Families) != 1 || !hasPrimaryAck(r, protocol.FamilyUDP4) {
 		t.Fatalf("IPv6 reply withheld: early=%t, families=%d, elapsed=%d ms", r.Early, len(r.Families), r.ElapsedMs)
 	}
 	close(allowV6)
 	r = report()
-	for _, f := range r.Families {
-		if f.Family == protocol.FamilyUDP6 && len(f.Sockets) > 0 && len(f.Sockets[0].Rows) > 0 {
-			return
-		}
+	if !hasPrimaryAck(r, protocol.FamilyUDP6) {
+		t.Fatalf("IPv6 observer missing after release: early=%t, families=%d", r.Early, len(r.Families))
 	}
-	t.Fatalf("IPv6 observer missing after release: early=%t, families=%d", r.Early, len(r.Families))
 }

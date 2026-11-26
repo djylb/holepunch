@@ -9,6 +9,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/djylb/timeshim"
 )
 
 func readN(t *testing.T, c net.Conn, n int) []byte {
@@ -86,6 +88,40 @@ func TestPipeBackpressure(t *testing.T) {
 	}
 	if k, err := b.Read(nil); k != 0 || err != nil {
 		t.Fatal("empty read", k, err)
+	}
+}
+
+// advancingPipeClock crosses a deadline the next time Write timestamps a chunk.
+type advancingPipeClock struct {
+	*timeshim.Fake
+	advance time.Duration
+}
+
+func (c *advancingPipeClock) Now() time.Time {
+	if d := c.advance; d != 0 {
+		c.advance = 0
+		c.Advance(d)
+	}
+	return c.Fake.Now()
+}
+
+func TestPipeWriteCompletesBeforeRecheckingDeadline(t *testing.T) {
+	clk := &advancingPipeClock{Fake: timeshim.NewFake(time.Time{})}
+	n := newNet(t, WithClock(clk))
+	a, b := n.Pipe(PipeConfig{})
+	if err := a.SetWriteDeadline(clk.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	clk.advance = time.Second
+	payload := []byte("write accepted")
+	if written, err := a.Write(payload); written != len(payload) || err != nil {
+		t.Fatalf("write already queued: %d, %v", written, err)
+	}
+	if !bytes.Equal(b.rx.ready, payload) {
+		t.Fatalf("queued %q, want %q", b.rx.ready, payload)
+	}
+	if written, err := a.Write(payload); written != 0 || !isTimeout(err) {
+		t.Fatalf("write after deadline: %d, %v", written, err)
 	}
 }
 

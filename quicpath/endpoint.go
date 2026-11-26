@@ -180,17 +180,18 @@ type Endpoint struct {
 	quic    *quic.Config // the caller's (a copy); nil for none
 	timeout time.Duration
 
-	mu               sync.Mutex
-	conns            map[*Conn]struct{}
-	listenersStopped bool
-	closed           bool
-	workers          *life.Group
+	mu      sync.Mutex
+	conns   map[*Conn]struct{}
+	workers *life.Group
 
 	initializers sync.WaitGroup // listener attempts started under mu
 	cleanupErr   error          // protected by mu
 	dialers      sync.WaitGroup // started under mu before Close
 	closeOnce    sync.Once
-	closeErr     error
+
+	listenersStopped bool // guarded by mu
+	closed           bool // guarded by mu
+	closeErr         error
 }
 
 // dialPaths gives each remaining path a share of the remaining time. Only
@@ -666,17 +667,17 @@ func (e *Endpoint) stopListening() {
 // socket is one distinct socket of the session and the QUIC transport that
 // reads it.
 type socket struct {
-	dialing         int            // active dial workers under Endpoint.mu
-	closeAfterDials bool           // last worker owns transport cleanup
-	opening         *listenAttempt // current or successful initialization, guarded by Endpoint.mu
-	pc              net.PacketConn
-	tr              *quic.Transport // set once, under Endpoint.mu
-	ln              *quic.Listener  // the responder's; set once, under Endpoint.mu
+	dialing int            // active dial workers under Endpoint.mu
+	opening *listenAttempt // current or successful initialization, guarded by Endpoint.mu
+	pc      net.PacketConn
+	tr      *quic.Transport // set once, under Endpoint.mu
+	ln      *quic.Listener  // the responder's; set once, under Endpoint.mu
 
-	mu        sync.Mutex
-	accepting bool                          // an Accept is reading ln
-	parked    map[netip.AddrPort]*quic.Conn // accepted for another path, by peer address
-	changed   chan struct{}                 // closed and replaced when accepting or parked changes
+	mu              sync.Mutex
+	parked          map[netip.AddrPort]*quic.Conn // accepted for another path, by peer address
+	changed         chan struct{}                 // closed and replaced when accepting or parked changes
+	accepting       bool                          // an Accept is reading ln
+	closeAfterDials bool                          // guarded by Endpoint.mu; last dial worker owns transport cleanup
 }
 
 // accept returns the next connection from peer: one parked for it, or the

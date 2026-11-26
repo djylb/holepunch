@@ -19,9 +19,9 @@ type effects struct {
 	// mutex, and a full write queue loses the link (stalled).
 	sendErr     [2]error
 	close       []*link       // lost links to close
-	closeHandle bool          // the natprobe handle is no longer needed
-	sink        bool          // attach the sandwich sink to the handle
 	extend      time.Duration // renew the natprobe handle (sandwich: past the latest punch deadline)
+	sink        bool          // attach the sandwich sink to the handle
+	closeHandle bool          // the natprobe handle is no longer needed
 	term        *terminal
 }
 
@@ -59,11 +59,11 @@ func (s *Session) apply(fx effects) {
 		l.close()
 	}
 	if s.handle != nil {
-		if fx.sink {
-			s.handle.AttachSandwichSink(s.onSandwich)
-		}
 		if fx.extend > 0 {
 			s.handle.Extend(fx.extend)
+		}
+		if fx.sink {
+			s.handle.AttachSandwichSink(s.onSandwich)
 		}
 		if fx.closeHandle {
 			s.handle.Close()
