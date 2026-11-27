@@ -20,14 +20,8 @@ func selfReported(rep protocol.ProbeReport, f protocol.Family) (protocol.FamilyV
 	return protocol.FamilyView{}, false
 }
 
-// The server observes IPv4 only and both clients are dual stack: IPv6 runs
-// unverified with Direct targets to the self-reported addresses, IPv6 first.
-// Here IPv4 only replies, so the session must win on IPv6.
-func TestDualStackUnverifiedV6(t *testing.T) {
-	t.Parallel()
-	w := newWorld(t)
-	ps := &pairScript{w: w, timeouts: testTimeouts()}
-	ps.mutateStart = func(_ int, s *protocol.PunchStart) { s.Probe.Siblings = 1 }
+func setUnverifiedV6(t *testing.T, ps *pairScript) {
+	t.Helper()
 	ps.pair = func(p *protocol.PairFacts, views *[2]protocol.PeerView, reports [2]protocol.ProbeReport) {
 		p.SharedFamilies = []protocol.Family{protocol.FamilyUDP6, protocol.FamilyUDP4}
 		p.Unverified = map[protocol.Family]bool{protocol.FamilyUDP6: true}
@@ -46,6 +40,17 @@ func TestDualStackUnverifiedV6(t *testing.T) {
 			views[i].Families = append([]protocol.FamilyView{v6}, rest...)
 		}
 	}
+}
+
+// The server observes IPv4 only and both clients are dual stack: IPv6 runs
+// unverified with Direct targets to the self-reported addresses, IPv6 first.
+// Here IPv4 only replies, so the session must win on IPv6.
+func TestDualStackUnverifiedV6(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	ps := &pairScript{w: w, timeouts: testTimeouts()}
+	ps.mutateStart = func(_ int, s *protocol.PunchStart) { s.Probe.Siblings = 1 }
+	setUnverifiedV6(t, ps)
 	ps.round = func(k int, r protocol.Role, views [2]protocol.PeerView) protocol.RoundPlan {
 		peer := views[1-roleIndex(r)].Families[0].Endpoints[0].Addr
 		return protocol.RoundPlan{Round: uint8(k), Variant: "v6_direct_r1", Budget: protocol.BudgetLight, WindowMs: 1200, Seed: 9,
@@ -82,6 +87,9 @@ func TestDualStackUnverifiedV6(t *testing.T) {
 // different LANs. The peers' LAN addresses are not admitted, the
 // public path cannot loop back, and the home routers' mappings in the carrier
 // network, pushed as peer_targets{source: portmap}, connect them.
+// The coordinator and client integration suites run this topology in different harnesses.
+//
+//goland:noinspection DuplicatedCode
 func TestUpstreamLANCandidates(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)
@@ -104,15 +112,7 @@ func TestUpstreamLANCandidates(t *testing.T) {
 			}
 		}
 	}
-	ps.round = func(k int, r protocol.Role, views [2]protocol.PeerView) protocol.RoundPlan {
-		p := directPlan(k, r, views)
-		for _, e := range views[1-roleIndex(r)].Families[0].Endpoints {
-			if e.Source == protocol.EndpointLAN {
-				p.Sides[0].Stages[0].Targets = append(p.Sides[0].Stages[0].Targets, e.Addr)
-			}
-		}
-		return p
-	}
+	ps.round = directLANPlan
 	ps.assistHook = func(k, i int) []protocol.Assist {
 		return []protocol.Assist{{Kind: protocol.AssistPeerTargets, Round: uint8(k), Family: protocol.FamilyUDP4, From: protocol.RoleServer,
 			Targets: []netip.AddrPort{upstream[1-i]}, Source: protocol.TargetsPortmap}}

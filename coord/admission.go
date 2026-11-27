@@ -44,32 +44,32 @@ func (ad *admission) index(views [2]protocol.PeerView) {
 }
 
 func (ad *admission) indexFamily(r int, fv protocol.FamilyView) {
-	unverified, reported := ad.pair.Unverified[fv.Family], 0
+	unverified := ad.pair.Unverified[fv.Family]
 	for _, e := range fv.Endpoints {
 		ad.endpoints[r][e.Addr] = true
 		ip := e.Addr.Addr()
 		switch {
 		case e.Source == protocol.EndpointOverlay:
-			if len(ad.overlay[r][fv.Family]) < protocol.MaxOverlayTargets && !slices.Contains(ad.overlay[r][fv.Family], ip) {
-				ad.overlay[r][fv.Family] = append(ad.overlay[r][fv.Family], ip)
-			}
+			addDistinct(ad.overlay[r], fv.Family, ip, protocol.MaxOverlayTargets)
 		case e.Verified:
 			if !slices.Contains(ad.verified[r][fv.Family], ip) {
 				ad.verified[r][fv.Family] = append(ad.verified[r][fv.Family], ip)
 			}
 		case unverified && netaddr.Public(ip):
-			if reported < protocol.MaxReportedIPs && !slices.Contains(ad.reported[r][fv.Family], ip) {
-				ad.reported[r][fv.Family] = append(ad.reported[r][fv.Family], ip)
-				reported++
-			}
+			addDistinct(ad.reported[r], fv.Family, ip, protocol.MaxReportedIPs)
 		case !netaddr.Private(ip):
 		case e.Source == protocol.EndpointLAN:
-			if len(ad.lan[r][fv.Family]) < protocol.MaxLANTargets && !slices.Contains(ad.lan[r][fv.Family], ip) {
-				ad.lan[r][fv.Family] = append(ad.lan[r][fv.Family], ip)
-			}
+			addDistinct(ad.lan[r], fv.Family, ip, protocol.MaxLANTargets)
 		case e.Source == protocol.EndpointPortmap:
 			ad.addUpstream(r, fv.Family, e.Addr)
 		}
+	}
+}
+
+func addDistinct[T comparable](byFamily map[protocol.Family][]T, family protocol.Family, value T, limit int) {
+	values := byFamily[family]
+	if len(values) < limit && !slices.Contains(values, value) {
+		byFamily[family] = append(values, value)
 	}
 }
 
@@ -79,9 +79,7 @@ func (ad *admission) addUpstream(r int, fam protocol.Family, a netip.AddrPort) {
 	if ad.upstream[r] == nil {
 		ad.upstream[r] = map[protocol.Family][]netip.AddrPort{}
 	}
-	if list := ad.upstream[r][fam]; len(list) < protocol.MaxLANTargets && !slices.Contains(list, a) {
-		ad.upstream[r][fam] = append(list, a)
-	}
+	addDistinct(ad.upstream[r], fam, a, protocol.MaxLANTargets)
 }
 
 // admitDirect is the admission of a Direct target a of side p, and the rule

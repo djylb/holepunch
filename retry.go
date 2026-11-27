@@ -70,7 +70,7 @@ const (
 
 // NextAttempt maps the error of a failed Punch and the number of
 // consecutive failures of this pair so far, this one included (attempt ≥ 1;
-// less counts as 1), to the next step. It is a policy built on the error's
+// values below 1 count as 1), to the next step. It is a policy built on the error's
 // Advice, Reason and RetryAfter, which a caller may follow or replace; the
 // server's own view of the same failure is coord.Result.Retry.
 //

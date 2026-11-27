@@ -11,6 +11,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+
+	"github.com/djylb/holepunch/internal/deadline"
 )
 
 // Ephemeral ports follow the Linux default range.
@@ -237,7 +239,7 @@ func (h *Host) listen(network string, laddr netip.AddrPort, purpose string) (Con
 	c := &conn{
 		h: h, purpose: purpose, fams: fams, ip: ip, port: port,
 		inbox: make(chan *packet, h.n.queue), closing: make(chan struct{}),
-		rd: newDeadline(), wd: newDeadline(),
+		rd: deadline.New(), wd: deadline.New(),
 	}
 	for i := range h.ports {
 		if fams&(1<<i) == 0 {

@@ -95,6 +95,18 @@ func fakePeer(addr string) protocol.PeerView {
 		Endpoints: []protocol.Endpoint{{Addr: ap, Source: protocol.EndpointServer, Verified: true}}}}}
 }
 
+func readySolo(t *testing.T, to protocol.Timeouts) (*solo, protocol.RoundPlan) {
+	t.Helper()
+	so := newSolo(t, newWorld(t), nil)
+	so.start(to)
+	_, self := so.report()
+	r1 := so.summary(self, fakePeer("203.0.113.99:4000"), to)
+	if _, ok := so.link.next(5*time.Second, protocol.MsgPunchReady); !ok {
+		t.Fatal("no ready")
+	}
+	return so, r1
+}
+
 // summary sends probe_summary with a direct first round towards peer.
 func (so *solo) summary(self, peer protocol.PeerView, to protocol.Timeouts) protocol.RoundPlan {
 	r1 := directPlan(1, so.role, roleViews(so.role, self, peer))
@@ -138,6 +150,16 @@ func (so *solo) wantFailure(r attachResult, reason protocol.Reason) {
 	}
 	if err := so.track.CheckOpen(0); err != nil {
 		so.t.Fatal(err)
+	}
+}
+
+func (so *solo) checkFailure(reason protocol.Reason, phase protocol.Phase) {
+	so.t.Helper()
+	if pr := so.punchResult(); pr.Reason != reason || pr.Phase != phase {
+		so.t.Fatalf("punch_result %+v, want %s in %s", pr, reason, phase)
+	}
+	if e := so.wantError(so.result(5*time.Second), reason); e.Phase != phase {
+		so.t.Fatalf("phase %s, want %s", e.Phase, phase)
 	}
 }
 

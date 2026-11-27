@@ -16,13 +16,12 @@ func TestKindString(t *testing.T) {
 	}
 }
 
-// The initiator hands over on an upper-layer packet from the winning remote.
-func TestUpperLayerInitiator(t *testing.T) {
+func readyInitiator(t *testing.T) (*Manager, time.Time, netip.AddrPort) {
+	t.Helper()
 	m := NewManager(Config{Role: protocol.RoleInitiator})
 	base := time.Unix(0, 0)
 	loc, rem := ap("192.0.2.1:5000"), ap("203.0.113.9:40000")
 	m.Success(base, loc, rem, protocol.FamilyUDP4, 40*time.Millisecond)
-	// drive to Readying.
 	for ms := 0; ms <= 200 && m.Phase() != PhaseReadying; ms++ {
 		now := base.Add(time.Duration(ms) * time.Millisecond)
 		for _, a := range m.Tick(now) {
@@ -34,6 +33,12 @@ func TestUpperLayerInitiator(t *testing.T) {
 	if m.Phase() != PhaseReadying {
 		t.Fatalf("phase %v, want readying", m.Phase())
 	}
+	return m, base, rem
+}
+
+// The initiator hands over on an upper-layer packet from the winning remote.
+func TestUpperLayerInitiator(t *testing.T) {
+	m, base, rem := readyInitiator(t)
 	acts := m.RecvUpperLayer(base.Add(300*time.Millisecond), netip.AddrPort{}, rem)
 	if count(acts, HandOver) != 1 || acts[len(acts)-1].ConfirmedBy != protocol.ConfirmedByUpperLayer {
 		t.Fatalf("upper-layer handover not produced: %+v", acts)
@@ -114,18 +119,7 @@ func TestExtraReadyBurst(t *testing.T) {
 // Touch on the current remote feeds the quiet inference timestamp without a
 // Success.
 func TestTouch(t *testing.T) {
-	m := NewManager(Config{Role: protocol.RoleInitiator})
-	base := time.Unix(0, 0)
-	loc, rem := ap("192.0.2.1:5000"), ap("203.0.113.9:40000")
-	m.Success(base, loc, rem, protocol.FamilyUDP4, 40*time.Millisecond)
-	for ms := 0; ms <= 200 && m.Phase() != PhaseReadying; ms++ {
-		now := base.Add(time.Duration(ms) * time.Millisecond)
-		for _, a := range m.Tick(now) {
-			if a.Kind == SendNominate && m.Phase() == PhaseNominating {
-				m.RecvAccept(now, a.Epoch, rem, 0)
-			}
-		}
-	}
+	m, base, rem := readyInitiator(t)
 	// Touch keeps quiet from firing for a while.
 	m.Touch(base.Add(300*time.Millisecond), rem)
 	done := false

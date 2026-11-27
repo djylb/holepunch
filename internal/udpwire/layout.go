@@ -70,7 +70,7 @@ const (
 	maxCandIndex = 0x0FFF
 )
 
-// CandID is the candidate id of the index-th target of stage stage. An
+// CandID is the candidate id of target index within the given stage. An
 // index beyond maxCandIndex or a stage beyond maxCandStage has no id of its
 // own — it would collide with another target's, or with NoCand — so ok is
 // false and the target is not sent.

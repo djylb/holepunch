@@ -44,7 +44,7 @@ func (o Outcome) String() string {
 type Result struct {
 	SessionID  string
 	Reason     protocol.Reason // "" on success, otherwise one of the 26 reasons
-	Detail     string          // human readable, standard details (join_timeout, ...), never a stack
+	Detail     string          // human-readable, standard details (join_timeout, ...), never a stack
 	FailedRole protocol.Role   // the side that caused the failure; "" for the server or the caller
 	Outcome    Outcome
 	Attached   [2]bool            // [initiator, responder]

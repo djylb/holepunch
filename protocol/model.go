@@ -90,7 +90,7 @@ type FamilyReport struct {
 	PortMapFailed bool         `json:"port_map_failed,omitempty"`
 	LocalAddrs    []netip.Addr `json:"local_addrs,omitempty"` // <= 16; overlay addresses left out
 	// Overlay are the host's addresses of the family on overlay, tunnel and
-	// virtual-bridge interfaces (Tailscale, WireGuard, ZeroTier, docker …)
+	// virtual-bridge interfaces
 	// and in 100.64/10, on which the primary socket also listens: they are
 	// candidates of their own kind, never LAN ones. Empty when the client
 	// excludes them or binds its primary
@@ -471,7 +471,7 @@ type PathKind string
 const (
 	PathPublic  PathKind = "public"  // through the public Internet: observed, predicted or sprayed mappings
 	PathLAN     PathKind = "lan"     // a LAN the two clients share
-	PathOverlay PathKind = "overlay" // an overlay or tunnel network both clients are on (Tailscale, WireGuard, ZeroTier …)
+	PathOverlay PathKind = "overlay" // an overlay or tunnel network both clients are on
 	PathPortmap PathKind = "portmap" // a port mapping of the peer's gateway (UPnP, NAT-PMP, PCP)
 )
 

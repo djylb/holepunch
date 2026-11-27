@@ -127,7 +127,7 @@ func (s *Server) Start() (err error) {
 // checkWildcard flags the wildcard groups that cannot reply from the probed
 // address (no destination reports on this system) on a host with several
 // global addresses of their family; the server still starts, since virtual
-// interfaces (docker and the like) trigger the check too.
+// container bridge interfaces trigger the check too.
 func (s *Server) checkWildcard() {
 	var blind []ObserverGroup
 	for _, l := range s.listeners {

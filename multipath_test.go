@@ -19,15 +19,17 @@ import (
 // sameNATScript punches two hosts behind one hairpinning NAT on their LAN
 // and public endpoints from the primary sockets (TestSameNATPair).
 func sameNATScript(w *world) *pairScript {
-	return &pairScript{w: w, timeouts: testTimeouts(), round: func(k int, r protocol.Role, views [2]protocol.PeerView) protocol.RoundPlan {
-		p := directPlan(k, r, views)
-		for _, e := range views[1-roleIndex(r)].Families[0].Endpoints {
-			if e.Source == protocol.EndpointLAN {
-				p.Sides[0].Stages[0].Targets = append(p.Sides[0].Stages[0].Targets, e.Addr)
-			}
+	return &pairScript{w: w, timeouts: testTimeouts(), round: directLANPlan}
+}
+
+func directLANPlan(k int, r protocol.Role, views [2]protocol.PeerView) protocol.RoundPlan {
+	p := directPlan(k, r, views)
+	for _, e := range views[1-roleIndex(r)].Families[0].Endpoints {
+		if e.Source == protocol.EndpointLAN {
+			p.Sides[0].Stages[0].Targets = append(p.Sides[0].Stages[0].Targets, e.Addr)
 		}
-		return p
-	}}
+	}
+	return p
 }
 
 func sameNATHosts(w *world) [2]*nattest.Host {
@@ -153,24 +155,7 @@ func TestMultiPathLANAndPublic(t *testing.T) {
 func dualStackScript(t *testing.T, w *world) *pairScript {
 	t.Helper()
 	ps := &pairScript{w: w, timeouts: testTimeouts()}
-	ps.pair = func(p *protocol.PairFacts, views *[2]protocol.PeerView, reports [2]protocol.ProbeReport) {
-		p.SharedFamilies = []protocol.Family{protocol.FamilyUDP6, protocol.FamilyUDP4}
-		p.Unverified = map[protocol.Family]bool{protocol.FamilyUDP6: true}
-		for i := range 2 {
-			v6, ok := selfReported(reports[i], protocol.FamilyUDP6)
-			if !ok {
-				t.Errorf("client %d did not report its IPv6 family", i)
-				continue
-			}
-			var rest []protocol.FamilyView
-			for _, fv := range views[i].Families {
-				if fv.Family != protocol.FamilyUDP6 {
-					rest = append(rest, fv)
-				}
-			}
-			views[i].Families = append([]protocol.FamilyView{v6}, rest...)
-		}
-	}
+	setUnverifiedV6(t, ps)
 	ps.round = func(k int, r protocol.Role, views [2]protocol.PeerView) protocol.RoundPlan {
 		peer := views[1-roleIndex(r)]
 		side := func(f protocol.Family, to netip.AddrPort) protocol.FamilySide {

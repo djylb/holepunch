@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/djylb/holepunch/internal/deadline"
 	"github.com/djylb/holepunch/internal/goroutines"
 	"github.com/djylb/holepunch/internal/life"
 	"github.com/djylb/holepunch/internal/testkit"
@@ -237,10 +238,10 @@ func TestDump(t *testing.T) {
 // as a SetDeadline racing with Close does, leaves no timer on the clock.
 func TestDeadlineAfterCloseArmsNoTimer(t *testing.T) {
 	n, clk := fakeNet(t)
-	d := newDeadline()
-	d.set(n, clk.Now().Add(time.Hour))
-	d.stop()
-	d.set(n, clk.Now().Add(time.Hour))
+	d := deadline.New()
+	d.Set(n.clock, clk.Now().Add(time.Hour))
+	d.Stop()
+	d.Set(n.clock, clk.Now().Add(time.Hour))
 	if p := clk.Pending(); p != 0 {
 		t.Fatalf("%d timers left after stop", p)
 	}

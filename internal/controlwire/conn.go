@@ -60,7 +60,7 @@ type ConnOptions struct {
 	Intercept func(c *Conn, f Frame) bool
 	// Now stamps Frame.At and is passed to SendFunc builders (nil: time.Now),
 	// so that a runtime driven by a fake clock measures start delays and pong
-	// hold times on its own time line. Write deadlines always use real time.
+	// hold times on its own timeline. Write deadlines always use real time.
 	//
 	//holepunch:callback
 	Now func() time.Time

@@ -4,10 +4,11 @@ import (
 	"net"
 	"net/netip"
 	"os"
-	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/djylb/holepunch/internal/deadline"
 )
 
 const (
@@ -43,15 +44,14 @@ type conn struct {
 	h       *Host
 	purpose string
 	ip      netip.Addr // bound address; invalid for a wildcard
-	fams    uint8      // famV4 | famV6
-	port    uint16
 	rec     *socketRecord
 
 	inbox   chan *packet
 	closing chan struct{} // closed by close
 	closed  atomic.Bool
-	once    sync.Once
-	rd, wd  deadline
+	fams    uint8 // famV4 | famV6
+	port    uint16
+	rd, wd  deadline.Signal
 
 	hops     atomic.Int32 // 0 = defaultHopLimit
 	handover atomic.Bool
@@ -89,8 +89,8 @@ func (c *conn) readFrom(b []byte) (int, netip.AddrPort, error) {
 	if c.closed.Load() {
 		return 0, netip.AddrPort{}, c.opErr("read", netip.AddrPort{}, net.ErrClosed)
 	}
-	rd := c.rd.wait()
-	if isClosed(rd) {
+	rd := c.rd.Wait()
+	if deadline.ChannelClosed(rd) {
 		// An expired deadline wins over queued data, as on an OS socket.
 		return 0, netip.AddrPort{}, c.opErr("read", netip.AddrPort{}, os.ErrDeadlineExceeded)
 	}
@@ -118,7 +118,7 @@ func (c *conn) writeTo(b []byte, dst netip.AddrPort) (int, error) {
 	if c.closed.Load() {
 		return 0, c.opErr("write", dst, net.ErrClosed)
 	}
-	if c.wd.expired() {
+	if c.wd.Expired() {
 		return 0, c.opErr("write", dst, os.ErrDeadlineExceeded)
 	}
 	dst = netip.AddrPortFrom(dst.Addr().Unmap(), dst.Port())
@@ -213,28 +213,21 @@ func (c *conn) enqueue(p *packet) dropReason {
 }
 
 func (c *conn) close() error {
-	first := false
-	c.once.Do(func() {
-		first = true
-		c.closed.Store(true)
-		close(c.closing)
-		c.rd.stop()
-		c.wd.stop()
-		c.h.unbind(c)
-		c.h.stats.closeSocket(c.rec)
-		for {
-			select {
-			case p := <-c.inbox:
-				p.release()
-			default:
-				return
-			}
-		}
-	})
-	if !first {
+	if !c.closed.CompareAndSwap(false, true) {
 		return c.opErr("close", netip.AddrPort{}, net.ErrClosed)
 	}
-	return nil
+	close(c.closing)
+	err := stopDeadlines(&c.rd, &c.wd)
+	c.h.unbind(c)
+	c.h.stats.closeSocket(c.rec)
+	for {
+		select {
+		case p := <-c.inbox:
+			p.release()
+		default:
+			return err
+		}
+	}
 }
 
 func (c *conn) setDeadline(read, write bool, t time.Time) error {
@@ -242,10 +235,12 @@ func (c *conn) setDeadline(read, write bool, t time.Time) error {
 		return c.opErr("set", netip.AddrPort{}, net.ErrClosed)
 	}
 	if read {
-		c.rd.set(c.h.n, t)
+		if err := c.h.n.setDeadline(&c.rd, t); err != nil {
+			return err
+		}
 	}
 	if write {
-		c.wd.set(c.h.n, t)
+		return c.h.n.setDeadline(&c.wd, t)
 	}
 	return nil
 }

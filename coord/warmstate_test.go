@@ -30,19 +30,7 @@ func early(rep protocol.ProbeReport) *protocol.ProbeReport {
 // summary, still brings its port mapping. A client not offered a warm start
 // that sends an early report violates the protocol.
 func TestWarmStates(t *testing.T) {
-	n := nattest.NewNetwork()
-	defer func() { _ = n.Close() }()
-	server := n.PublicHost(netip.IPv4Unspecified())
-	reg := natprobe.NewRegistry(natprobe.RegistryConfig{})
-	srv, err := natprobe.NewServer(natprobe.ServerConfig{Registry: reg, PortCount: 2, Listen: server.Listen,
-		Groups: []natprobe.ObserverGroup{{Bind: server.Addrs()[0]}}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := srv.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = srv.Close() }()
+	n, reg, srv := probeNetwork(t)
 	hosts := [2]*nattest.Host{n.PublicHost(), n.PublicHost()}
 	mem := natprobe.NewTraitsMemory(natprobe.TraitsMemoryConfig{})
 	mem.Observe(natprobe.TraitsKey{ClientKey: "vis", Family: protocol.FamilyUDP4, PublicIP: hosts[0].Addrs()[0], LocalIP: hosts[0].Addrs()[0]},

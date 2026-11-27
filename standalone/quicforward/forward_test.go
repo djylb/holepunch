@@ -257,18 +257,7 @@ func TestStreamPolicy(t *testing.T) {
 		}
 		targets.wg.Wait()
 	}()
-	testkit.WaitFor(t, "the host to register", func() bool { return len(w.Broker.Snapshot().Hosts) == 1 })
-	id, _ := identities(t)
-	dialC := w.Client(w.NATHost(nattest.FullCone()), nil)
-	d, err := dialC.Open(context.Background(), client.OpenRequest{HostID: "office", TransportMode: quicforward.Mode, TransportData: id.TransportData()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = d.Close() }()
-	conn, err := quicforward.Dial(context.Background(), d, id)
-	if err != nil {
-		t.Fatal(err)
-	}
+	d, conn := dialForwarder(t, w)
 	defer func() { _ = conn.Close() }()
 	if conn.QUIC() == nil {
 		t.Fatal("no QUIC connection")
@@ -304,6 +293,23 @@ func TestStreamPolicy(t *testing.T) {
 	}
 }
 
+func dialForwarder(t *testing.T, w *testworld.World) (*client.Session, *quicforward.Conn) {
+	t.Helper()
+	testkit.WaitFor(t, "the host to register", func() bool { return len(w.Broker.Snapshot().Hosts) == 1 })
+	id, _ := identities(t)
+	dialC := w.Client(w.NATHost(nattest.FullCone()), nil)
+	d, err := dialC.Open(context.Background(), client.OpenRequest{HostID: "office", TransportMode: quicforward.Mode, TransportData: id.TransportData()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+	conn, err := quicforward.Dial(context.Background(), d, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d, conn
+}
+
 // TestTargetUnreachable: a target that cannot be dialed is reported to
 // the dialer.
 func TestTargetUnreachable(t *testing.T) {
@@ -325,18 +331,7 @@ func TestTargetUnreachable(t *testing.T) {
 			t.Logf("serve returned: %v", err)
 		}
 	}()
-	testkit.WaitFor(t, "the host to register", func() bool { return len(w.Broker.Snapshot().Hosts) == 1 })
-	id, _ := identities(t)
-	dialC := w.Client(w.NATHost(nattest.FullCone()), nil)
-	d, err := dialC.Open(context.Background(), client.OpenRequest{HostID: "office", TransportMode: quicforward.Mode, TransportData: id.TransportData()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = d.Close() }()
-	conn, err := quicforward.Dial(context.Background(), d, id)
-	if err != nil {
-		t.Fatal(err)
-	}
+	_, conn := dialForwarder(t, w)
 	defer func() { _ = conn.Close() }()
 	if _, err := conn.OpenStream(context.Background(), ""); !errors.Is(err, quicforward.ErrRefused) || !strings.Contains(err.Error(), "unreachable") {
 		t.Fatalf("OpenStream: %v", err)

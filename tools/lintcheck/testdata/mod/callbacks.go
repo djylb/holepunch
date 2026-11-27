@@ -27,6 +27,9 @@ type Planner interface {
 	Describe() string
 }
 
+// The checker walks the receiver methods without constructing an instance.
+//
+//goland:noinspection GoUnusedType
 type session struct {
 	mu   sync.Mutex
 	rw   sync.RWMutex

@@ -19,7 +19,7 @@
 // SetReadBuffer and SetWriteBuffer — and no others, so wrapping never changes
 // which code path the library takes.
 //
-// OpenFDs counts the descriptors of the process on darwin (/dev/fd) and linux
+// OpenFDs counts the descriptors of the process on Darwin (/dev/fd) and Linux
 // (/proc/self/fd); CheckFDs waits until the count is back at a baseline.
 //
 // # Concurrency and ownership

@@ -17,7 +17,7 @@
 //     is chosen when the collection window ends and on every epoch roll. Each
 //     candidate carries the minimum RTT measured on its own pair, so the
 //     nomination round-trip timer uses the winning pair's samples. A peer's
-//     overlay address (Tailscale, WireGuard, ZeroTier …) is no tier of the
+//     overlay address is no tier of the
 //     order: it is nominated only when no other pair answered, or when its RTT
 //     is at most 0.8 × the best other pair's. The table holds at most 256 pairs
 //     and evicts the least useful one when full.

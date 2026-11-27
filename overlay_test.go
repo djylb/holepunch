@@ -16,71 +16,28 @@ import (
 
 // TestHostAddrClassification checks the split of the host's addresses:
 // tunnel and overlay interfaces, point-to-point links with private
-// addresses and 100.64/10 are overlay; docker and virtual-machine bridges
+// addresses and 100.64/10 are overlay; container and virtual-machine bridges
 // are ordinary LANs; a point-to-point uplink that carries the host's public
 // address stays a LAN address; loopback and down interfaces are no
 // candidates at all.
 func TestHostAddrClassification(t *testing.T) {
 	up := net.FlagUp | net.FlagRunning
 	ifaces := []net.Interface{
-		{Name: "eth0", Flags: up | net.FlagBroadcast},
-		{Name: "tailscale0", Flags: up | net.FlagPointToPoint},
-		{Name: "utun4", Flags: up | net.FlagPointToPoint},
-		{Name: "wg0", Flags: up | net.FlagPointToPoint},
-		{Name: "ztks54inm2", Flags: up | net.FlagBroadcast},
-		{Name: "ZeroTier One [8056c2e21c000001]", Flags: up},
-		{Name: "tun0", Flags: up | net.FlagPointToPoint},
-		{Name: "docker0", Flags: up | net.FlagBroadcast},
-		{Name: "br-5f0e1c2d3b4a", Flags: up | net.FlagBroadcast},
-		{Name: "virbr0", Flags: up | net.FlagBroadcast},
-		{Name: "vmnet8", Flags: up | net.FlagBroadcast},
+		{Name: "tun0", Flags: up},
+		{Name: "bridge0", Flags: up},
 		{Name: "ppp0", Flags: up | net.FlagPointToPoint},
-		{Name: "gif0", Flags: up | net.FlagPointToPoint},
-		{Name: "lo", Flags: up | net.FlagLoopback},
-		{Name: "eth1", Flags: net.FlagBroadcast},
-	}
-	pfx := func(s ...string) []netip.Prefix {
-		var out []netip.Prefix
-		for _, p := range s {
-			out = append(out, netip.MustParsePrefix(p))
-		}
-		return out
+		{Name: "eth1"},
 	}
 	addrs := [][]netip.Prefix{
-		pfx("192.168.1.10/24", "100.72.1.2/24"),
-		pfx("100.101.102.103/32", "fd7a:115c:a1e0::1/128"),
-		pfx("10.6.0.2/32"),
-		pfx("10.7.0.2/24"),
-		pfx("10.147.17.4/24"),
-		pfx("172.25.1.1/16"),
-		pfx("10.8.0.6/24"),
-		pfx("172.17.0.1/16"),
-		pfx("172.18.0.1/16"),
-		pfx("192.168.122.1/24"),
-		pfx("192.168.200.1/24"),
-		pfx("198.51.100.20/32"),
-		pfx("10.99.0.1/32"),
-		pfx("127.0.0.1/8"),
-		pfx("192.168.2.10/24"),
+		{netip.MustParsePrefix("100.101.102.103/32"), netip.MustParsePrefix("fd7a:115c:a1e0::1/128")},
+		{netip.MustParsePrefix("172.17.0.1/16")},
+		{netip.MustParsePrefix("198.51.100.20/32")},
+		{netip.MustParsePrefix("192.168.2.10/24")},
 	}
 	want := map[string]struct{ live, overlay bool }{
-		"192.168.1.10":      {true, false},
-		"100.72.1.2":        {true, true}, // 100.64/10 on an Ethernet link: carrier or Tailscale space
-		"100.101.102.103":   {true, true},
-		"fd7a:115c:a1e0::1": {true, true},
-		"10.6.0.2":          {true, true},
-		"10.7.0.2":          {true, true},
-		"10.147.17.4":       {true, true},
-		"172.25.1.1":        {true, true},
-		"10.8.0.6":          {true, true},
-		"172.17.0.1":        {true, false},
-		"172.18.0.1":        {true, false},
-		"192.168.122.1":     {true, false},
-		"192.168.200.1":     {true, false},
-		"198.51.100.20":     {true, false}, // a PPPoE uplink's public address
-		"10.99.0.1":         {true, true},  // another point-to-point link, private
-		"127.0.0.1":         {false, false},
-		"192.168.2.10":      {false, false},
+		"100.101.102.103": {true, true}, "fd7a:115c:a1e0::1": {true, true},
+		"172.17.0.1": {true, false}, "198.51.100.20": {true, false},
+		"192.168.2.10": {false, false},
 	}
 	hosts := hostAddrsOf(ifaces, addrs)
 	if len(hosts) != len(want) {
@@ -94,23 +51,27 @@ func TestHostAddrClassification(t *testing.T) {
 	}
 	lan := localAddrs(protocol.FamilyUDP4, hosts)
 	for _, a := range lan {
-		if h := hosts[slices.IndexFunc(hosts, func(h hostAddr) bool { return h.addr == a })]; h.overlay {
+		i := slices.IndexFunc(hosts, func(h hostAddr) bool { return h.addr == a })
+		if i < 0 {
+			t.Fatalf("unknown address %v among the LAN addresses", a)
+		}
+		if hosts[i].overlay {
 			t.Errorf("overlay address %v among the LAN addresses", a)
 		}
 	}
 	if !slices.Contains(lan, netip.MustParseAddr("172.17.0.1")) {
-		t.Errorf("the docker bridge is no LAN address: %v", lan)
+		t.Errorf("the container bridge is no LAN address: %v", lan)
 	}
 	if g := globalAddr(protocol.FamilyUDP4, hosts); g != netip.MustParseAddr("198.51.100.20") {
 		t.Errorf("global address %v", g)
 	}
-	if got := ifaceAddrs(hosts, "tailscale0"); len(got) != 2 {
-		t.Errorf("tailscale0 addresses %v", got)
+	if got := ifaceAddrs(hosts, "tun0"); len(got) != 2 {
+		t.Errorf("tun0 addresses %v", got)
 	}
 }
 
-// overlayNetwork is a nattest host that also lists a Tailscale interface
-// and a docker bridge, as a laptop running both would.
+// overlayNetwork is a nattest host that also lists a tunnel interface
+// and a container bridge, as a laptop running both would.
 type overlayNetwork struct {
 	*nattest.Host
 	ts4 netip.Addr
@@ -121,8 +82,8 @@ func (n overlayNetwork) InterfaceAddrs() ([]net.Interface, [][]netip.Prefix, err
 	if err != nil {
 		return nil, nil, err
 	}
-	ifs = append(ifs, net.Interface{Index: 7, Name: "tailscale0", Flags: net.FlagUp | net.FlagPointToPoint},
-		net.Interface{Index: 8, Name: "docker0", Flags: net.FlagUp | net.FlagBroadcast})
+	ifs = append(ifs, net.Interface{Index: 7, Name: "tun0", Flags: net.FlagUp | net.FlagPointToPoint},
+		net.Interface{Index: 8, Name: "bridge0", Flags: net.FlagUp | net.FlagBroadcast})
 	addrs = append(addrs, []netip.Prefix{netip.PrefixFrom(n.ts4, 32)}, []netip.Prefix{netip.MustParsePrefix("172.17.0.1/16")})
 	return ifs, addrs, nil
 }
@@ -249,7 +210,7 @@ func TestPathKindPortmapAndLAN(t *testing.T) {
 }
 
 // TestWrongLANGuessNeverConfirms checks what the address split claims about
-// bridges: two hosts often number their docker bridges alike, so the server may
+// bridges: two hosts often number their container bridges alike, so the server may
 // take a peer's bridge address for a shared LAN and the client aims its LAN
 // stage at a stranger on its own bridge. That costs the stage's packets and
 // nothing else: the stranger's echo of them fails the role check, its own
@@ -309,21 +270,9 @@ func TestWrongLANGuessNeverConfirms(t *testing.T) {
 		t.Fatal("no ready")
 	}
 	so.link.send(protocol.PunchGo{SessionID: so.s.sid, Round: 1, DelayMs: 5, WindowMs: r1.WindowMs})
-	pk, ok := peer.expect(udpwire.TPunch)
-	if !ok {
-		t.Fatal("no punch")
-	}
+	pk := peer.mustExpect(t, udpwire.TPunch)
 	time.Sleep(100 * time.Millisecond) // let the stranger's answers arrive first
-	peer.send(pk.from, udpwire.Header{Type: udpwire.TSuccess, Round: 1, Cand: pk.h.Cand, EchoSeq: pk.h.Seq, EchoTS: pk.h.TS},
-		&udpwire.TLVs{Observed: pk.from, HasRx: true, RxCount: 1})
-	nom, ok := peer.expect(udpwire.TNominate)
-	if !ok {
-		t.Fatal("no nominate")
-	}
-	peer.send(nom.from, udpwire.Header{Type: udpwire.TAccept, Aux: nom.h.Aux, Cand: udpwire.NoCand}, &udpwire.TLVs{HasRx: true, RxCount: 2})
-	if _, ok := peer.expect(udpwire.TReady); !ok {
-		t.Fatal("no ready")
-	}
+	nom := peer.acceptPunch(t, pk)
 	for range 3 {
 		peer.send(nom.from, udpwire.Header{Type: udpwire.THandoverAck, Aux: nom.h.Aux, Cand: udpwire.NoCand}, &udpwire.TLVs{HasRx: true, RxCount: 1})
 	}

@@ -209,6 +209,11 @@ func (p *pair) summaries() [2]*protocol.ProbeSummary {
 	p.r.t.Helper()
 	p.report(0)
 	p.report(1)
+	return p.readSummaries()
+}
+
+func (p *pair) readSummaries() [2]*protocol.ProbeSummary {
+	p.r.t.Helper()
 	var out [2]*protocol.ProbeSummary
 	for i := range 2 {
 		out[i] = expect[protocol.ProbeSummary](p.r.t, p.cl[i])
@@ -219,9 +224,13 @@ func (p *pair) summaries() [2]*protocol.ProbeSummary {
 // punching runs the session to round 1 and returns both go frames.
 func (p *pair) punching() [2]*protocol.PunchGo {
 	p.r.t.Helper()
-	sums := p.summaries()
+	return p.readyRoundOne(p.summaries(), 3)
+}
+
+func (p *pair) readyRoundOne(sums [2]*protocol.ProbeSummary, elapsedMs uint32) [2]*protocol.PunchGo {
+	p.r.t.Helper()
 	for i := range 2 {
-		send(p.r.t, p.cl[i], simclient.Ready(sums[i], roleOf(i), 3))
+		send(p.r.t, p.cl[i], simclient.Ready(sums[i], roleOf(i), elapsedMs))
 	}
 	var out [2]*protocol.PunchGo
 	for i := range 2 {

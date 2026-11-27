@@ -179,7 +179,7 @@ func (t *ObsTable) Endpoints() []protocol.Endpoint {
 
 // SelfReportedView is the family view of a client built from its own report
 // alone, for a family no server observation verifies: its provisional
-// traits and the endpoints Endpoints would list were every value it
+// traits and the addresses Endpoints would list were every value it
 // reports admitted, none of them verified — the observed values of its
 // probe rows, its STUN answers and its port mapping, the local-port guess,
 // the LAN addresses of its primary and sibling sockets and then the host's
@@ -337,8 +337,8 @@ func selfReportedSource(src Source) protocol.EndpointSource {
 
 // lanCandidate applies the LAN rule to a local socket address: a usable
 // target that is netaddr.Private, or a verified IP of a host without NAT.
-// The shared space 100.64/10 is no LAN: Tailscale and the carriers number
-// their overlays and subscribers there.
+// The shared space 100.64/10 is no LAN: overlays and carriers number
+// their hosts and subscribers there.
 func lanCandidate(a netip.AddrPort, verified []netip.Addr) bool {
 	ip := a.Addr().Unmap()
 	if !netaddr.UsableTarget(a) || netaddr.IsCGN(ip) {

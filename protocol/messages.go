@@ -254,7 +254,7 @@ type PunchResult struct {
 	Role       Role           `json:"role"`
 	Reason     Reason         `json:"code,omitempty"`        // required when !ok
 	Phase      Phase          `json:"phase"`                 // the client phase at the end
-	Detail     string         `json:"detail,omitempty"`      // <= 256 B, human readable, no key material
+	Detail     string         `json:"detail,omitempty"`      // <= 256 B, human-readable, no key material
 	Path       *PathInfo      `json:"path,omitempty"`        // required when ok, with confirmed_by
 	ExtraPaths []PathInfo     `json:"extra_paths,omitempty"` // only when ok: the other paths handed over with Path, <= MaxPaths-1, each with confirmed_by
 	Stats      Stats          `json:"stats"`

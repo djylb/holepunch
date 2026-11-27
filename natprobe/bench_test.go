@@ -219,7 +219,7 @@ func BenchmarkLoopbackEcho(b *testing.B) {
 	driveLoopback(b, srv.LocalAddr().(*net.UDPAddr).AddrPort(), pkts)
 }
 
-// driveLoopback sends pkts[i] from client i to to, keeping at most a window
+// driveLoopback sends pkts[i] from client i to the destination, keeping at most a window
 // of 64 datagrams unanswered, and reports the answers per second.
 func driveLoopback(b *testing.B, to netip.AddrPort, pkts [][][]byte) {
 	b.Helper()

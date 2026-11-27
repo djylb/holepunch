@@ -120,14 +120,7 @@ func TestNoObservers(t *testing.T) {
 	ps := w.startFor(so.s, so.role, testTimeouts(), nil)
 	ps.Probe.Observers = nil
 	so.open().send(ps)
-	pr := so.punchResult()
-	if pr.Reason != protocol.ReasonNoProbeEndpoint || pr.Phase != protocol.PhaseProbing {
-		t.Fatalf("punch_result %+v", pr)
-	}
-	e := so.wantError(so.result(5*time.Second), protocol.ReasonNoProbeEndpoint)
-	if e.Phase != protocol.PhaseProbing {
-		t.Fatalf("phase %s", e.Phase)
-	}
+	so.checkFailure(protocol.ReasonNoProbeEndpoint, protocol.PhaseProbing)
 }
 
 // Observers that never answer: the family fails probing within the probe
@@ -347,15 +340,7 @@ func TestGoPlanPlacement(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
-			w := newWorld(t)
-			so := newSolo(t, w, nil)
-			to := testTimeouts()
-			so.start(to)
-			_, self := so.report()
-			r1 := so.summary(self, fakePeer("203.0.113.99:4000"), to)
-			if _, ok := so.link.next(5*time.Second, protocol.MsgPunchReady); !ok {
-				t.Fatal("no ready")
-			}
+			so, r1 := readySolo(t, testTimeouts())
 			g := protocol.PunchGo{SessionID: so.s.sid, Round: c.round, WindowMs: r1.WindowMs}
 			if c.plan != nil {
 				p := r1.Clone()
@@ -437,15 +422,7 @@ func TestGoWindow(t *testing.T) {
 	}{{"round 1 longer", 1, 1}, {"round 1 shorter", 1, -100}, {"round 2 longer", 2, 1}, {"round 2 shorter", 2, -100}} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
-			w := newWorld(t)
-			so := newSolo(t, w, nil)
-			to := testTimeouts()
-			so.start(to)
-			_, self := so.report()
-			r1 := so.summary(self, fakePeer("203.0.113.99:4000"), to)
-			if _, ok := so.link.next(5*time.Second, protocol.MsgPunchReady); !ok {
-				t.Fatal("no ready")
-			}
+			so, r1 := readySolo(t, testTimeouts())
 			g := protocol.PunchGo{SessionID: so.s.sid, Round: c.round, WindowMs: uint16(int(r1.WindowMs) + c.delta)}
 			if c.round == 1 {
 				if _, err := msgframe.Encode(g); err != nil {
@@ -493,16 +470,9 @@ func TestBadMagic(t *testing.T) {
 // evidence.
 func TestPunchingSilentPeerAttribution(t *testing.T) {
 	t.Parallel()
-	w := newWorld(t)
-	so := newSolo(t, w, nil)
 	to := testTimeouts()
 	to.GoWaitMs = 500
-	so.start(to)
-	_, self := so.report()
-	r1 := so.summary(self, fakePeer("203.0.113.99:4000"), to)
-	if _, ok := so.link.next(5*time.Second, protocol.MsgPunchReady); !ok {
-		t.Fatal("no ready")
-	}
+	so, r1 := readySolo(t, to)
 	so.link.send(protocol.PunchGo{SessionID: so.s.sid, Round: 1, DelayMs: 10, WindowMs: r1.WindowMs, RTTMs: 4})
 	m, ok := so.link.next(5*time.Second, protocol.MsgRoundResult)
 	if !ok {
@@ -527,15 +497,7 @@ func TestPunchingSilentPeerAttribution(t *testing.T) {
 // grace, then control_interrupted; no new round starts.
 func TestControlCutWhilePunching(t *testing.T) {
 	t.Parallel()
-	w := newWorld(t)
-	so := newSolo(t, w, nil)
-	to := testTimeouts()
-	so.start(to)
-	_, self := so.report()
-	r1 := so.summary(self, fakePeer("203.0.113.99:4000"), to)
-	if _, ok := so.link.next(5*time.Second, protocol.MsgPunchReady); !ok {
-		t.Fatal("no ready")
-	}
+	so, r1 := readySolo(t, testTimeouts())
 	goSent := time.Now()
 	so.link.send(protocol.PunchGo{SessionID: so.s.sid, Round: 1, WindowMs: r1.WindowMs})
 	// Cut once round 1 runs, which go_received reports, however long the
@@ -567,15 +529,7 @@ func TestControlCutWhilePunching(t *testing.T) {
 // An abort while punching fails at once with its code.
 func TestAbortWhilePunching(t *testing.T) {
 	t.Parallel()
-	w := newWorld(t)
-	so := newSolo(t, w, nil)
-	to := testTimeouts()
-	so.start(to)
-	_, self := so.report()
-	r1 := so.summary(self, fakePeer("203.0.113.99:4000"), to)
-	if _, ok := so.link.next(5*time.Second, protocol.MsgPunchReady); !ok {
-		t.Fatal("no ready")
-	}
+	so, r1 := readySolo(t, testTimeouts())
 	so.link.send(protocol.PunchGo{SessionID: so.s.sid, Round: 1, WindowMs: r1.WindowMs})
 	so.link.send(protocol.Abort{SessionID: so.s.sid, By: protocol.RoleServer, Reason: protocol.ReasonHardSymmetricRandom})
 	e := so.wantError(so.result(5*time.Second), protocol.ReasonHardSymmetricRandom)

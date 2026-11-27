@@ -183,15 +183,7 @@ func TestSameNATPair(t *testing.T) {
 	cfg.Hairpin = true
 	router := w.n.NAT(cfg)
 	hosts := [2]*nattest.Host{router.Host(), router.Host()}
-	ps := &pairScript{w: w, timeouts: testTimeouts(), round: func(k int, r protocol.Role, views [2]protocol.PeerView) protocol.RoundPlan {
-		p := directPlan(k, r, views)
-		for _, e := range views[1-roleIndex(r)].Families[0].Endpoints {
-			if e.Source == protocol.EndpointLAN {
-				p.Sides[0].Stages[0].Targets = append(p.Sides[0].Stages[0].Targets, e.Addr)
-			}
-		}
-		return p
-	}}
+	ps := sameNATScript(w)
 	pr := runPairHosts(t, w, hosts, ps, nil)
 	defer pr.closeAll()
 	wantSuccess(t, pr)

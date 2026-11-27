@@ -27,7 +27,7 @@ const (
 	KindTargets        // a target or window port of a peer_targets assist
 	KindObserved       // verified observed public endpoint
 	KindLAN            // same-subnet LAN address
-	KindOverlay        // overlay address: Tailscale, WireGuard, ZeroTier, a virtual bridge, 100.64/10
+	KindOverlay        // overlay address on a tunnel or in shared address space
 )
 
 var kindNames = [...]string{"unknown", "birthday", "random", "predicted", "targets", "observed", "lan", "overlay"}

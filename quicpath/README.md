@@ -1,12 +1,11 @@
 # quicpath
 
-`github.com/djylb/holepunch/quicpath` runs QUIC ([quic-go](https://github.com/quic-go/quic-go))
+`github.com/djylb/holepunch/quicpath` runs QUIC
 on the UDP sockets a `holepunch.Session` hands over: one QUIC connection — a
 pipe — per confirmed path, mutually authenticated with certificate pins that
 travel through the coordinator.
 
-It is a separate module so that the holepunch module does not depend on
-quic-go.
+It is a separate module so that the holepunch module can be used without a QUIC implementation.
 
 ```sh
 go get github.com/djylb/holepunch/quicpath
@@ -16,14 +15,23 @@ go get github.com/djylb/holepunch/quicpath
 
 ```go
 id, err := quicpath.NewIdentity("my-app") // one identity serves any number of sessions
+if err != nil {
+	return err
+}
 
 sess, err := holepunch.Punch(ctx, ctl, holepunch.Options{
 	TransportMode: "quic",
 	TransportData: id.TransportData(), // announces the certificate pin to the peer
 })
-if err != nil { /* relay */ }
+if err != nil {
+	return err
+}
 
 conf, err := id.TLSConfig(sess.Result()) // pins the certificate the peer announced
+if err != nil {
+	_ = sess.Close()
+	return err
+}
 var conn *quicpath.Conn
 if sess.Result().Role == protocol.RoleInitiator {
 	conn, err = quicpath.Dial(ctx, sess, conf, nil)
@@ -37,6 +45,10 @@ if err != nil {
 defer conn.Close() // the QUIC connection, its transport, then the session
 
 st, err := conn.QUIC().OpenStreamSync(ctx)
+if err != nil {
+	return err
+}
+defer st.Close()
 ```
 
 - `Dial` (initiator) and `Accept` (responder) use confirmed paths and wait
@@ -114,7 +126,7 @@ requests to open a fresh session for that peer.
 `Conn.Done()` is closed when the pipe dies and `Conn.Err()` says why:
 `ErrIdleTimeout` (the path went silent), `ErrPeerClosed` (the peer closed or
 reset the connection), `ErrClosed` (closed on this side) — each wrapping
-quic-go's own error — or quic-go's error as is. An upper layer watches `Done`
+the underlying QUIC error — or the underlying error itself. An upper layer watches `Done`
 and replaces or drops the pipe.
 
 ## Several paths
@@ -125,11 +137,22 @@ QUIC transport per socket, and runs a pipe on any path:
 
 ```go
 ep, err := quicpath.NewEndpoint(sess, conf, nil)
+if err != nil {
+	_ = sess.Close()
+	return err
+}
 defer ep.Close() // every pipe, the transports, the session
 
+open := ep.Dial
+if sess.Result().Role == protocol.RoleResponder {
+	open = ep.Accept
+}
 for i := range ep.Paths() {
-	pipe, err := ep.Dial(ctx, i) // the responder calls ep.Accept(ctx, i)
-	// ...
+	pipe, err := open(ctx, i)
+	if err != nil {
+		return err
+	}
+	// Use pipe. The endpoint closes it when the session ends.
 }
 ```
 

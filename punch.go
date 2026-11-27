@@ -61,8 +61,7 @@ type Options struct {
 	// (protocol.Tighten).
 	Policy *protocol.Policy
 	// ExcludeOverlay leaves the host's overlay addresses out of the
-	// session: those on tunnel and overlay interfaces (Tailscale,
-	// WireGuard, ZeroTier, tun, utun) and in 100.64/10 are then neither
+	// session. Addresses on tunnel and overlay interfaces and in 100.64/10 are neither
 	// reported to the peer nor aimed at. The
 	// zero value includes them, ranked below the public and LAN paths: an
 	// overlay path wins only when nothing else answers or when its RTT is

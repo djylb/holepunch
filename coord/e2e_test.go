@@ -222,6 +222,9 @@ func (m upstreamMapper) Map(ctx context.Context, conn net.PacketConn, _ protocol
 // carrier NAT without hairpin. The coordinator pushes each home router's
 // mapping in the carrier network as peer_targets{source: portmap}, with
 // room in the round's grant; the clients send to them and connect there.
+// The coordinator and client integration suites run this topology in different harnesses.
+//
+//goland:noinspection DuplicatedCode
 func TestE2EUpstreamLAN(t *testing.T) {
 	t.Parallel()
 	w := newE2E(t)

@@ -7,7 +7,7 @@ import (
 )
 
 // Overlay interfaces are recognised by name, point-to-point links and the
-// 100.64/10 space; Docker and VM bridges are LANs; a point-to-point uplink
+// 100.64/10 space; container and VM bridges are LANs; a point-to-point uplink
 // that carries the host's public address is public; loopback and down
 // interfaces are not usable.
 func TestClassify(t *testing.T) {
@@ -20,7 +20,7 @@ func TestClassify(t *testing.T) {
 		{Name: "ztks54inm2", Flags: up | net.FlagBroadcast},
 		{Name: "ZeroTier One [8056c2e21c000001]", Flags: up},
 		{Name: "tun0", Flags: up | net.FlagPointToPoint},
-		{Name: "docker0", Flags: up | net.FlagBroadcast},
+		{Name: "bridge0", Flags: up | net.FlagBroadcast},
 		{Name: "br-5f0e1c2d3b4a", Flags: up | net.FlagBroadcast},
 		{Name: "virbr0", Flags: up | net.FlagBroadcast},
 		{Name: "vmnet8", Flags: up | net.FlagBroadcast},
@@ -58,7 +58,7 @@ func TestClassify(t *testing.T) {
 		kind   Kind
 	}{
 		"192.168.1.10":      {true, LAN},
-		"100.72.1.2":        {true, Overlay}, // 100.64/10 on an Ethernet link: carrier or Tailscale space
+		"100.72.1.2":        {true, Overlay}, // 100.64/10 on an Ethernet link: carrier or overlay space
 		"100.101.102.103":   {true, Overlay},
 		"fd7a:115c:a1e0::1": {true, Overlay},
 		"10.6.0.2":          {true, Overlay},

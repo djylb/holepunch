@@ -565,7 +565,7 @@ func TestUnverifiedOverlayCeiling(t *testing.T) {
 	}
 }
 
-// TestPlannerOutputSanitized: an unknown advice is dropped rather than
+// TestPlannerOutputSanitized: an unknown advice value is dropped rather than
 // failing the summary's encoding, and a stop detail is cut to what
 // punch_abort carries.
 func TestPlannerOutputSanitized(t *testing.T) {

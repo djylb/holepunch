@@ -125,7 +125,7 @@ func (fr *familyRound) pacedItems(t netip.AddrPort, cand uint16, reps int, start
 	return out
 }
 
-// spread returns reps offsets from from, evenly over the rest of the
+// spread returns reps offsets starting at from, evenly over the rest of the
 // round's window: the first at once.
 func (fr *familyRound) spread(from time.Time, reps int) []time.Duration {
 	rest := max(fr.run.end.Sub(from), 0)

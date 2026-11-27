@@ -271,9 +271,10 @@ func TestBlockedInterceptDoesNotReadAfterRelease(t *testing.T) {
 // the rest does not arrive in time, Release says the stream is unreturnable.
 func TestReleaseWaitsForFrameBoundary(t *testing.T) {
 	frame := frameBytes(wiretype.PunchGo, `{"round":1,"padding":"xxxxxxxx"}`)
-	t.Run("rest arrives within the grace", func(t *testing.T) {
+	partialFrame := func(t *testing.T) (net.Conn, net.Conn, *Conn) {
+		t.Helper()
 		a, b := net.Pipe()
-		defer func() { _ = b.Close() }()
+		t.Cleanup(func() { _ = b.Close() })
 		c := mustConn(t, a, ConnOptions{Side: SideClient})
 		if _, err := b.Write(frame[:HeaderSize+4]); err != nil {
 			t.Fatal(err)
@@ -283,6 +284,11 @@ func TestReleaseWaitsForFrameBoundary(t *testing.T) {
 			defer c.rmu.Unlock()
 			return c.rmid
 		})
+		return a, b, c
+	}
+
+	t.Run("rest arrives within the grace", func(t *testing.T) {
+		a, b, c := partialFrame(t)
 		rel := make(chan error, 1)
 		go func() { rel <- c.Release() }()
 		testkit.WaitFor(t, "Release to wait for the frame boundary", func() bool {
@@ -304,17 +310,7 @@ func TestReleaseWaitsForFrameBoundary(t *testing.T) {
 		}
 	})
 	t.Run("rest arrives too late", func(t *testing.T) {
-		a, b := net.Pipe()
-		defer func() { _ = b.Close() }()
-		c := mustConn(t, a, ConnOptions{Side: SideClient})
-		if _, err := b.Write(frame[:HeaderSize+4]); err != nil {
-			t.Fatal(err)
-		}
-		testkit.WaitFor(t, "the reader to be inside the frame", func() bool {
-			c.rmu.Lock()
-			defer c.rmu.Unlock()
-			return c.rmid
-		})
+		_, _, c := partialFrame(t)
 		start := time.Now()
 		err := c.Release()
 		if !errors.Is(err, ErrUnreturnable) {

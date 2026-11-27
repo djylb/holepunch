@@ -27,8 +27,8 @@ func (s *scope) declare(name string) {
 
 // local reports whether name is declared in s or an enclosing local scope.
 func (s *scope) local(name string) bool {
-	for ; s != nil; s = s.parent {
-		if s.names[name] {
+	for cur := s; cur != nil; cur = cur.parent {
+		if cur.names[name] {
 			return true
 		}
 	}

@@ -101,8 +101,7 @@ func Private(a netip.Addr) bool {
 func Public(a netip.Addr) bool { return ScopeOf(a) == ScopeGlobal }
 
 // IsCGN reports whether a is in the RFC 6598 shared address space
-// 100.64.0.0/10 that carrier-grade NATs, and overlays such as Tailscale,
-// number their hosts in.
+// 100.64.0.0/10 used by carrier-grade NATs and overlays.
 func IsCGN(a netip.Addr) bool {
 	return cgn.Contains(a.Unmap())
 }
@@ -152,7 +151,7 @@ const (
 	PortRange   = 65536 - MinUserPort
 )
 
-// PortDelta is b − a the short way round the allocator's wrapping range: a
+// PortDelta is the shortest signed distance from a to b in the allocator's wrapping range: a
 // downward allocator that wrapped from 1024 to 65535 moved one step, not
 // 64511.
 func PortDelta(a, b uint16) int {

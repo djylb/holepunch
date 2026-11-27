@@ -20,16 +20,9 @@ const fiProbeRecv = "probe.recv"
 // soloToGo runs a solo session up to its first go towards a silent peer.
 func soloToGo(t *testing.T) *solo {
 	t.Helper()
-	w := newWorld(t)
-	so := newSolo(t, w, nil)
 	to := testTimeouts()
 	to.GoWaitMs = 500
-	so.start(to)
-	_, self := so.report()
-	r1 := so.summary(self, fakePeer("203.0.113.99:4000"), to)
-	if _, ok := so.link.next(5*time.Second, protocol.MsgPunchReady); !ok {
-		t.Fatal("no ready")
-	}
+	so, r1 := readySolo(t, to)
 	so.link.send(protocol.PunchGo{SessionID: so.s.sid, Round: 1, WindowMs: r1.WindowMs})
 	return so
 }

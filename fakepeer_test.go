@@ -110,7 +110,26 @@ func (p *udpPeer) expect(typ udpwire.Type) (peerPkt, bool) {
 	}
 }
 
-// fakeView is a verified peer view of the udpPeer.
+func (p *udpPeer) mustExpect(t *testing.T, typ udpwire.Type) peerPkt {
+	t.Helper()
+	pkt, ok := p.expect(typ)
+	if !ok {
+		t.Fatalf("missing packet of type %v", typ)
+	}
+	return pkt
+}
+
+func (p *udpPeer) acceptPunch(t *testing.T, pk peerPkt) peerPkt {
+	t.Helper()
+	p.send(pk.from, udpwire.Header{Type: udpwire.TSuccess, Round: 1, Cand: pk.h.Cand, EchoSeq: pk.h.Seq, EchoTS: pk.h.TS},
+		&udpwire.TLVs{Observed: pk.from, HasRx: true, RxCount: 1})
+	nom := p.mustExpect(t, udpwire.TNominate)
+	p.send(nom.from, udpwire.Header{Type: udpwire.TAccept, Aux: nom.h.Aux, Cand: udpwire.NoCand}, &udpwire.TLVs{HasRx: true, RxCount: 2})
+	p.mustExpect(t, udpwire.TReady)
+	return nom
+}
+
+// view returns a verified view of the peer.
 func (p *udpPeer) view() protocol.PeerView {
 	return fakePeer(p.addr.String())
 }
@@ -171,20 +190,7 @@ func TestInitiatorHandoverEvidence(t *testing.T) {
 			t.Parallel()
 			so, peer, self := soloWithPeer(t, protocol.RoleInitiator, nil, testTimeouts())
 			me := clientAddr(self)
-			pk, ok := peer.expect(udpwire.TPunch)
-			if !ok {
-				t.Fatal("no punch")
-			}
-			peer.send(pk.from, udpwire.Header{Type: udpwire.TSuccess, Round: 1, Cand: pk.h.Cand, EchoSeq: pk.h.Seq, EchoTS: pk.h.TS},
-				&udpwire.TLVs{Observed: pk.from, HasRx: true, RxCount: 1})
-			nom, ok := peer.expect(udpwire.TNominate)
-			if !ok {
-				t.Fatal("no nominate")
-			}
-			peer.send(nom.from, udpwire.Header{Type: udpwire.TAccept, Aux: nom.h.Aux, Cand: udpwire.NoCand}, &udpwire.TLVs{HasRx: true, RxCount: 2})
-			if _, ok := peer.expect(udpwire.TReady); !ok {
-				t.Fatal("no ready")
-			}
+			nom := peer.acceptPunch(t, peer.mustExpect(t, udpwire.TPunch))
 			c.onRdy(peer, nom.from, nom.h.Aux)
 			m, ok := so.link.next(5*time.Second, protocol.MsgRoundResult)
 			if !ok || m.(*protocol.RoundResult).Status != protocol.RoundConfirmed || m.(*protocol.RoundResult).Path == nil {
@@ -240,14 +246,7 @@ func TestHandoverTimeout(t *testing.T) {
 		}
 	}()
 	defer close(stop)
-	pr := so.punchResult()
-	if pr.Reason != protocol.ReasonHandoverTimeout || pr.Phase != protocol.PhaseHandover {
-		t.Fatalf("punch_result %+v", pr)
-	}
-	e := so.wantError(so.result(5*time.Second), protocol.ReasonHandoverTimeout)
-	if e.Phase != protocol.PhaseHandover {
-		t.Fatalf("phase %s", e.Phase)
-	}
+	so.checkFailure(protocol.ReasonHandoverTimeout, protocol.PhaseHandover)
 }
 
 // The responder side: adopt the nomination, confirm on ready, burst acks,
@@ -366,20 +365,7 @@ func TestReadFailedNoQuiet(t *testing.T) {
 	so, peer, _ := soloWithPeer(t, protocol.RoleInitiator, nil, to, func(o *Options) {
 		o.Network = brokenReads{o.Network, &broken}
 	})
-	pk, ok := peer.expect(udpwire.TPunch)
-	if !ok {
-		t.Fatal("no punch")
-	}
-	peer.send(pk.from, udpwire.Header{Type: udpwire.TSuccess, Round: 1, Cand: pk.h.Cand, EchoSeq: pk.h.Seq, EchoTS: pk.h.TS},
-		&udpwire.TLVs{Observed: pk.from, HasRx: true, RxCount: 1})
-	nom, ok := peer.expect(udpwire.TNominate)
-	if !ok {
-		t.Fatal("no nominate")
-	}
-	peer.send(nom.from, udpwire.Header{Type: udpwire.TAccept, Aux: nom.h.Aux, Cand: udpwire.NoCand}, &udpwire.TLVs{HasRx: true, RxCount: 2})
-	if _, ok := peer.expect(udpwire.TReady); !ok {
-		t.Fatal("no ready")
-	}
+	nom := peer.acceptPunch(t, peer.mustExpect(t, udpwire.TPunch))
 	broken.Store(true)
 	peer.send(nom.from, udpwire.Header{Type: udpwire.TAccept, Aux: nom.h.Aux, Cand: udpwire.NoCand}, nil) // wakes the read
 	e := so.wantError(so.result(5*time.Second), protocol.ReasonHandoverTimeout)

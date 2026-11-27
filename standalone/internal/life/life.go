@@ -194,6 +194,9 @@ func (g *Group) Close(join time.Duration) error {
 	return g.closeErr
 }
 
+// The standalone module uses only the public library API.
+//
+//goland:noinspection DuplicatedCode
 func (g *Group) shutdown(join time.Duration) error {
 	if join <= 0 {
 		join = joinTimeout
@@ -403,6 +406,9 @@ func InterruptRead(ctx context.Context, c interface{ SetReadDeadline(t time.Time
 
 // Interrupt runs setDeadline with a past time when ctx ends. Its restore
 // waits for that call before clearing the same deadline.
+// The standalone module owns the callback and cannot share library internals.
+//
+//goland:noinspection DuplicatedCode
 func Interrupt(ctx context.Context, setDeadline func(time.Time) error) (restore func() error) {
 	done := make(chan struct{})
 	stop := context.AfterFunc(ctx, func() {

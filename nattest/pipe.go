@@ -9,6 +9,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/djylb/holepunch/internal/deadline"
 )
 
 // defaultPipeBuffer is the per-direction buffer of a pipe.
@@ -88,7 +90,7 @@ type PipeConn struct {
 	closed       bool          // guarded by p.mu
 	closedCh     chan struct{} // closed with closed
 	writing      chan struct{} // holds a token while a Write runs
-	rd, wd       deadline
+	rd, wd       deadline.Signal
 }
 
 // Pipe creates a bidirectional, in-order byte stream between two ends, for
@@ -114,7 +116,7 @@ func (n *Network) Pipe(cfg PipeConfig) (a, b *PipeConn) {
 		return &PipeConn{
 			p: p, tx: tx, rx: rx, host: h, laddr: laddr, raddr: raddr,
 			closedCh: make(chan struct{}), writing: make(chan struct{}, 1),
-			rd: newDeadline(), wd: newDeadline(),
+			rd: deadline.New(), wd: deadline.New(),
 		}
 	}
 	a = newEnd(p.ab, p.ba, cfg.A, addrA, addrB)
@@ -242,8 +244,8 @@ func (c *PipeConn) Read(b []byte) (int, error) {
 			p.mu.Unlock()
 			return 0, io.EOF
 		}
-		rd := c.rd.wait()
-		if isClosed(rd) {
+		rd := c.rd.Wait()
+		if deadline.ChannelClosed(rd) {
 			p.mu.Unlock()
 			return 0, c.opErr("read", os.ErrDeadlineExceeded)
 		}
@@ -295,7 +297,7 @@ func (c *PipeConn) Write(b []byte) (int, error) {
 	written := 0
 	for {
 		p.mu.Lock()
-		wd := c.wd.wait()
+		wd := c.wd.Wait()
 		if err := c.writeErrLocked(wd); err != nil {
 			p.mu.Unlock()
 			return written, err
@@ -344,7 +346,7 @@ func (c *PipeConn) lockWrite() error {
 		default:
 		}
 		p.mu.Lock()
-		wd := c.wd.wait()
+		wd := c.wd.Wait()
 		err := c.writeErrLocked(wd)
 		p.mu.Unlock()
 		if err != nil {
@@ -370,7 +372,7 @@ func (c *PipeConn) writeErrLocked(wd <-chan struct{}) error {
 		return c.opErr("write", syscall.ECONNRESET)
 	case c.tx.readerClosed:
 		return c.opErr("write", syscall.EPIPE)
-	case isClosed(wd):
+	case deadline.ChannelClosed(wd):
 		return c.opErr("write", os.ErrDeadlineExceeded)
 	}
 	return nil
@@ -395,19 +397,18 @@ func (c *PipeConn) Close() error {
 		p.emit(&pipeChunk{pipe: p, dir: c.tx, fin: true}, p.arrival(c.tx))
 	}
 	p.mu.Unlock()
-	c.release()
-	return nil
+	return c.release()
 }
 
 // release stops the end's deadline timers and detaches it from its host.
-func (c *PipeConn) release() {
-	c.rd.stop()
-	c.wd.stop()
+func (c *PipeConn) release() error {
+	err := stopDeadlines(&c.rd, &c.wd)
 	if c.host != nil {
 		c.host.mu.Lock()
 		delete(c.host.pipes, c)
 		c.host.mu.Unlock()
 	}
+	return err
 }
 
 // Cut breaks the link: reads on both ends return io.EOF and writes
@@ -464,8 +465,7 @@ func (c *PipeConn) SetReadDeadline(t time.Time) error {
 	if c.isClosed() {
 		return c.opErr("set", net.ErrClosed)
 	}
-	c.rd.set(c.p.n, t)
-	return nil
+	return c.p.n.setDeadline(&c.rd, t)
 }
 
 // SetWriteDeadline implements net.Conn on the network's clock.
@@ -473,8 +473,7 @@ func (c *PipeConn) SetWriteDeadline(t time.Time) error {
 	if c.isClosed() {
 		return c.opErr("set", net.ErrClosed)
 	}
-	c.wd.set(c.p.n, t)
-	return nil
+	return c.p.n.setDeadline(&c.wd, t)
 }
 
 func (c *PipeConn) isClosed() bool {
@@ -501,6 +500,6 @@ func (p *pipe) shutdown() {
 	p.ab.ready, p.ba.ready = nil, nil
 	p.mu.Unlock()
 	for _, c := range ends {
-		c.release()
+		_ = c.release() // shutdown continues closing the remaining ends
 	}
 }

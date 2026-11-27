@@ -41,7 +41,7 @@ func (f *Flags) Register(fs *flag.FlagSet) {
 	fs.StringVar(&f.ServerName, "server-name", "", "TLS name of the server (default: the host of -server)")
 	fs.StringVar(&f.LocalIP, "local-ip", "", "preferred local IP for the punched UDP socket")
 	fs.StringVar(&f.LocalIface, "local-interface", "", "preferred network interface for the punched UDP socket")
-	fs.BoolVar(&f.NoOverlay, "exclude-overlay", false, "never punch through tunnel or overlay interfaces (Tailscale, WireGuard, ZeroTier, 100.64/10)")
+	fs.BoolVar(&f.NoOverlay, "exclude-overlay", false, "never punch through tunnel or overlay interfaces or shared address space")
 	fs.BoolVar(&f.ThirdPartySTUN, "third-party-stun", false, "allow plaintext mapping queries to configured STUN servers")
 	fs.BoolVar(&f.AcceptBackground, "accept-background", false, "accept background sessions for extended reconnect attempts")
 	fs.BoolVar(&f.PortMap, "portmap", false, "ask the gateway for a port mapping (UPnP, NAT-PMP, PCP)")

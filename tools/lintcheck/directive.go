@@ -92,7 +92,7 @@ func (c *checker) directives(p *pkg, report bool) {
 					}
 					continue
 				}
-				msg := ""
+				var msg string
 				switch {
 				case name != dirCallback && name != dirNetImpl:
 					msg = "unknown directive " + directivePrefix + name + " (known: callback, netimpl)"
@@ -100,7 +100,7 @@ func (c *checker) directives(p *pkg, report bool) {
 					msg = directivePrefix + name + " takes no arguments"
 				case name == dirCallback:
 					msg = c.registerCallback(p, funcs[g], members[g])
-				case name == dirNetImpl:
+				default:
 					msg = c.registerNetImpl(p, funcs[g])
 				}
 				if msg != "" && report {

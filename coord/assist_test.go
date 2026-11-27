@@ -5,12 +5,11 @@ import (
 	"errors"
 	"net"
 	"net/netip"
-
-	"github.com/djylb/holepunch/internal/controlwire"
 	"strings"
 	"testing"
 
 	"github.com/djylb/holepunch/coord/internal/simclient"
+	"github.com/djylb/holepunch/internal/controlwire"
 	"github.com/djylb/holepunch/internal/nat"
 	"github.com/djylb/holepunch/internal/testkit"
 	"github.com/djylb/holepunch/internal/wiretype"

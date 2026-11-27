@@ -282,7 +282,15 @@ func (m *memory) Recommend(key StrategyKey, ladder []plan.VariantID) []plan.Vari
 // Report implements StrategyMemory, at most ReportsPerMin times per key and
 // minute.
 func (m *memory) Report(key StrategyKey, v plan.VariantID, r MemoryResult) {
-	if r != MemSuccess && r != MemFailure && r != MemHalfConfirmed {
+	var gain int8
+	switch r {
+	case MemSuccess:
+		gain = m.cfg.SuccessGain
+	case MemFailure:
+		gain = -m.cfg.FailurePenalty
+	case MemHalfConfirmed:
+		gain = m.cfg.SuccessGain / 2
+	default: // Neutral and unknown outcomes carry no scoring evidence.
 		return
 	}
 	now := m.cfg.Clock.Now().Unix()
@@ -297,13 +305,6 @@ func (m *memory) Report(key StrategyKey, v plan.VariantID, r MemoryResult) {
 		return
 	}
 	e.reports++
-	gain := -m.cfg.FailurePenalty
-	switch r {
-	case MemSuccess:
-		gain = m.cfg.SuccessGain
-	case MemHalfConfirmed:
-		gain = m.cfg.SuccessGain / 2
-	}
 	e.add(v, gain, m.cfg.ScoreMin, m.cfg.ScoreMax)
 }
 

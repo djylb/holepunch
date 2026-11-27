@@ -185,14 +185,10 @@ func (l *traitsLog) Recall(natprobe.TraitsKey) (protocol.Traits, bool) {
 	return protocol.Traits{}, false
 }
 
-// TestNatprobeEndToEnd: with a real natprobe on a simulated Internet, the
-// summaries carry the verified (cookie-echoed) endpoints, the default
-// planner aims only at them, sandwich probes become a window, a drifted
-// mapping is pushed after the next go, the traits memory learns only the
-// session's own evidence, and the registry entry goes with the session.
-func TestNatprobeEndToEnd(t *testing.T) {
+func probeNetwork(t *testing.T) (*nattest.Network, *natprobe.Registry, *natprobe.Server) {
+	t.Helper()
 	n := nattest.NewNetwork()
-	defer func() { _ = n.Close() }()
+	t.Cleanup(func() { _ = n.Close() })
 	server := n.PublicHost(netip.IPv4Unspecified())
 	reg := natprobe.NewRegistry(natprobe.RegistryConfig{})
 	srv, err := natprobe.NewServer(natprobe.ServerConfig{Registry: reg, PortCount: 2, Listen: server.Listen,
@@ -203,7 +199,17 @@ func TestNatprobeEndToEnd(t *testing.T) {
 	if err := srv.Start(); err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = srv.Close() }()
+	t.Cleanup(func() { _ = srv.Close() })
+	return n, reg, srv
+}
+
+// TestNatprobeEndToEnd: with a real natprobe on a simulated Internet, the
+// summaries carry the verified (cookie-echoed) endpoints, the default
+// planner aims only at them, sandwich probes become a window, a drifted
+// mapping is pushed after the next go, the traits memory learns only the
+// session's own evidence, and the registry entry goes with the session.
+func TestNatprobeEndToEnd(t *testing.T) {
+	n, reg, srv := probeNetwork(t)
 	tl := &traitsLog{}
 	r := newRig(t, withRegistry(reg), func(c *Config) {
 		c.TraitsMemory = tl
@@ -633,16 +639,7 @@ func TestTraitsCorrectionSources(t *testing.T) {
 		rep := newUDPClient(t, n.PublicHost(), p.starts[i]).probeReport(p.starts[i])
 		send(t, p.cl[i], &rep)
 	}
-	var sums [2]*protocol.ProbeSummary
-	for i := range 2 {
-		sums[i] = expect[protocol.ProbeSummary](t, p.cl[i])
-	}
-	for i := range 2 {
-		send(t, p.cl[i], simclient.Ready(sums[i], roleOf(i), 1))
-	}
-	for i := range 2 {
-		expect[protocol.PunchGo](t, p.cl[i])
-	}
+	p.readyRoundOne(p.readSummaries(), 1)
 	p.confirm(0, 1)
 	p.confirm(1, 1)
 	eim := protocol.MapEIM
@@ -670,19 +667,7 @@ func TestTraitsCorrectionSources(t *testing.T) {
 // initiator as peer_targets{source: drift}, and only then becomes the
 // planner's first endpoint of the responder, with a punch-time sample.
 func TestRemapPushedAfterEcho(t *testing.T) {
-	n := nattest.NewNetwork()
-	defer func() { _ = n.Close() }()
-	server := n.PublicHost(netip.IPv4Unspecified())
-	reg := natprobe.NewRegistry(natprobe.RegistryConfig{})
-	srv, err := natprobe.NewServer(natprobe.ServerConfig{Registry: reg, PortCount: 2, Listen: server.Listen,
-		Groups: []natprobe.ObserverGroup{{Bind: server.Addrs()[0]}}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := srv.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = srv.Close() }()
+	n, reg, srv := probeNetwork(t)
 	r := newRig(t, withRegistry(reg), func(c *Config) {
 		c.DefaultProbe = protocol.ProbeSpec{Observers: srv.Observers(protocol.FamilyUDP4), ExtraReply: true}
 	})

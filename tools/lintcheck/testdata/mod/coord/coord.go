@@ -10,6 +10,9 @@ import (
 	"example.com/mod/internal/life"
 )
 
+// The checker walks the receiver methods without constructing an instance.
+//
+//goland:noinspection GoUnusedType
 type relay struct {
 	mu   sync.Mutex
 	opts struct{ OnProgress func(string) }
@@ -26,12 +29,19 @@ func (r *relay) forward() error {
 	return fmt.Errorf("plain call")
 }
 
+// The checker parses this fixture function without calling it.
+//
+//goland:noinspection GoUnusedFunction
 func tune() { conf.Limit = 5 }
 
+// The checker parses this fixture function without calling it.
 // dialOut is not in a package that may implement the network.
 //
 //holepunch:netimpl // want "directive"
+//goland:noinspection GoUnusedFunction
 func dialOut() {
-	c, _ := net.Dial("udp", "x:1") // want "nodirectnet"
-	_ = c
+	c, err := net.Dial("udp", "x:1") // want "nodirectnet"
+	if err == nil {
+		_ = c.Close()
+	}
 }

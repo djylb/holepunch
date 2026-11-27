@@ -33,6 +33,9 @@ func InterruptRead(ctx context.Context, c Deadliner) (restore func() error) {
 
 // InterruptDeadline interrupts the operations covered by set and restores the zero deadline.
 // Its restore function has the ordering and error semantics of InterruptRead.
+// Each module owns the cancellation callback and its join.
+//
+//goland:noinspection DuplicatedCode
 func InterruptDeadline(ctx context.Context, set func(time.Time) error) func() error {
 	done := make(chan struct{})
 	stop := context.AfterFunc(ctx, func() {

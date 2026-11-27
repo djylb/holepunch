@@ -58,11 +58,12 @@ func systemGateway(iface net.Interface) (netip.Addr, error) {
 			return netip.Addr{}, ErrRouteTableTooLarge
 		}
 		buf := make([]byte, size)
-		if err := read(buf); err != 0 {
-			if err == syscall.ENOMEM {
-				continue
-			}
-			return netip.Addr{}, err
+		switch errno := read(buf); errno {
+		case 0:
+		case syscall.ENOMEM:
+			continue
+		default:
+			return netip.Addr{}, errno
 		}
 		if size > uintptr(len(buf)) {
 			return netip.Addr{}, ErrRouteTableIncomplete

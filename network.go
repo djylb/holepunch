@@ -76,7 +76,7 @@ type Network interface {
 	// hostaddr.Interfaces does. The library classifies them with
 	// hostaddr.Classify, from the name and the flags net.FlagUp,
 	// net.FlagLoopback and net.FlagPointToPoint: overlay addresses —
-	// Tailscale, WireGuard, ZeroTier, other tunnels, 100.64/10 — are kept
+	// tunnel interfaces and shared address space — are kept
 	// apart from the LAN ones (Options.ExcludeOverlay), and
 	// Options.LocalInterface is looked up by name. SystemNetwork's works on
 	// Android 11 and later too (hostaddr.Interfaces), where an interface

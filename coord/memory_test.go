@@ -196,16 +196,7 @@ func TestMemoryFeedback(t *testing.T) {
 		}
 		p.report(0, fams[0])
 		p.report(1, fams[1])
-		var sums [2]*protocol.ProbeSummary
-		for i := range 2 {
-			sums[i] = expect[protocol.ProbeSummary](t, p.cl[i])
-		}
-		for i := range 2 {
-			send(t, p.cl[i], simclient.Ready(sums[i], roleOf(i), 1))
-		}
-		for i := range 2 {
-			expect[protocol.PunchGo](t, p.cl[i])
-		}
+		p.readyRoundOne(p.readSummaries(), 1)
 		k := uint8(1)
 		for ; int(k) < rounds; k++ {
 			p.endRound(k, [2]simclient.Outcome{fired(5), fired(5)})

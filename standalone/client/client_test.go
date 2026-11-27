@@ -159,6 +159,17 @@ func TestOpenServe(t *testing.T) {
 	}
 }
 
+func openRegisteredHost(t *testing.T, w *testworld.World) {
+	t.Helper()
+	testkit.WaitFor(t, "the host to register", func() bool { return len(w.Broker.Snapshot().Hosts) == 1 })
+	dialC := w.Client(w.NATHost(nattest.FullCone()), nil)
+	s, err := dialC.Open(context.Background(), client.OpenRequest{HostID: "office"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+}
+
 // TestCloseStuckHandler: Close cancels the Handlers' context and
 // closes their sessions; a Handler that ignores both cannot hold Close for
 // more than its 2 s bound, and is reported.
@@ -173,17 +184,11 @@ func TestCloseStuckHandler(t *testing.T) {
 		<-release // ignores its context
 		returned.Store(true)
 	})
-	testkit.WaitFor(t, "the host to register", func() bool { return len(w.Broker.Snapshot().Hosts) == 1 })
-	dialC := w.Client(w.NATHost(nattest.FullCone()), nil)
-	s, err := dialC.Open(context.Background(), client.OpenRequest{HostID: "office"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = s.Close() }()
+	openRegisteredHost(t, w)
 	<-entered
 
 	start := time.Now()
-	err = hostC.Close()
+	err := hostC.Close()
 	d := time.Since(start)
 	// Close waits its 2 s bound, not for the Handler, which only returns
 	// once released below; the upper bound is slack for a loaded machine.
@@ -222,13 +227,7 @@ func TestCloseCancelsHandler(t *testing.T) {
 		close(entered)
 		<-ctx.Done()
 	})
-	testkit.WaitFor(t, "the host to register", func() bool { return len(w.Broker.Snapshot().Hosts) == 1 })
-	dialC := w.Client(w.NATHost(nattest.FullCone()), nil)
-	s, err := dialC.Open(context.Background(), client.OpenRequest{HostID: "office"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = s.Close() }()
+	openRegisteredHost(t, w)
 	<-entered
 	// A Handler left running would hold Close for its 2 s bound and make
 	// it fail with ErrCloseTimeout.

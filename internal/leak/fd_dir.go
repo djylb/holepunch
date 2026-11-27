@@ -15,8 +15,8 @@ func OpenFDs() (int, error) {
 	if err != nil {
 		return 0, fmt.Errorf("leak: count file descriptors: %w", err)
 	}
-	// The listing includes the descriptors used to read it: one on linux,
-	// two on darwin, where the directory is read through a duplicate. They
+	// The listing includes the descriptors used to read it: one on Linux,
+	// two on Darwin, where the directory is read through a duplicate. They
 	// are closed by now, so only the descriptors still open are counted.
 	n := 0
 	var st syscall.Stat_t

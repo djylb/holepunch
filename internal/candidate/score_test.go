@@ -80,21 +80,7 @@ func TestWinnerBeforeConfirm(t *testing.T) {
 
 // A repeated accept in the Readying phase re-sends ready (rate-limited).
 func TestRepeatedAcceptResendsReady(t *testing.T) {
-	m := NewManager(Config{Role: protocol.RoleInitiator})
-	base := time.Unix(0, 0)
-	loc, rem := ap("192.0.2.1:5000"), ap("203.0.113.9:40000")
-	m.Success(base, loc, rem, protocol.FamilyUDP4, 40*time.Millisecond)
-	for ms := 0; ms <= 200 && m.Phase() != PhaseReadying; ms++ {
-		now := base.Add(time.Duration(ms) * time.Millisecond)
-		for _, a := range m.Tick(now) {
-			if a.Kind == SendNominate && m.Phase() == PhaseNominating {
-				m.RecvAccept(now, a.Epoch, rem, 0)
-			}
-		}
-	}
-	if m.Phase() != PhaseReadying {
-		t.Fatalf("phase %v, want readying", m.Phase())
-	}
+	m, base, rem := readyInitiator(t)
 	// a repeated accept >= 20 ms after the last ready re-sends ready.
 	acts := m.RecvAccept(base.Add(500*time.Millisecond), m.Epoch(), rem, 0)
 	if count(acts, SendReady) != 1 {

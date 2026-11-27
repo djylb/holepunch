@@ -60,9 +60,8 @@ func TestPairOrders(t *testing.T) {
 	}
 }
 
-// pairs counts the initiator positions j whose mapping and the responder
-// mapping it targets target each other when the two NATs run dI and dR
-// positions ahead of the predictions.
+// pairs counts initiator positions j at which each mapping targets the other
+// when the two NATs run dI and dR positions ahead of their predictions.
 func pairs(pi, tau []int, dI, dR int) int {
 	n, m := len(pi), 0
 	for j, p := range pi {

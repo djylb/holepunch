@@ -222,8 +222,9 @@ func (lf *lockFlow) branch(s *ast.BranchStmt, held lockSet) (lockSet, bool) {
 	case token.GOTO:
 		// The state at the label is unknown; the path ends here.
 		return held, true
+	default: // fallthrough: the clause's state reaches the switch exit
+		return held, false
 	}
-	return held, false // fallthrough: the clause's state reaches the switch exit
 }
 
 // loopExit is the state after a loop: it may run zero times, end its body

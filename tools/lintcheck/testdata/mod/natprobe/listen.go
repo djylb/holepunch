@@ -3,9 +3,10 @@ package natprobe
 
 import "net"
 
-// Listen is natprobe's default listener.
+// Listen exercises an allowed network call in the default listener.
 //
 //holepunch:netimpl
+//goland:noinspection GoUnusedExportedFunction
 func Listen(addr *net.UDPAddr) (*net.UDPConn, error) {
 	return net.ListenUDP("udp", addr)
 }

@@ -7,7 +7,7 @@ import "context"
 type Group struct{ ctx context.Context }
 
 // Go is the one place allowed to start goroutines.
-func (g *Group) Go(name string, fn func(ctx context.Context)) bool {
+func (g *Group) Go(_ string, fn func(ctx context.Context)) bool {
 	go fn(g.ctx)
 	return true
 }
@@ -17,7 +17,9 @@ func (g *Group) Close() {
 	go func() {}() // want "nobarego"
 }
 
-// Go is a function, not the method.
+// Go exercises the checker's distinction between a function and a method.
+//
+//goland:noinspection GoUnusedExportedFunction
 func Go(fn func()) {
 	go fn() // want "nobarego"
 }
@@ -25,7 +27,7 @@ func Go(fn func()) {
 // Safe calls user code.
 //
 //holepunch:callback
-func Safe(where string, fn func()) error {
+func Safe(_ string, fn func()) error {
 	fn()
 	return nil
 }

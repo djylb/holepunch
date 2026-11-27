@@ -14,6 +14,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/djylb/holepunch/internal/deadline"
 	"github.com/djylb/holepunch/internal/udpwire"
 	"github.com/djylb/holepunch/nattest"
 	"github.com/djylb/holepunch/protocol"
@@ -172,8 +173,8 @@ func TestSharedPortsRoute(t *testing.T) {
 	send(peer, []byte("z-writer"))
 	want(b, "z-writer")
 	noRead(t, a)
-	// a claims peer; b cannot. Peer's datagrams go to a but those b, still
-	// punching, classifies.
+	// a claims peer; b cannot. Datagrams from the claimed peer go to a, except
+	// those that b authenticates while punching.
 	if !a.claim([]netip.AddrPort{peerAP}) {
 		t.Fatal("claim refused")
 	}
@@ -744,7 +745,7 @@ type deadlineHook struct {
 
 func (c deadlineHook) SetWriteDeadline(at time.Time) error { return c.set(at) }
 func TestSharedReentrantWriteDeadline(t *testing.T) {
-	c := &sharedConn{closed: make(chan struct{}), wdWait: newDeadline(), sh: &portShare{}}
+	c := &sharedConn{closed: make(chan struct{}), wdWait: deadline.New(), sh: &portShare{}}
 	next := time.Now().Add(time.Hour)
 	var applied time.Time
 	c.sh.conn = deadlineHook{set: func(at time.Time) error {
@@ -795,6 +796,9 @@ func TestSharedEnvelopeOptIn(t *testing.T) {
 	sh := &portShare{sp: new(SharedPorts), classify: newBucket(2, 2)}
 	strict := sh.add(tagged("A"), false)
 	legacy := sh.add(tagged("B"), true)
+	if strict == nil || legacy == nil {
+		t.Fatal("could not register both shared sockets")
+	}
 	src := netip.AddrPortFrom(netip.IPv4Unspecified(), 1)
 	sh.route(rt.codec.Wrap(nil, hp("A")), src)
 	sh.route(rt.codec.Wrap(nil, hp("B")), src)

@@ -1,15 +1,14 @@
 // Package hostaddr lists the addresses of this host's network interfaces
 // and tells what kind of network each one is on: loopback, a LAN, the public
-// Internet, or an overlay — a tunnel or mesh VPN such as Tailscale,
-// WireGuard or ZeroTier.
+// Internet, or an overlay — a tunnel or mesh VPN.
 //
 // The kind matters to a peer-to-peer program: a LAN address reaches peers on
 // the same network directly, a public one is the host itself on the
 // Internet, and an overlay address reaches peers only through the overlay,
 // which may relay. Overlays are recognised by interface name, by
 // point-to-point links that carry a private address, and by the shared
-// address space 100.64.0.0/10 that Tailscale and carrier-grade NATs number
-// from. Docker and virtual-machine bridges are LANs: traffic over them is
+// address space 100.64.0.0/10 used by overlays and carrier-grade NATs.
+// Container and virtual-machine bridges are LANs: traffic over them is
 // direct, between a host and its containers or machines.
 //
 // The package depends on the standard library only, starts no goroutine and
@@ -155,8 +154,8 @@ func KindOf(ifc net.Interface, a netip.Addr) Kind {
 // address: on an interface whose name marks a tunnel or overlay (see
 // OverlayName), on a point-to-point interface unless a is a public address
 // — the link of a PPPoE or cellular uplink carries the host's own public
-// address — or in the shared space 100.64.0.0/10, where Tailscale and
-// carriers number their overlays and subscribers.
+// address — or in the shared space 100.64.0.0/10, used by overlays
+// and carrier-grade NATs.
 func IsOverlay(ifc net.Interface, a netip.Addr) bool {
 	a = a.Unmap()
 	return inCGN(a) || OverlayName(ifc.Name) ||
@@ -164,10 +163,7 @@ func IsOverlay(ifc net.Interface, a netip.Addr) bool {
 }
 
 // OverlayName reports whether an interface name marks a tunnel or overlay
-// interface, by its prefix, compared case-insensitively: Tailscale
-// (tailscale0 on Linux, "Tailscale" on Windows), utun on Apple systems
-// (Tailscale, WireGuard and other VPNs), WireGuard (wg0), ZeroTier (zt… on
-// Unix, "ZeroTier One" on Windows) and tun devices.
+// interface. It compares known device-name prefixes case-insensitively.
 func OverlayName(name string) bool {
 	name = strings.ToLower(name)
 	for _, p := range [...]string{"tailscale", "utun", "wg", "zt", "zerotier", "tun"} {

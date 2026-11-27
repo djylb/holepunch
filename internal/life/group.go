@@ -198,6 +198,9 @@ func (g *Group) Close(join time.Duration) error {
 	return g.closeErr
 }
 
+// Both modules join workers independently to keep their internals private.
+//
+//goland:noinspection DuplicatedCode
 func (g *Group) shutdown(join time.Duration) error {
 	if join <= 0 {
 		join = JoinTimeout

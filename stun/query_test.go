@@ -220,7 +220,10 @@ type restoreFailure struct{ net.PacketConn }
 func (c restoreFailure) SetDeadline(time.Time) error { return net.ErrClosed }
 func TestQueryRestoreFailure(t *testing.T) {
 	got, err := Query(t.Context(), restoreFailure{client(t)}, reflector(t, 0))
-	if got.IsValid() || !errors.Is(err, net.ErrClosed) {
+	if !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("restore error = %v, want %v", err, net.ErrClosed)
+	}
+	if got != (netip.AddrPort{}) {
 		t.Fatalf("mapped %v, err %v", got, err)
 	}
 }

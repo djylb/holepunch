@@ -76,7 +76,7 @@ func freshPairClass(pairClass string, a, b protocol.Traits) string {
 // own fresh sockets when it keeps their ports — paired with the peer's
 // when the peer does too, aimed at the peer's first Direct target
 // otherwise — or the stage aiming at the peer's fresh sockets. nil when
-// neither side keeps fresh ports or there is nothing to aim at.
+// neither side keeps fresh ports, or when there is nothing to aim at.
 func freshStage(st stageTmpl, ttl uint8, self, peer protocol.Traits, targets []netip.AddrPort, ip netip.Addr, blocked bool) *protocol.Stage {
 	out := protocol.Stage{AtMs: st.atMs, Count: st.count, Repeats: st.repeats, TTL: ttl}
 	switch {

@@ -327,7 +327,7 @@ func TestOpenFDsAndCheckFDs(t *testing.T) {
 	}
 	base, err := OpenFDs()
 	if errors.Is(err, errors.ErrUnsupported) {
-		t.Skip(err) // descriptors are counted on darwin and linux only
+		t.Skip(err) // descriptors are counted on Darwin and Linux only
 	}
 	if err != nil {
 		t.Fatal(err)

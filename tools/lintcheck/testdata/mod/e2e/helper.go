@@ -5,6 +5,9 @@ import "time"
 
 var state int
 
+// The checker parses this fixture function without calling it.
+//
+//goland:noinspection GoUnusedFunction
 func helper() {
 	state++
 	go helper()

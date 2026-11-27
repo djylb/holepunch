@@ -433,13 +433,19 @@ func TestWriteErrors(t *testing.T) {
 	}
 }
 
+func sandwichRig(t *testing.T) (*rig, *handle, *client) {
+	t.Helper()
+	r := newRig(t, rigOpts{reg: RegistryConfig{SessionRate: Rate{PerSec: 1e6, Burst: 1e6}}})
+	h := register(t, r.reg, "s1", tok(1), rt(1))
+	c := newClient(t, tok(1), rt(1), udpwire.RoleInitiator)
+	return r, h, c
+}
+
 // Sandwich events queue (8), are delivered outside the reader's
 // locks one session at a time and dropped when the queue is full; a blocked
 // sink never blocks the other readers.
 func TestSandwichQueue(t *testing.T) {
-	r := newRig(t, rigOpts{reg: RegistryConfig{SessionRate: Rate{PerSec: 1e6, Burst: 1e6}}})
-	h := register(t, r.reg, "s1", tok(1), rt(1))
-	c := newClient(t, tok(1), rt(1), udpwire.RoleInitiator)
+	r, h, c := sandwichRig(t)
 	sw := &[2]uint8{1, nat.SandwichBefore}
 	// before a sink: queued, then delivered by the attach
 	r.deliver(0, c.probe(probetest.Probe{Sandwich: sw}), srcA)
@@ -614,9 +620,7 @@ func TestSessionRateConcurrentReaders(t *testing.T) {
 // No sink call starts after Handle.Close returned, even when a reader
 // or the attach is in the middle of delivering a queue.
 func TestSandwichNoDeliveryAfterClose(t *testing.T) {
-	r := newRig(t, rigOpts{reg: RegistryConfig{SessionRate: Rate{PerSec: 1e6, Burst: 1e6}}})
-	h := register(t, r.reg, "s1", tok(1), rt(1))
-	c := newClient(t, tok(1), rt(1), udpwire.RoleInitiator)
+	r, h, c := sandwichRig(t)
 	sw := &[2]uint8{1, nat.SandwichBefore}
 	r.deliver(0, c.probe(probetest.Probe{Sandwich: sw}), srcA)
 	r.deliver(0, c.probe(probetest.Probe{Sandwich: sw}), srcA)
@@ -647,9 +651,7 @@ func TestSandwichNoDeliveryAfterClose(t *testing.T) {
 // The capacity bounds every event the sink has not consumed, the one in
 // the sink included: more than 8 unconsumed are dropped.
 func TestSandwichQueueBoundCountsInFlight(t *testing.T) {
-	r := newRig(t, rigOpts{reg: RegistryConfig{SessionRate: Rate{PerSec: 1e6, Burst: 1e6}}})
-	h := register(t, r.reg, "s1", tok(1), rt(1))
-	c := newClient(t, tok(1), rt(1), udpwire.RoleInitiator)
+	r, h, c := sandwichRig(t)
 	sw := &[2]uint8{1, nat.SandwichBefore}
 	for range 8 {
 		r.deliver(0, c.probe(probetest.Probe{Sandwich: sw}), srcA)

@@ -12,5 +12,7 @@ func main() {
 	calls++
 	go main()
 	time.Sleep(1)
-	_, _ = net.Dial("udp", "x:1")
+	if c, err := net.Dial("udp", "x:1"); err == nil {
+		_ = c.Close()
+	}
 }

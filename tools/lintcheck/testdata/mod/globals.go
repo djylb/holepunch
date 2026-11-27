@@ -6,7 +6,10 @@ import (
 	"sync/atomic"
 )
 
-var ErrClosed = errors.New("closed")
+// ErrStopped exercises the checker's exception for sentinel errors.
+//
+//goland:noinspection GoUnusedGlobalVariable
+var ErrStopped = errors.New("stopped")
 var errTimeout = &timeoutError{}
 var phases = map[string]int{"a": 1}
 var table = [3]int{1, 2, 3}
@@ -26,13 +29,28 @@ var boxed = new(int)            // want "noglobalstate"
 var aliased = &table            // want "noglobalstate"
 var escaped int                 // want "noglobalstate"
 var appended []int              // want "noglobalstate"
-var swapped = 1                 // want "noglobalstate"
-var removed = map[int]bool{}    // want "noglobalstate"
-var ranged int                  // want "noglobalstate"
-var hook = func() {}            // want "noglobalstate"
-var Exported = 1                // want "noglobalstate"
-var lazyHits int                // want "noglobalstate"
-var registered int              // want "noglobalstate"
+
+// A write-only global exercises multiple assignment in the checker.
+//
+//goland:noinspection GoUnusedGlobalVariable
+var swapped = 1 // want "noglobalstate"
+
+var removed = map[int]bool{} // want "noglobalstate"
+
+// A write-only global exercises assignment in a range clause.
+//
+//goland:noinspection GoUnusedGlobalVariable
+var ranged int // want "noglobalstate"
+
+var hook = func() {} // want "noglobalstate"
+
+// Exported exercises a write from an external test package.
+//
+//goland:noinspection GoUnusedGlobalVariable
+var Exported = 1 // want "noglobalstate"
+
+var lazyHits int   // want "noglobalstate"
+var registered int // want "noglobalstate"
 var initRan int
 var handlers []func()
 
@@ -51,37 +69,70 @@ func init() {
 	handlers = append(handlers, func() { registered++ })
 }
 
+// The checker parses this fixture function without calling it.
+//
+//goland:noinspection GoUnusedFunction
 func bump() { counter++ }
 
+// The checker parses this fixture function without calling it.
+//
+//goland:noinspection GoUnusedFunction
 func register(k string) { registry[k] = phases[k] }
 
+// The checker parses this fixture function without calling it.
+//
+//goland:noinspection GoUnusedFunction
 func shadow() {
 	table := []int{0}
 	table[0] = 1
 }
 
+// The checker parses this fixture function without calling it.
+//
+//goland:noinspection GoUnusedFunction
 func paramShadow(counter int) int {
 	counter++
 	return counter
 }
 
+// The checker parses this fixture function without calling it.
+//
+//goland:noinspection GoUnusedFunction
 func readAll() int {
 	return table[0] + len(initOnly) + int(hits.Load()) + *boxed + len(events) + aliased[0]
 }
 
+// The checker parses this fixture function without calling it.
+//
+//goland:noinspection GoUnusedFunction
 func escape() *int { return &escaped }
 
+// The checker parses this fixture function without calling it.
+//
+//goland:noinspection GoUnusedFunction
 func grow() []int { return append(appended, 1) }
 
+// The checker parses this fixture function without calling it.
+//
+//goland:noinspection GoUnusedFunction
 func swap() { swapped, _ = 2, 3 }
 
+// The checker parses this fixture function without calling it.
+//
+//goland:noinspection GoUnusedFunction
 func drop() { delete(removed, 1) }
 
+// The checker parses this fixture function without calling it.
+//
+//goland:noinspection GoUnusedFunction
 func rangeInto(xs []int) {
 	for _, ranged = range xs {
 	}
 }
 
+// The checker parses this fixture function without calling it.
+//
+//goland:noinspection GoUnusedFunction
 func usePools() {
 	b := bufPool.Get()
 	bufPool.Put(b)

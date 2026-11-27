@@ -92,9 +92,6 @@ func (n *Network) now() time.Duration {
 // wall converts network time to an instant of the network's clock.
 func (n *Network) wall(d time.Duration) time.Time { return n.base.Add(d) }
 
-// until returns how long it is until t on the network's clock.
-func (n *Network) until(t time.Time) time.Duration { return t.Sub(n.clock.Now()) }
-
 // rng returns the random source of one component. Deriving every source from
 // the seed and the component's identity keeps a component's draws independent
 // of how much randomness the others consumed.

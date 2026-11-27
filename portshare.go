@@ -13,10 +13,12 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/djylb/holepunch/internal/deadline"
 	"github.com/djylb/holepunch/internal/life"
 	"github.com/djylb/holepunch/internal/netaddr"
 	"github.com/djylb/holepunch/internal/udpwire"
 	"github.com/djylb/holepunch/udpsock"
+	"github.com/djylb/timeshim"
 )
 
 // ErrLocalPortUnavailable is reached through Error.Err (errors.Is) when the
@@ -200,7 +202,7 @@ func waitFor(ctx context.Context, ch <-chan struct{}) bool {
 	case <-ch:
 		return true
 	case <-ctx.Done():
-		return isClosed(ch)
+		return deadline.ChannelClosed(ch)
 	}
 }
 
@@ -251,7 +253,7 @@ func (sp *SharedPorts) forget(sh *portShare) {
 // add makes a new member; nil when the socket is closing.
 func (sh *portShare) add(accept packetDecoder, envelopes bool) *sharedConn {
 	c := &sharedConn{sh: sh, accept: accept, q: make(chan receivedDatagram, shareQueue),
-		closed: make(chan struct{}), rd: newDeadline(), wdWait: newDeadline()}
+		closed: make(chan struct{}), rd: deadline.New(), wdWait: deadline.New()}
 	sh.mu.Lock()
 	defer sh.mu.Unlock()
 	if sh.closing {
@@ -470,18 +472,18 @@ func (sh *portShare) report(err error) {
 func (sh *portShare) acquire(c *sharedConn) error {
 	select {
 	case sh.turn <- struct{}{}:
-		if isClosed(c.closed) {
+		if deadline.ChannelClosed(c.closed) {
 			<-sh.turn
 			return net.ErrClosed
 		}
-		if isClosed(c.wdWait.wait()) {
+		if deadline.ChannelClosed(c.wdWait.Wait()) {
 			<-sh.turn
 			return os.ErrDeadlineExceeded
 		}
 		return nil
 	case <-c.closed:
 		return net.ErrClosed
-	case <-c.wdWait.wait():
+	case <-c.wdWait.Wait():
 		return os.ErrDeadlineExceeded
 	}
 }
@@ -544,7 +546,7 @@ type sharedConn struct {
 	accept packetDecoder // the session's classifier; read by the reader only
 	q      chan receivedDatagram
 	closed chan struct{}
-	rd     deadline
+	rd     deadline.Signal
 
 	claims atomic.Pointer[map[netip.AddrPort]struct{}] // immutable snapshot for readers
 	wrote  map[netip.AddrPort]struct{}                 // guarded by sh.mu
@@ -555,7 +557,7 @@ type sharedConn struct {
 
 	wdMu        sync.Mutex
 	wd          time.Time
-	wdWait      deadline
+	wdWait      deadline.Signal
 	deadlineOps sync.WaitGroup // joined before releasing the physical write turn
 	applying    bool           // guarded by wdMu; a physical deadline update is in flight
 	writing     bool           // guarded by wdMu for the duration of the physical write
@@ -565,7 +567,7 @@ type sharedConn struct {
 func (c *sharedConn) deliver(it receivedDatagram) {
 	c.deliveryMu.Lock()
 	defer c.deliveryMu.Unlock()
-	if isClosed(c.closed) {
+	if deadline.ChannelClosed(c.closed) {
 		return
 	}
 	select {
@@ -593,7 +595,7 @@ func (c *sharedConn) claim(remotes []netip.AddrPort) bool {
 	sh := c.sh
 	sh.mu.Lock()
 	defer sh.mu.Unlock()
-	if isClosed(c.closed) {
+	if deadline.ChannelClosed(c.closed) {
 		return false
 	}
 	for r := range m {
@@ -621,11 +623,11 @@ func (c *sharedConn) ReadFromUDPAddrPort(p []byte) (int, netip.AddrPort, error) 
 
 func (c *sharedConn) receive() receivedDatagram {
 	for {
-		if isClosed(c.closed) {
+		if deadline.ChannelClosed(c.closed) {
 			return receivedDatagram{err: net.ErrClosed}
 		}
-		deadline := c.rd.wait()
-		if isClosed(deadline) {
+		expires := c.rd.Wait()
+		if deadline.ChannelClosed(expires) {
 			return receivedDatagram{err: os.ErrDeadlineExceeded}
 		}
 		var d receivedDatagram
@@ -634,7 +636,7 @@ func (c *sharedConn) receive() receivedDatagram {
 		case d, ok = <-c.q:
 		case <-c.closed:
 			return receivedDatagram{err: net.ErrClosed}
-		case <-deadline:
+		case <-expires:
 			return receivedDatagram{err: os.ErrDeadlineExceeded}
 		case <-c.sh.dead:
 			select {
@@ -671,7 +673,7 @@ func (c *sharedConn) ReadFrom(p []byte) (int, net.Addr, error) {
 
 // WriteToUDPAddrPort writes p to `to` on the shared socket.
 func (c *sharedConn) WriteToUDPAddrPort(p []byte, to netip.AddrPort) (int, error) {
-	if isClosed(c.closed) {
+	if deadline.ChannelClosed(c.closed) {
 		return 0, net.ErrClosed
 	}
 	to = netaddr.Canon(to)
@@ -679,7 +681,7 @@ func (c *sharedConn) WriteToUDPAddrPort(p []byte, to netip.AddrPort) (int, error
 	if err == nil {
 		c.noteWrote(to)
 	}
-	if isClosed(c.closed) && err != nil {
+	if deadline.ChannelClosed(c.closed) && err != nil {
 		return n, net.ErrClosed
 	}
 	return n, err
@@ -700,7 +702,7 @@ func (c *sharedConn) noteWrote(to netip.AddrPort) {
 	sh := c.sh
 	sh.mu.Lock()
 	defer sh.mu.Unlock()
-	if isClosed(c.closed) || c.claims.Load() != nil || len(c.wrote) >= shareMaxWrites {
+	if deadline.ChannelClosed(c.closed) || c.claims.Load() != nil || len(c.wrote) >= shareMaxWrites {
 		return
 	}
 	if _, ok := c.wrote[to]; ok {
@@ -722,9 +724,9 @@ func (c *sharedConn) Close() error {
 		return net.ErrClosed
 	}
 	close(c.closed)
-	c.rd.stop()
+	c.rd.Stop()
 	c.wdMu.Lock()
-	c.wdWait.stop()
+	c.wdWait.Stop()
 	c.wd = aLongTimeAgo
 	err := c.applyDeadlineLocked()
 	c.sh.remove(c)
@@ -748,10 +750,10 @@ func (c *sharedConn) SetDeadline(t time.Time) error {
 // SetReadDeadline sets c's own read deadline; a past one wakes a blocked
 // read at once.
 func (c *sharedConn) SetReadDeadline(t time.Time) error {
-	if isClosed(c.closed) {
+	if deadline.ChannelClosed(c.closed) {
 		return net.ErrClosed
 	}
-	c.rd.set(t)
+	c.rd.Set(timeshim.Real, t)
 	return nil
 }
 
@@ -759,12 +761,12 @@ func (c *sharedConn) SetReadDeadline(t time.Time) error {
 // socket for each of c's writes.
 func (c *sharedConn) SetWriteDeadline(t time.Time) error {
 	c.wdMu.Lock()
-	if isClosed(c.closed) {
+	if deadline.ChannelClosed(c.closed) {
 		c.wdMu.Unlock()
 		return net.ErrClosed
 	}
 	c.wd = t
-	c.wdWait.set(t)
+	c.wdWait.Set(timeshim.Real, t)
 	return c.applyDeadlineLocked()
 }
 
@@ -798,7 +800,7 @@ func (c *sharedConn) applyDeadlineLocked() error {
 
 func (c *sharedConn) beginWrite() error {
 	c.wdMu.Lock()
-	if isClosed(c.closed) {
+	if deadline.ChannelClosed(c.closed) {
 		c.wdMu.Unlock()
 		return net.ErrClosed
 	}
@@ -807,7 +809,7 @@ func (c *sharedConn) beginWrite() error {
 		c.endWrite()
 		return err
 	}
-	if isClosed(c.closed) {
+	if deadline.ChannelClosed(c.closed) {
 		c.endWrite()
 		return net.ErrClosed
 	}
@@ -824,7 +826,7 @@ func (c *sharedConn) endWrite() {
 // SetHopLimit implements HopLimiter: c's writes leave with hops (0: the
 // socket's default).
 func (c *sharedConn) SetHopLimit(hops int) error {
-	if isClosed(c.closed) {
+	if deadline.ChannelClosed(c.closed) {
 		return net.ErrClosed
 	}
 	return c.sh.setHop(c, hops)
@@ -850,74 +852,5 @@ func sharedDecoder(codec *udpwire.Codec) packetDecoder {
 	scratch := make([]byte, udpwire.MaxPlaintext)
 	return func(pkt []byte, out *openedPacket) udpwire.DecodeError {
 		return codec.Open(pkt, scratch, &out.h, &out.t)
-	}
-}
-
-// deadline is a resettable read deadline in the style of net.Pipe: a
-// channel closed once the deadline has passed. Moving the deadline keeps
-// the channel while it is open, so blocked reads see the new time without
-// being woken.
-type deadline struct {
-	timer   *time.Timer
-	cancel  chan struct{}
-	mu      sync.Mutex
-	stopped bool
-}
-
-func newDeadline() deadline { return deadline{cancel: make(chan struct{})} }
-
-func isClosed(c <-chan struct{}) bool {
-	select {
-	case <-c:
-		return true
-	default:
-		return false
-	}
-}
-
-// set moves the deadline to t; the zero t removes it.
-func (d *deadline) set(t time.Time) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.stopped {
-		return
-	}
-	if d.timer != nil && !d.timer.Stop() {
-		<-d.cancel // the timer fired: wait for its close
-	}
-	d.timer = nil
-	closed := isClosed(d.cancel)
-	if t.IsZero() {
-		if closed {
-			d.cancel = make(chan struct{})
-		}
-		return
-	}
-	if dur := time.Until(t); dur > 0 {
-		if closed {
-			d.cancel = make(chan struct{})
-		}
-		cancel := d.cancel
-		d.timer = time.AfterFunc(dur, func() { close(cancel) })
-		return
-	}
-	if !closed {
-		close(d.cancel)
-	}
-}
-
-func (d *deadline) wait() <-chan struct{} {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.cancel
-}
-
-func (d *deadline) stop() {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	d.stopped = true
-	if d.timer != nil {
-		d.timer.Stop()
-		d.timer = nil
 	}
 }

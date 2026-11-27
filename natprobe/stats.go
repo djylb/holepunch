@@ -38,6 +38,9 @@ type readerStats struct {
 }
 
 // addTo adds r's counters to st.
+// Each atomic counter contributes to a distinct named statistic.
+//
+//goland:noinspection DuplicatedCode
 func (r *readerStats) addTo(st *ServerStats) {
 	st.PacketsIn += r.packetsIn.Load()
 	st.BytesIn += r.bytesIn.Load()

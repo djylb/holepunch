@@ -407,11 +407,15 @@ func TestLateAltAfterSolicitedIsNotEIF(t *testing.T) {
 	rs.step(0) // SEND0
 	at := func(d time.Duration) time.Time { return s.start.Add(d) }
 	pub := netip.MustParseAddrPort("203.0.113.5:40000")
-	var rec0 *probeRec
-	for _, r := range rs.recs {
+	ack := func(r *probeRec) {
 		rs.handle(inbound{sock: r.tg.sockID, from: r.tg.obs.Addr, h: udpwire.Header{Type: udpwire.TProbeAck, Role: udpwire.RoleServer,
 			Sock: r.tg.sockID, Aux: uint16(r.tg.obs.ID), Seq: 100 + r.seq, EchoSeq: r.seq, EchoTS: r.ts,
 			FB: r.want == wantAlt}, t: udpwire.TLVs{Observed: pub, Cookie: 7}, at: at(40 * ms)})
+	}
+
+	var rec0 *probeRec
+	for _, r := range rs.recs {
+		ack(r)
 		if r.want == wantAlt {
 			rec0 = r
 		}
@@ -444,9 +448,7 @@ func TestLateAltAfterSolicitedIsNotEIF(t *testing.T) {
 				Role: udpwire.RoleServer, Sock: r.tg.sockID, Aux: uint16(r.tg.obs.ID), Seq: 999, EchoSeq: r.seq, EchoTS: r.ts},
 				t: udpwire.TLVs{Observed: pub}, at: at(30 * ms)})
 		}
-		rs.handle(inbound{sock: r.tg.sockID, from: r.tg.obs.Addr, h: udpwire.Header{Type: udpwire.TProbeAck, Role: udpwire.RoleServer,
-			Sock: r.tg.sockID, Aux: uint16(r.tg.obs.ID), Seq: 100 + r.seq, EchoSeq: r.seq, EchoTS: r.ts,
-			FB: r.want == wantAlt}, t: udpwire.TLVs{Observed: pub, Cookie: 7}, at: at(40 * ms)})
+		ack(r)
 	}
 	if tr := rs.table.Classify(); tr.Filtering != protocol.FiltEIF {
 		t.Fatalf("an unsolicited alt reply: filtering %v/%v, want eif", tr.Filtering, tr.FilteringConf)
