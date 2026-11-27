@@ -414,7 +414,7 @@ func (m Assist) origin() (string, Role, bool) { return m.SessionID, m.Role, true
 
 func (c ControlSpec) validate(path string) error {
 	if c.Version != wiretype.Version {
-		return &ValidationError{Reason: ReasonControlVersionMismatch, Detail: path + ".version",
+		return &ValidationError{Reason: ReasonControlVersionMismatch, Detail: Detail(path + ".version"),
 			Msg: fmt.Sprintf("%d != frame major %d", c.Version, wiretype.Version)}
 	}
 	if len(c.Features) > maxFeatures {
@@ -1015,7 +1015,7 @@ func checkDistinctFamily[T any](path string, fam Family, earlier []T, familyOf f
 }
 
 // isName reports whether s matches [a-z][a-z0-9_]{0,max-1}.
-func isName(s string, limit int) bool {
+func isName[S ~string](s S, limit int) bool {
 	if len(s) < 1 || len(s) > limit || s[0] < 'a' || s[0] > 'z' {
 		return false
 	}

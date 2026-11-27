@@ -1,20 +1,25 @@
 package quicpath_test
 
 import (
+	"bytes"
 	"context"
-	"crypto/tls"
+	"crypto/rand"
 	"errors"
+	"fmt"
 	"io"
+	"net"
 	"net/netip"
+	"slices"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/quic-go/quic-go"
-
 	"github.com/djylb/holepunch"
 	"github.com/djylb/holepunch/coord"
+	"github.com/djylb/holepunch/holepunchtest"
+	"github.com/djylb/holepunch/internal/controlwire"
 	"github.com/djylb/holepunch/internal/goroutines"
+	"github.com/djylb/holepunch/internal/msgframe"
 	"github.com/djylb/holepunch/natprobe"
 	"github.com/djylb/holepunch/nattest"
 	"github.com/djylb/holepunch/protocol"
@@ -23,212 +28,296 @@ import (
 
 func TestMain(m *testing.M) { goroutines.VerifyTestMain(m) }
 
-// alpn is the application protocol of the tests.
-const alpn = "quicpath-test"
-
-// world is a simulated Internet with a holepunch server (natprobe and a
-// coordinator) on a public host. The test's cleanup closes everything.
-type world struct {
-	wrapNetwork func(holepunch.Network) holepunch.Network
-	n           *nattest.Network
-	server      *nattest.Host
-	co          *coord.Coordinator
+type rig struct {
+	ctx    context.Context
+	wg     sync.WaitGroup
+	host   *coord.Host
+	net    *nattest.Network
+	nats   [2]*nattest.NAT
+	hosts  [2]*nattest.Host
+	ep     [2]*quicpath.Endpoint
+	opt    [2]quicpath.PathOptions
+	stream [2]bool
+	// Sent by the host to one endpoint. Each test installs its hooks
+	// before starting a pair.
+	frame [2]func(protocol.Message)
 }
 
-func newWorld(t *testing.T) *world {
+type configure func(side int, cfg *quicpath.EndpointConfig)
+
+func newRig(t *testing.T, hairpin bool, setup configure) *rig {
 	t.Helper()
-	w := &world{n: nattest.NewNetwork(nattest.WithSeed(1))}
-	t.Cleanup(func() { _ = w.n.Close() })
-	w.server = w.n.PublicHost(netip.IPv4Unspecified())
-	reg := natprobe.NewRegistry(natprobe.RegistryConfig{})
-	probe, err := natprobe.NewServer(natprobe.ServerConfig{
-		Registry: reg, Groups: []natprobe.ObserverGroup{{Bind: w.server.Addrs()[0]}},
-		Listen: w.server.Listen, SourceRate: natprobe.Rate{PerSec: -1},
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	r := &rig{ctx: ctx, net: nattest.NewNetwork(nattest.WithSeed(1))}
+	t.Cleanup(func() {
+		cancel()
+		r.wg.Wait()
+		for i, h := range r.hosts {
+			if h != nil && h.OpenSockets() != 0 {
+				t.Errorf("side %d leaked %d sockets", i, h.OpenSockets())
+			}
+		}
+		if err := r.net.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	server := r.net.PublicHost(netip.IPv4Unspecified())
+	var err error
+	r.host, err = coord.NewHost(ctx, coord.HostConfig{
+		Env: holepunch.Env{Net: server}, Policy: holepunchtest.AllowAll(),
+		Groups: []natprobe.ObserverGroup{{Bind: server.Addrs()[0]}},
+		Timeouts: protocol.Timeouts{ProbeTimeoutMs: 600, SummaryWaitMs: 3000, GoWaitMs: 1500, HandshakeTimeoutMs: 4000,
+			HandoverTimeoutMs: 1500, TransportTimeoutMs: 2000, MaxRounds: 3},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = probe.Close() })
-	if err := probe.Start(); err != nil {
-		t.Fatal(err)
-	}
-	w.co, err = coord.New(coord.Config{Registry: reg, DefaultProbe: probe.ProbeSpec(), Timeouts: protocol.Timeouts{
-		ProbeTimeoutMs: 600, SummaryWaitMs: 3000, GoWaitMs: 1500, HandshakeTimeoutMs: 4000,
-		HandoverTimeoutMs: 1500, TransportTimeoutMs: 3000, MaxRounds: 3,
-	}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = w.co.Close() })
-	return w
-}
-
-// side is one client of a punch.
-type side struct {
-	host *nattest.Host
-	data []byte // Options.TransportData
-}
-
-// punch runs one session between two clients, the initiator first, with
-// maxPaths confirmed paths at most, and returns their sessions; the
-// test's cleanup closes them.
-func (w *world) punch(t *testing.T, sides [2]side, maxPaths int) [2]*holepunch.Session {
-	t.Helper()
-	cs, err := w.co.NewSession(coord.SessionOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-	defer cancel()
-	var (
-		wg   sync.WaitGroup
-		out  [2]*holepunch.Session
-		errs [2]error
-	)
-	for i, role := range []protocol.Role{protocol.RoleInitiator, protocol.RoleResponder} {
-		clientEnd, serverEnd := w.n.Pipe(nattest.PipeConfig{A: sides[i].host, B: w.server})
-		t.Cleanup(func() { _ = clientEnd.Close() })
-		if err := cs.Attach(role, serverEnd, coord.AttachOptions{Security: protocol.ControlSecurityInsecureForTesting}); err != nil {
+	t.Cleanup(func() {
+		if err := r.host.Close(); err != nil {
+			t.Error(err)
+		}
+		if n := server.OpenSockets(); n != 0 {
+			t.Errorf("host leaked %d sockets", n)
+		}
+	})
+	for i := range 2 {
+		ncfg := nattest.FullCone()
+		ncfg.LANPrefix = netip.PrefixFrom(netip.AddrFrom4([4]byte{192, 168, byte(i + 1), 0}), 24)
+		ncfg.Hairpin = hairpin
+		if hairpin && i == 1 {
+			r.nats[i] = r.nats[0]
+		} else {
+			r.nats[i] = r.net.NAT(ncfg)
+		}
+		r.hosts[i] = r.nats[i].Host()
+		cfg := quicpath.EndpointConfig{Env: holepunch.Env{Net: r.hosts[i]}, Sockets: holepunch.SocketOptions{ExcludeOverlay: true}}
+		if hairpin {
+			cfg.Sockets.MaxPaths = 2
+		}
+		if setup != nil {
+			setup(i, &cfg)
+		}
+		r.ep[i], err = quicpath.NewEndpoint(cfg)
+		if err != nil {
 			t.Fatal(err)
 		}
-		wg.Go(func() {
-			var network holepunch.Network = sides[i].host
-			if w.wrapNetwork != nil {
-				network = w.wrapNetwork(network)
+		t.Cleanup(func() {
+			if err := r.ep[i].Close(); err != nil {
+				t.Error(err)
 			}
-			out[i], errs[i] = holepunch.Punch(ctx, clientEnd, holepunch.Options{
-				ControlSecurity: protocol.ControlSecurityInsecureForTesting,
-				Network:         network,
-				TransportMode:   "quic",
-				TransportData:   sides[i].data,
-				ExcludeOverlay:  true,
-				MaxPaths:        maxPaths,
-			})
 		})
+		r.opt[i] = quicpath.PathOptions{Peer: holepunch.PeerID{0xff, 0, byte(1 - i)}, ExpectRole: []protocol.Role{protocol.RoleInitiator, protocol.RoleResponder}[i]}
 	}
-	wg.Wait()
-	for _, s := range out {
-		if s != nil {
-			t.Cleanup(func() { _ = s.Close() })
-		}
-	}
-	if err := errors.Join(errs[:]...); err != nil {
-		t.Fatal(err)
-	}
-	return out
+	return r
 }
 
-// pinned is a punched session between two hosts behind full-cone NATs,
-// each side announcing its identity.
-type pinned struct {
-	w     *world
-	hosts [2]*nattest.Host
-	ids   [2]*quicpath.Identity
-	sess  [2]*holepunch.Session
+type observeSignal struct {
+	holepunch.Signal
+	visit func(protocol.Message)
 }
 
-func newPinned(t *testing.T) *pinned {
-	t.Helper()
-	p := &pinned{w: newWorld(t)}
-	var sides [2]side
-	for i := range 2 {
-		p.hosts[i] = p.w.n.NAT(nattest.FullCone()).Host()
-		p.ids[i] = identity(t)
-		sides[i] = side{host: p.hosts[i], data: p.ids[i].TransportData()}
-	}
-	p.sess = p.w.punch(t, sides, 1)
-	return p
-}
-
-func identity(t *testing.T) *quicpath.Identity {
-	t.Helper()
-	id, err := quicpath.NewIdentity(alpn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return id
-}
-
-// tlsConfig is side i's configuration from identity id.
-func (p *pinned) tlsConfig(t *testing.T, i int, id *quicpath.Identity) *tls.Config {
-	t.Helper()
-	conf, err := id.TLSConfig(p.sess[i].Result())
-	if err != nil {
-		t.Fatal(err)
-	}
-	return conf
-}
-
-type connected struct {
-	conn *quicpath.Conn
-	err  error
-}
-
-// connect dials from the initiator and accepts on the responder at once,
-// with the given identities and QUIC configuration, and returns both
-// outcomes; the test's cleanup closes the Conns.
-func (p *pinned) connect(t *testing.T, ids [2]*quicpath.Identity, conf *quic.Config) (dial, acc connected) {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	done := make(chan connected, 1)
-	go func() {
-		c, err := quicpath.Accept(ctx, p.sess[1], p.tlsConfig(t, 1, ids[1]), conf)
-		done <- connected{c, err}
-	}()
-	c, err := quicpath.Dial(ctx, p.sess[0], p.tlsConfig(t, 0, ids[0]), conf)
-	dial, acc = connected{c, err}, <-done
-	for _, o := range []connected{dial, acc} {
-		if o.conn != nil {
-			t.Cleanup(func() { _ = o.conn.Close() })
-		}
-	}
-	return dial, acc
-}
-
-// echo serves one stream of c: it copies what it reads back until EOF.
-func echo(c *quicpath.Conn) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	st, err := c.QUIC().AcceptStream(ctx)
+func (s observeSignal) Send(ctx context.Context, b []byte) error {
+	f, err := controlwire.ParseMessage(b, nil)
 	if err != nil {
 		return err
 	}
-	_, err = io.Copy(st, st)
-	if cerr := st.Close(); err == nil {
-		err = cerr
+	msg, err := msgframe.Decode(f)
+	if err != nil {
+		return err
 	}
-	return err
+	s.visit(msg)
+	f, err = msgframe.Encode(msg)
+	if err != nil {
+		return err
+	}
+	out, err := controlwire.AppendFrame(nil, f)
+	if err != nil {
+		return err
+	}
+	return s.Signal.Send(ctx, out)
 }
 
-// roundTrip sends msg over a new stream of c and wants it echoed.
-func roundTrip(t *testing.T, c *quicpath.Conn, msg string) {
+type outcome[T any] struct {
+	value T
+	err   error
+}
+
+func (r *rig) pair() ([2]holepunch.Signal, <-chan outcome[coord.PairResult]) {
+	var client [2]holepunch.Signal
+	var peers [2]coord.Peer
+	for i := range client {
+		var srv holepunch.Signal
+		if r.stream[i] {
+			a, b := net.Pipe()
+			client[i], srv = holepunch.StreamSignal(a), holepunch.StreamSignal(b)
+		} else {
+			client[i], srv = holepunchtest.SignalPair()
+		}
+		if r.frame[i] != nil {
+			srv = observeSignal{srv, r.frame[i]}
+		}
+		peers[i] = coord.Peer{ID: r.opt[1-i].Peer, Signal: srv}
+	}
+	done := make(chan outcome[coord.PairResult], 1)
+	r.wg.Go(func() {
+		v, err := r.host.Pair(r.ctx, peers[0], peers[1], coord.PairOptions{})
+		done <- outcome[coord.PairResult]{v, err}
+	})
+	return client, done
+}
+
+// together starts two operations on dedicated signals and joins both.
+func together[T any](r *rig, run func(context.Context, int, holepunch.Signal) (T, error)) ([2]outcome[T], outcome[coord.PairResult]) {
+	sig, done := r.pair()
+	var wg sync.WaitGroup
+	var out [2]outcome[T]
+	for i := range sig {
+		wg.Go(func() { out[i].value, out[i].err = run(r.ctx, i, sig[i]) })
+	}
+	wg.Wait()
+	return out, <-done
+}
+
+func (r *rig) connect() ([2]outcome[*quicpath.Direct], outcome[coord.PairResult]) {
+	return together(r, func(ctx context.Context, i int, s holepunch.Signal) (*quicpath.Direct, error) {
+		return r.ep[i].Connect(ctx, s, r.opt[i])
+	})
+}
+
+func mustPair[T any](t *testing.T, ends [2]outcome[T], host outcome[coord.PairResult]) [2]T {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	st, err := c.QUIC().OpenStreamSync(ctx)
+	if err := errors.Join(ends[0].err, ends[1].err, host.err); err != nil {
+		t.Fatal(err)
+	}
+	if host.value.Mode != protocol.ModeInteractive || host.value.Rounds == 0 || host.value.Reported == [2]bool{} {
+		t.Fatalf("incomplete successful pair result: %+v", host.value)
+	}
+	return [2]T{ends[0].value, ends[1].value}
+}
+
+func (r *rig) mustConnect(t *testing.T) [2]*quicpath.Direct {
+	t.Helper()
+	ends, host := r.connect()
+	return mustPair(t, ends, host)
+}
+
+func (r *rig) sets(t *testing.T) [2]*quicpath.TransportSet {
+	t.Helper()
+	ends, host := together(r, func(ctx context.Context, i int, s holepunch.Signal) (*quicpath.TransportSet, error) {
+		return r.ep[i].ConnectSet(ctx, s, r.opt[i])
+	})
+	return mustPair(t, ends, host)
+}
+
+func exchange(t *testing.T, ctx context.Context, dial, accept *quicpath.Direct) {
+	t.Helper()
+	msg := make([]byte, 32)
+	_, _ = rand.Read(msg)
+	deadline, _ := ctx.Deadline()
+	done := make(chan error, 1)
+	go func() {
+		st, err := accept.QUIC().AcceptStream(ctx)
+		if err == nil {
+			_ = st.SetDeadline(deadline)
+			_, err = io.Copy(st, io.LimitReader(st, int64(len(msg))+1))
+			err = errors.Join(err, st.Close())
+		}
+		done <- err
+	}()
+	st, err := dial.QUIC().OpenStreamSync(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = st.SetDeadline(time.Now().Add(5 * time.Second))
-	if _, err := st.Write([]byte(msg)); err != nil {
+	_ = st.SetDeadline(deadline)
+	_, err = st.Write(msg)
+	if err = errors.Join(err, st.Close()); err != nil {
 		t.Fatal(err)
 	}
-	_ = st.Close()
-	got, err := io.ReadAll(st)
-	if err != nil || string(got) != msg {
-		t.Fatalf("echo %q, %v; want %q", got, err, msg)
+	got, err := io.ReadAll(io.LimitReader(st, int64(len(msg))+1))
+	if err != nil || !bytes.Equal(msg, got) {
+		t.Fatalf("echo %x, %v", got, err)
+	}
+	if err = <-done; err != nil {
+		t.Fatal(err)
 	}
 }
 
-// waitDone waits for c to die and returns its Err.
-func waitDone(t *testing.T, c *quicpath.Conn, within time.Duration) error {
+func (r *rig) checkPeer(t *testing.T, side int, d *quicpath.Direct) {
+	t.Helper()
+	route := d.Route()
+	if route.Kind != protocol.PathPublic || !slices.Contains(r.nats[1-side].ExternalIPs(), route.Remote.Addr()) {
+		t.Fatalf("side %d did not traverse the peer NAT: %+v", side, route)
+	}
+	if d.Role() != r.opt[side].ExpectRole || d.PeerPin() != r.ep[1-side].LocalPin() {
+		t.Fatalf("side %d delivered the wrong role or identity", side)
+	}
+	state := d.QUIC().ConnectionState()
+	if state.TLS.DidResume || state.Used0RTT || state.TLS.NegotiatedProtocol != "holepunch-direct/1" {
+		t.Fatalf("unexpected TLS session on side %d", side)
+	}
+}
+
+func receive[T any](t *testing.T, ctx context.Context, ch <-chan T) T {
+	t.Helper()
+	select {
+	case v, ok := <-ch:
+		if !ok {
+			t.Fatal("channel closed before delivery")
+		}
+		return v
+	case <-ctx.Done():
+		t.Fatal(context.Cause(ctx))
+	}
+	var zero T
+	return zero
+}
+
+func waitDead(t *testing.T, ctx context.Context, c *quicpath.Direct) error {
 	t.Helper()
 	select {
 	case <-c.Done():
 		return c.Err()
-	case <-time.After(within):
-		t.Fatalf("pipe on %v still alive after %v", c.Path().RemoteAddr, within)
+	case <-ctx.Done():
+		t.Fatal(context.Cause(ctx))
 		return nil
 	}
+}
+
+func wantEvent(t *testing.T, r *rig, p *quicpath.Path, kind quicpath.EventKind, number uint64) quicpath.PathEvent {
+	t.Helper()
+	select {
+	case ev, ok := <-p.Events():
+		if !ok {
+			t.Fatalf("expected %v(%d), path ended: %v", kind, number, p.Err())
+		}
+		if ev.Kind != kind || ev.Attempt != number {
+			t.Fatalf("got %v(%d): %v, want %v(%d)", ev.Kind, ev.Attempt, ev.Err, kind, number)
+		}
+		return ev
+	case <-r.ctx.Done():
+		t.Fatal(context.Cause(r.ctx))
+	}
+	return quicpath.PathEvent{}
+}
+
+// incoming starts a fresh, on-demand responder for each open.
+func (r *rig) incoming() (quicpath.OpenFunc, <-chan outcome[*quicpath.Direct]) {
+	peers := make(chan outcome[*quicpath.Direct], 4)
+	return func(ctx context.Context, info holepunch.AttemptInfo) (holepunch.Signal, error) {
+		if err := context.Cause(ctx); err != nil {
+			return nil, err
+		}
+		if info.Number == 0 || info.Decided != protocol.ModeInteractive || !bytes.Equal(info.Peer, r.opt[0].Peer) {
+			return nil, fmt.Errorf("unexpected attempt %d, mode %v", info.Number, info.Decided)
+		}
+		ends, _ := r.pair()
+		r.wg.Go(func() {
+			d, err := r.ep[1].Connect(r.ctx, ends[1], r.opt[1])
+			select {
+			case peers <- outcome[*quicpath.Direct]{d, err}:
+			case <-r.ctx.Done():
+			}
+		})
+		return ends[0], nil
+	}, peers
 }

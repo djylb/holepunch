@@ -18,24 +18,14 @@ import (
 // a negative Burst is an error.
 type Rate struct{ PerSec, Burst int }
 
-// ProbeFunc returns the ProbeSpec a role receives in punch_start
-// (normally built from natprobe.Server.ProbeSpec). It runs in NewSession,
+// probeFunc returns the ProbeSpec a role receives in punch_start
+// (normally built from natprobe.Server.ProbeSpec). It runs at session creation,
 // outside every lock and inside a recover boundary; an error or a panic fails
-// NewSession.
-type ProbeFunc func(role protocol.Role, opts *SessionOptions) (protocol.ProbeSpec, error)
-
-// ProbeFrom returns the ProbeFunc of a long-running server: every session
-// gets src.Spec() — the natprobe.Server's live observers at the current
-// natprobe.ServerAddrs, with the current natprobe.STUNList — read afresh
-// for each session. A client's own control connection is known only at
-// Attach: give AttachOptions.Probe src.SpecFor(conn) there to put the
-// address it connected to first.
-func ProbeFrom(src natprobe.SpecSource) ProbeFunc {
-	return func(protocol.Role, *SessionOptions) (protocol.ProbeSpec, error) { return src.Spec(), nil }
-}
+// session creation.
+type probeFunc func(role protocol.Role, opts *sessionOptions) (protocol.ProbeSpec, error)
 
 // TargetPolicy says which peer addresses the clients may aim at
-// (Config.Targets).
+// (engineConfig.Targets).
 type TargetPolicy uint8
 
 // Target policies.
@@ -60,8 +50,8 @@ const (
 	TargetsVerifiedOnly
 )
 
-// Config configures a Coordinator. Zero fields take the defaults.
-type Config struct {
+// engineConfig configures a coordinator. Zero fields take the defaults.
+type engineConfig struct {
 	// Registry is the natprobe registry the sessions register their probe
 	// routes with, shared with the natprobe.Server that observes the
 	// clients. It is required unless NoObserver is set.
@@ -80,7 +70,7 @@ type Config struct {
 	// protocol.DefaultTimeouts); summary_wait_ms is computed per link.
 	Timeouts protocol.Timeouts
 	// Probe builds each role's ProbeSpec; nil uses DefaultProbe.
-	Probe ProbeFunc
+	Probe probeFunc
 	// DefaultProbe is the ProbeSpec used when Probe is nil and the session
 	// options give none: normally natprobe.Server.ProbeSpec of the server
 	// whose Registry this is. Its zero V is ProbeSpecVersion.
@@ -95,7 +85,7 @@ type Config struct {
 	TTL TTLConfig
 	// Limits are the admission, rate and frame limits.
 	Limits Limits
-	// Planner plans the rounds; nil uses DefaultPlanner(). The coordinator
+	// Planner plans the rounds; nil uses the built-in planner. The coordinator
 	// does not trust it: it calls it outside every lock and inside a
 	// recover boundary, clamps every decision to the budget classes, the
 	// session and per-key budgets and the protocol limits, admits only
@@ -105,24 +95,24 @@ type Config struct {
 	// the built-in one for the rest of the session.
 	Planner plan.Planner
 	// Memory is the cross-session strategy memory; nil uses
-	// NewStrategyMemory(StrategyMemoryConfig{}) and NoMemory{} turns it off.
-	Memory StrategyMemory
+	// the built-in strategy memory and noMemory{} turns it off.
+	Memory strategyMemory
 	// StrategySalt is the StrategyKey salt (DeriveStrategyKey) for a Memory
 	// that is not the built-in one, which keeps its own
-	// StrategyMemoryConfig.Salt; nil draws a random salt per Coordinator.
+	// strategyMemoryConfig.Salt; nil draws a random salt per coordinator.
 	// Coordinators that share one such memory must share the salt.
 	StrategySalt []byte
 	// TraitsMemory is the cross-session NAT traits memory consulted by the
 	// merge and fed at the end of a session; nil uses
-	// natprobe.NewTraitsMemory with its defaults and NoMemory{} turns it off.
+	// natprobe.NewTraitsMemory with its defaults and noMemory{} turns it off.
 	TraitsMemory natprobe.TraitsMemory
 	// Observer receives the session events, asynchronously and in order per
 	// session, from one dispatcher goroutine with a bounded queue: events
 	// that do not fit are dropped and counted. nil starts no dispatcher.
-	// Coordinator.Close joins the dispatcher, so Observer must not call Close.
+	// coordinator.Close joins the dispatcher, so Observer must not call Close.
 	//
 	//holepunch:callback
-	Observer func(Event)
+	Observer func(event)
 	// Budget holds the extreme switch.
 	Budget BudgetConfig
 	// NoWarm disables starting on a first ACK and remembered EIM traits.
@@ -135,14 +125,13 @@ type Config struct {
 	ObserveProgress bool
 	// OnResult receives every session's Result exactly once, after all of the
 	// session's resources were released, outside every lock and inside a
-	// recover boundary. Coordinator.Close waits for the calls in progress, so
+	// recover boundary. coordinator.Close waits for the calls in progress, so
 	// OnResult must not call Close: Close would wait for it until its bound.
 	//
 	//holepunch:callback
-	OnResult func(Result)
+	OnResult func(sessionResult)
 	// Clock is the time source; nil uses the system clock. A Clock is
-	// infrastructure for tests and simulation, not a callback: it is called
-	// directly, with the session mutex held too, and must not panic.
+	// called outside the session mutex and follows the nonblocking clock contract.
 	Clock timeshim.Clock
 	// Rand is the randomness for session ids, tokens, routes, wire lengths
 	// and round seeds; nil uses crypto/rand.
@@ -154,10 +143,10 @@ type Config struct {
 // fixes. A negative BindTimeout, ReportSlack, ReadyTimeout or PunchSlack
 // is an error: the session's deadlines cannot be lifted.
 type TTLConfig struct {
-	// BindTimeout bounds created and binding from NewSession: 15 s,
+	// BindTimeout bounds created and binding from session creation: 15 s,
 	// [3 s, 60 s].
 	BindTimeout time.Duration
-	// ReportSlack is added to probe_timeout after the second Attach:
+	// ReportSlack is added to probe_timeout once both peers bind:
 	// 3 s, (0, 10 s].
 	ReportSlack time.Duration
 	// ReadyTimeout bounds summarized: go_wait_ms, [500 ms, 15 s].
@@ -196,9 +185,9 @@ type Limits struct {
 	// a negative value removes the limit.
 	DestinationPacketsPerMinute int
 	MaxSessions                 int    // concurrent sessions, the bound of the session index: 4096
-	MaxPending                  int    // sessions in created or binding: 2048
-	NewSessions                 Rate   // NewSession rate: {200, 400}
-	InitiatorKeyRate            Rate   // NewSession rate per initiator key: {2, 6}
+	MaxPending                  int    // pairs in authorization, created or binding: 2048
+	NewSessions                 Rate   // pair creation rate: {200, 400}
+	InitiatorKeyRate            Rate   // pair creation rate per initiator key: {2, 6}
 	MaxPerInitiatorKey          int    // concurrent sessions per initiator key: 8
 	MaxPerResponderKey          int    // concurrent sessions per responder key: 32
 	PacketsPerMinute            [2]int // packets granted per key per minute, [initiator, responder]: 30000, 120000
@@ -211,10 +200,10 @@ type Limits struct {
 	AssistRelay                 Rate   // peer_seen forwarded per direction: {30, 60}
 	TargetsPerRound             int    // peer_targets per receiving link and round: 4
 	ObserverQueue               int    // queued events: 4096
-	// MaxKeys bounds the per-key quota table: 65536 entries of a fixed size
-	// (about 300 B each with the map's share, some 20 MiB in all). A new key
+	// MaxKeys bounds the per-key quota table (default 65536). Each entry
+	// retains a peer identity bounded by MaxPeerIDBytes. A new key
 	// in a full table evicts the entry idle the longest; with every entry in
-	// use NewSession fails with ErrBusy. 0 takes the default; it cannot be
+	// use a new pair receives server_busy. 0 takes the default; it cannot be
 	// removed, so a negative value is an error.
 	MaxKeys int
 
@@ -408,23 +397,23 @@ func cmpOr(v, def time.Duration) time.Duration {
 
 func ms(v uint32) time.Duration { return time.Duration(v) * time.Millisecond }
 
-// settings is a validated Config with its defaults applied.
+// settings is a validated engineConfig with its defaults applied.
 type settings struct {
-	cfg        Config
+	cfg        engineConfig
 	limits     Limits
 	clock      timeshim.Clock
 	rand       io.Reader
 	planner    plan.Planner
-	memory     StrategyMemory
+	memory     strategyMemory
 	traits     natprobe.TraitsMemory
 	timeouts   protocol.Timeouts
 	unverified bool
 }
 
-func newSettings(cfg Config) (settings, error) {
+func newSettings(cfg engineConfig) (settings, error) {
 	switch {
 	case cfg.Registry == nil && !cfg.NoObserver:
-		return settings{}, errors.New("coord: Config.Registry is required (or NoObserver, which runs without natprobe)")
+		return settings{}, errors.New("coord: engineConfig.Registry is required (or NoObserver, which runs without natprobe)")
 	case cfg.Registry != nil && cfg.NoObserver:
 		return settings{}, errors.New("coord: NoObserver needs a nil Registry")
 	case cfg.Targets != TargetsBounded && cfg.Targets != TargetsVerifiedOnly:
@@ -462,15 +451,15 @@ func newSettings(cfg Config) (settings, error) {
 		s.rand = rand.Reader
 	}
 	if s.planner == nil {
-		s.planner = DefaultPlanner()
+		s.planner = defaultPlanner()
 	}
 	if s.memory == nil {
-		s.memory = NewStrategyMemory(StrategyMemoryConfig{Clock: s.clock})
+		s.memory = newStrategyMemory(strategyMemoryConfig{Clock: s.clock})
 	}
 	switch s.traits.(type) {
 	case nil:
 		s.traits = natprobe.NewTraitsMemory(natprobe.TraitsMemoryConfig{Clock: s.clock})
-	case NoMemory:
+	case noMemory:
 		// Internally a nil traits memory means "off", as for the natprobe merge.
 		s.traits = nil
 	}

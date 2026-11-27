@@ -5,6 +5,8 @@ import "errors"
 // Errors of the frame layer. Each maps to exactly one protocol reason and
 // detail; the mapping is the caller's (the client runtime and coord).
 var (
+	// ErrNilContext means an I/O operation was called without a context.
+	ErrNilContext = errors.New("controlwire: nil context")
 	// ErrBadMagic is returned when the header does not start with 'h' 'p'
 	// (protocol_violation; the peer is not speaking this protocol, so no abort
 	// is sent).
@@ -17,19 +19,16 @@ var (
 	// ErrFrameTooLarge is returned when the length exceeds the type's cap
 	// (protocol_violation, detail frame_too_large).
 	ErrFrameTooLarge = errors.New("controlwire: frame too large")
-	// ErrReleased reports that the Conn was released; the connection belongs
-	// to the caller again.
-	ErrReleased = errors.New("controlwire: connection released")
-
+	// ErrFrameLength means a message did not contain exactly one whole frame.
+	ErrFrameLength = errors.New("controlwire: message length does not match one frame")
+	// ErrHandshake means an explicitly supplied TLS stream is unauthenticated.
+	ErrHandshake = errors.New("controlwire: TLS handshake incomplete")
 	// ErrTooManyUnknown is returned when more than MaxDiscarded reserved or
 	// wrong-direction frames arrived (protocol_violation).
 	ErrTooManyUnknown = errors.New("controlwire: too many unknown or misdirected frames")
 	// ErrFlood is returned when more frames than the per-link limit arrived
 	// (protocol_violation, detail control_flood).
 	ErrFlood = errors.New("controlwire: control frame flood")
-	// ErrDeadlineUnsupported is returned when the connection rejects read or
-	// write deadlines (invalid_argument, detail deadline_unsupported).
-	ErrDeadlineUnsupported = errors.New("controlwire: connection does not support deadlines")
 	// ErrNilConn is returned when NewConn is given a nil or typed-nil
 	// connection (invalid_argument, detail nil_control).
 	ErrNilConn = errors.New("controlwire: nil connection")
@@ -40,12 +39,7 @@ var (
 	// priority is full.
 	ErrQueueFull = errors.New("controlwire: write queue full")
 	// ErrDropped reports that a queued frame was discarded before it was
-	// written, because the write side stopped (failure, Release or Close). It
+	// written, because the write side stopped (failure or Close). It
 	// wraps the cause.
 	ErrDropped = errors.New("controlwire: frame dropped before write")
-	// ErrUnreturnable reports that Release could not hand the connection back
-	// in a clean state — a frame was cut in the middle, or a goroutine did not
-	// stop in time. The library will not touch the connection again, but the
-	// stream position is unknown: the caller must close it.
-	ErrUnreturnable = errors.New("controlwire: connection not returnable, close it")
 )

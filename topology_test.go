@@ -65,7 +65,7 @@ func TestDualStackUnverifiedV6(t *testing.T) {
 	// Each host has a second IPv4 interface competing for its second socket.
 	addresses := []netip.Addr{netip.IPv4Unspecified(), netip.IPv6Unspecified(), netip.IPv4Unspecified()}
 	hosts := [2]*nattest.Host{w.n.PublicHost(addresses...), w.n.PublicHost(addresses...)}
-	pr := runPairHosts(t, w, hosts, ps, func(_ int, o *Options) { o.Policy = &protocol.Policy{Budget: protocol.Budget{MaxSockets: 2}} })
+	pr := runPairHosts(t, w, hosts, ps, func(_ int, o *Options) { o.Sockets.Limits = &protocol.Policy{Budget: protocol.Budget{MaxSockets: 2}} })
 	defer pr.closeAll()
 	wantSuccess(t, pr)
 	for i, r := range pr.res {

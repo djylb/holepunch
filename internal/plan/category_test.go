@@ -38,7 +38,7 @@ func TestCategoryTable(t *testing.T) {
 func TestPairClassCombinations(t *testing.T) {
 	cases := []struct {
 		a, b Category
-		want string
+		want protocol.PairClass
 	}{
 		{CatOpen, CatOpen, PairEasy},
 		{CatOpen, CatPDF, PairEasy},

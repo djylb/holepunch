@@ -130,11 +130,7 @@ func escalate(t *testing.T, name string, p [2]profile, runs int) escalationStat 
 		w := newWorld(t, worldConfig{seed: cellSeed(name, k), secondObserver: true})
 		sides := [2]*side{w.behind([]nattest.NATConfig{p[0].cfg()}), w.behind([]nattest.NATConfig{p[1].cfg()})}
 		session := func(bg bool) (*run, bool) {
-			r, err := newRun(w, sides, sessionSpec{background: bg})
-			if err != nil {
-				problem("sequence %d: %v", k, err)
-				return nil, false
-			}
+			r := newRun(w, sides, sessionSpec{background: bg})
 			r.execute()
 			ok := r.out[0].ok() && r.out[1].ok()
 			if err := r.closeSessions(); err != nil {

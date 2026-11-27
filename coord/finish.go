@@ -3,6 +3,7 @@ package coord
 import (
 	"context"
 	"errors"
+	"github.com/djylb/holepunch"
 	"net/netip"
 	"slices"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"github.com/djylb/holepunch/natprobe"
 	"github.com/djylb/holepunch/plan"
 	"github.com/djylb/holepunch/protocol"
+	"github.com/djylb/timeshim"
 )
 
 // Standard details.
@@ -35,7 +37,7 @@ const (
 // terminal is how a session ends.
 type terminal struct {
 	code   protocol.Reason // "" on success
-	detail string
+	detail protocol.Detail
 	failed protocol.Role // the side at fault; "" for the server or the caller
 	// notifyFailed also sends the failed side a punch_abort{by: server} (its
 	// link still works: a deadline it missed, a message it got wrong);
@@ -45,16 +47,20 @@ type terminal struct {
 	// other side (peer_offline with detail control_interrupted for a lost
 	// link).
 	peerCode   protocol.Reason
-	peerDetail string
+	peerDetail protocol.Detail
 	panic      *life.PanicError
 }
 
 // cause is the session context's cancellation cause.
 func (t terminal) cause() error {
 	if t.code == "" {
-		return ErrSessionDone
+		return errSessionDone
 	}
-	return &ReasonError{Reason: t.code, Detail: t.detail}
+	e := &holepunch.Error{Reason: t.code, Detail: t.detail}
+	if t.panic != nil {
+		e.Err = t.panic
+	}
+	return e
 }
 
 // internalTerm is the end for a recovered panic or an injected fault.
@@ -62,13 +68,13 @@ func internalTerm(err error) terminal {
 	if pe, ok := errors.AsType[*life.PanicError](err); ok {
 		return terminal{code: protocol.ReasonInternal, detail: panicDetail(pe), panic: pe}
 	}
-	return terminal{code: protocol.ReasonInternal, detail: trunc.String(err.Error(), protocol.MaxDetail)}
+	return terminal{code: protocol.ReasonInternal, detail: trunc.String(protocol.Detail(err.Error()), protocol.MaxDetail)}
 }
 
 // panicDetail is "panic:<where>: <value summary>", without a stack.
-func panicDetail(pe *life.PanicError) string {
+func panicDetail(pe *life.PanicError) protocol.Detail {
 	text := strings.TrimPrefix(pe.Error(), "panic in "+pe.Where()+": ")
-	return trunc.String("panic:"+pe.Where()+": "+text, protocol.MaxDetail)
+	return trunc.String(protocol.Detail("panic:"+pe.Where()+": "+text), protocol.MaxDetail)
 }
 
 // notice is a punch_abort for one link.
@@ -79,11 +85,11 @@ type notice struct {
 
 // feedback is what finish reports to the memories, captured under the lock.
 type feedback struct {
-	memory      StrategyMemory
-	key         StrategyKey
-	rounds      []RoundRecord
+	memory      strategyMemory
+	key         strategyKey
+	rounds      []roundRecord
 	winRound    int
-	winEvidence MemoryResult
+	winEvidence memoryResult
 	traits      []traitsNote
 }
 
@@ -97,7 +103,7 @@ type ending struct {
 	closed     bool // this call closed the session
 	t          terminal
 	notices    []notice
-	res        Result
+	res        sessionResult
 	fb         feedback
 	links      [2]*link
 	quota      *quota
@@ -111,13 +117,20 @@ type ending struct {
 // recover boundary, and finally drops its reference (the last reference
 // closes Done and calls OnResult). It must not be called with the session
 // mutex held, nor from a controlwire goroutine (it closes the links).
-func (s *Session) finish(t terminal) {
-	now := s.c.set.clock.Now()
+func (s *session) finish(t terminal) {
+	var now time.Time
+	if pe := life.Safe("coord.clock", func() { now = s.c.set.clock.Now() }); pe != nil {
+		s.mu.Lock()
+		now = s.at(s.st.updated)
+		s.mu.Unlock()
+		t = internalTerm(pe)
+	}
 	var e ending
 	s.callout("coord.finish", "", func() { s.closeState(t, now, &e) })
 	if !e.closed {
 		return
 	}
+	s.step("coord.timer_stop", s.flushTimer)
 	if e.t.panic != nil {
 		s.c.noteCallbackPanic(s.id, e.t.panic)
 	}
@@ -143,7 +156,7 @@ func (s *Session) finish(t terminal) {
 		s.group.Fail(e.t.cause())
 	})
 	s.step(fiFinishMemory, func() { s.reportMemory(e.fb) })
-	s.step(fiFinishTraits, func() { s.observeTraits(e.fb, res.Outcome == OutcomeSucceeded) })
+	s.step(fiFinishTraits, func() { s.observeTraits(e.fb, res.Outcome == outcomeSucceeded) })
 	s.step(fiFinishStats, func() { s.c.ctr.record(res) })
 	s.result.Store(res)
 	s.release()
@@ -154,15 +167,15 @@ func (s *Session) finish(t terminal) {
 // works out the end, so that a failure while doing so still leaves the
 // session closed, with a bare Result and no notices, and every resource to
 // finish.
-func (s *Session) closeState(t terminal, now time.Time, e *ending) {
+func (s *session) closeState(t terminal, now time.Time, e *ending) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	st := &s.st
-	if st.state == StateClosed {
+	if st.state == stateClosed {
 		return
 	}
 	prev := st.state
-	st.state = StateClosed
+	st.state = stateClosed
 	// From here the session is closed, so the session goroutine must be told
 	// whatever happens next.
 	defer close(s.quit)
@@ -177,9 +190,7 @@ func (s *Session) closeState(t terminal, now time.Time, e *ending) {
 		stopParent: s.stopParent,
 		stopWatch:  s.stopWatch,
 	}
-	if s.timer != nil {
-		s.timer.Stop()
-	}
+	s.timerDirty = true
 	e.t = s.settleLocked(t, prev)
 	e.notices = s.noticesLocked(e.t, prev)
 	e.res = s.resultLocked(e.t, now)
@@ -188,7 +199,7 @@ func (s *Session) closeState(t terminal, now time.Time, e *ending) {
 
 // closeLinks closes the links, each in its own recover boundary so that one
 // failing close keeps no other link open, and takes their frame counts.
-func (s *Session) closeLinks(links [2]*link, ctr *Counters) {
+func (s *session) closeLinks(links [2]*link, ctr *sessionCounters) {
 	for i, l := range links {
 		if l == nil {
 			continue
@@ -207,7 +218,7 @@ func (s *Session) closeLinks(links [2]*link, ctr *Counters) {
 // error, which stands for the step failing — is reported and the work still
 // runs, so that no failure keeps a resource; a panic in the work is reported
 // and skips no later step.
-func (s *Session) step(point string, work func()) {
+func (s *session) step(point string, work func()) {
 	s.callout(point, point, func() {})
 	s.callout(point, "", work)
 }
@@ -215,9 +226,9 @@ func (s *Session) step(point string, work func()) {
 // settleLocked adjusts the end to the state it meets: a server shutdown in
 // confirming keeps the confirmations, and a half-confirmed success warns
 // peer_result_missing.
-func (s *Session) settleLocked(t terminal, prev State) terminal {
+func (s *session) settleLocked(t terminal, prev sessionStage) terminal {
 	st := &s.st
-	if prev == StateConfirming && t.code == protocol.ReasonServerShutdown {
+	if prev == stateConfirming && t.code == protocol.ReasonServerShutdown {
 		t = terminal{}
 	}
 	if t.code == "" && st.confirm.confirmed[0] != st.confirm.confirmed[1] {
@@ -229,9 +240,9 @@ func (s *Session) settleLocked(t terminal, prev State) terminal {
 // noticesLocked returns the punch_abort notices of the end: none on success;
 // none in punching or confirming when the server shuts down; never to a
 // lost link, a confirmed side or a side that sent its own failure.
-func (s *Session) noticesLocked(t terminal, prev State) []notice {
+func (s *session) noticesLocked(t terminal, prev sessionStage) []notice {
 	st := &s.st
-	if t.code == "" || (t.code == protocol.ReasonServerShutdown && (prev == StatePunching || prev == StateConfirming)) {
+	if t.code == "" || (t.code == protocol.ReasonServerShutdown && (prev == statePunching || prev == stateConfirming)) {
 		return nil
 	}
 	var out []notice
@@ -262,11 +273,17 @@ func (s *Session) noticesLocked(t terminal, prev State) []notice {
 
 // notify writes the notices, all within one absolute deadline, before
 // the links are closed.
-func (s *Session) notify(notices []notice) {
+func (s *session) notify(notices []notice) {
 	if len(notices) == 0 {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), s.c.set.limits.AbortTimeout)
+	// A timer callback may itself be driving the injected clock. Give a
+	// stalled final write an independent teardown bound so returning the
+	// channels never requires the caller to advance that clock from Close.
+	d := s.c.set.limits.AbortTimeout
+	cleanup, stop := context.WithTimeout(context.Background(), d)
+	defer stop()
+	ctx, cancel := timeshim.WithTimeout(cleanup, s.c.set.clock, d)
 	defer cancel()
 	for _, n := range notices {
 		_ = n.l.send(n.msg)
@@ -278,8 +295,8 @@ func (s *Session) notify(notices []notice) {
 
 // bareResult is the part of the Result that only needs the end: all a
 // session reports when working out the rest failed.
-func (s *Session) bareResult(t terminal, now time.Time) Result {
-	res := Result{
+func (s *session) bareResult(t terminal, now time.Time) sessionResult {
+	res := sessionResult{
 		SessionID:  s.id,
 		Outcome:    outcomeOf(t.code),
 		Reason:     t.code,
@@ -296,9 +313,16 @@ func (s *Session) bareResult(t terminal, now time.Time) Result {
 }
 
 // resultLocked builds the Result.
-func (s *Session) resultLocked(t terminal, now time.Time) Result {
+func (s *session) resultLocked(t terminal, now time.Time) sessionResult {
 	st := &s.st
 	res := s.bareResult(t, now)
+	res.roundCount = st.rounds.round
+	if st.plan.planned {
+		res.mode = st.plan.mode
+		if res.mode == "" {
+			res.mode = protocol.ModeInteractive
+		}
+	}
 	res.Confirmed = st.confirm.confirmed
 	res.Warn = slices.Clone(st.warn)
 	res.PairClass = st.plan.cls.PairClass
@@ -345,7 +369,7 @@ func (s *Session) resultLocked(t terminal, now time.Time) Result {
 		res.Timeline = append(res.Timeline, st.timeline[(st.tlN-min(st.tlN, timelineCap)+i)%timelineCap])
 	}
 	if res.Reason == "" && st.confirm.winRound > 0 {
-		res.Winner = &WinnerInfo{Round: st.confirm.winRound, Variant: st.confirm.winVar, Family: st.confirm.winFam, Path: st.confirm.paths}
+		res.Winner = &winnerInfo{Round: st.confirm.winRound, Variant: st.confirm.winVar, Family: st.confirm.winFam, Path: st.confirm.paths}
 		for r, f := range st.confirm.finals {
 			if f != nil && f.OK {
 				res.Winner.ExtraPaths[r] = slices.Clone(f.ExtraPaths)
@@ -384,14 +408,14 @@ func (st *sessionState) addWarn(w protocol.Warning) {
 // memory learns from finished rounds and the traits memory from the
 // merged views corrected by punch_result.traits and confirmed by the
 // winning path (peerConfirmed).
-func (s *Session) feedbackLocked(res *Result) feedback {
+func (s *session) feedbackLocked(res *sessionResult) feedback {
 	st := &s.st
 	fb := feedback{memory: st.plan.memory, key: st.plan.memKey, rounds: res.Rounds}
 	if res.Winner != nil {
 		fb.winRound = res.Winner.Round
-		fb.winEvidence = MemSuccess
+		fb.winEvidence = memSuccess
 		if !res.Confirmed[0] || !res.Confirmed[1] {
-			fb.winEvidence = MemHalfConfirmed
+			fb.winEvidence = memHalfConfirmed
 		}
 	}
 	if !st.plan.hasKey {
@@ -501,17 +525,17 @@ func peerConfirmed(t protocol.Traits, p protocol.PathInfo) protocol.Traits {
 // reportMemory feeds the strategy memory, round by round: the confirmed
 // round succeeded, unconfirmed NoContact, OneWay and Blocked rounds failed,
 // everything else is neutral and not reported.
-func (s *Session) reportMemory(fb feedback) {
+func (s *session) reportMemory(fb feedback) {
 	if fb.memory == nil {
 		return
 	}
 	for _, rr := range fb.rounds {
-		var mr MemoryResult
+		var mr memoryResult
 		switch {
 		case rr.Round == fb.winRound:
 			mr = fb.winEvidence
 		case rr.Class == plan.RoundNoContact || rr.Class == plan.RoundOneWay || rr.Class == plan.RoundBlocked:
-			mr = MemFailure
+			mr = memFailure
 		default:
 			continue
 		}
@@ -522,7 +546,7 @@ func (s *Session) reportMemory(fb feedback) {
 }
 
 // observeTraits records the final traits of both sides.
-func (s *Session) observeTraits(fb feedback, succeeded bool) {
+func (s *session) observeTraits(fb feedback, succeeded bool) {
 	mem := s.c.set.traits
 	for _, n := range fb.traits {
 		if !s.callout("coord.traits", "", func() { mem.Observe(n.key, n.final, succeeded) }) {
@@ -535,21 +559,27 @@ func (s *Session) observeTraits(fb feedback, succeeded bool) {
 // own (a timer or context callback), in a recover boundary: a panic ends the
 // session with internal instead of escaping to the caller, or crashing the
 // process from a goroutine without one.
-func (s *Session) guard(where string, fn func()) {
+func (s *session) guard(where string, fn func()) {
 	if err := life.Safe(where, fn); err != nil {
 		s.finish(internalTerm(err))
 	}
 }
 
 // onParentDone is the parent context's AfterFunc.
-func (s *Session) onParentDone() {
-	s.guard("coord.parent", func() { s.finish(terminal{code: protocol.ReasonCanceled, detail: "parent"}) })
+func (s *session) onParentDone() {
+	s.guard("coord.parent", func() {
+		if errors.Is(context.Cause(s.parent), holepunch.ErrClosed) {
+			s.finish(terminal{code: protocol.ReasonServerShutdown})
+			return
+		}
+		s.finish(terminal{code: protocol.ReasonCanceled, detail: "parent"})
+	})
 }
 
 // onGroupDone is the session context's AfterFunc: a panic in a session
 // goroutine ends the session with internal, and the coordinator's shutdown
 // with server_shutdown. finish's own cancellation finds the session closed.
-func (s *Session) onGroupDone() {
+func (s *session) onGroupDone() {
 	s.guard("coord.context", func() {
 		cause := context.Cause(s.group.Context())
 		if pe, ok := errors.AsType[*life.PanicError](cause); ok {

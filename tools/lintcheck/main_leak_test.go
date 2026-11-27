@@ -3,7 +3,6 @@ package main
 import (
 	"go/ast"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/djylb/holepunch/internal/goroutines"
@@ -54,8 +53,11 @@ func checksLeaks(p *pkg) bool {
 						return true
 					}
 				case *ast.SelectorExpr:
-					if pkgName, ok := name.X.(*ast.Ident); ok && strings.HasSuffix(f.imports[pkgName.Name], "/internal/goroutines") && name.Sel.Name == "VerifyTestMain" {
-						return true
+					if pkgName, ok := name.X.(*ast.Ident); ok && name.Sel.Name == "VerifyTestMain" {
+						switch f.imports[pkgName.Name] {
+						case "github.com/djylb/holepunch/internal/goroutines", "github.com/djylb/holepunch/holepunchtest":
+							return true
+						}
 					}
 				}
 			}

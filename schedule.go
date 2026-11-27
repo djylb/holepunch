@@ -309,7 +309,7 @@ func scatterWindows(seed [8]byte, index int, targets []extraTarget) []extraTarge
 
 // hopCycle is the hop sequence of a low-TTL stage whose preferred hop is h: the
 // hops the session allows — the server's low_ttl_hops intersected with
-// Options.Policy's, protocol.Tighten — in their order, starting at h, or at the
+// Options.Sockets.Limits's, protocol.Tighten — in their order, starting at h, or at the
 // allowed hop nearest h (the smaller on a tie) when h is not one of them.
 func (rt *runtime) hopCycle(h int) []int {
 	hs := rt.policy.LowTTLHops

@@ -26,7 +26,7 @@ func FuzzCoordFrames(f *testing.F) {
 	f.Add([]byte{0, 1, 2, 3, 4, 5, 255, 254, 22, 23})
 	f.Fuzz(func(t *testing.T, data []byte) {
 		r := newRig(t)
-		p := r.pair(SessionOptions{})
+		p := r.pair(sessionOptions{})
 		cx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		done := make(chan struct{}, 2)
@@ -91,10 +91,10 @@ func fuzzStep(cx context.Context, r *rig, p *pair, i int, op, arg byte, rest []b
 		rr := simclient.RoundEnd(id, role, round, protocol.RoundWindowEnd, fired(uint32(arg)))
 		sendM(&rr)
 	case 3:
-		m := simclient.Confirmed(id, role, round, p.path(i, round))
+		m := simclient.Confirmed(id, role, round, scriptedPath(i, round))
 		sendM(&m)
 	case 4:
-		m := simclient.Success(id, role, p.path(i, round))
+		m := simclient.Success(id, role, scriptedPath(i, round))
 		sendM(&m)
 	case 5:
 		m := simclient.Failure(id, role, protocol.Reasons()[int(arg)%len(protocol.Reasons())], protocol.PhaseProbing)

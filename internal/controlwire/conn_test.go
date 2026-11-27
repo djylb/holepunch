@@ -1,7 +1,6 @@
 package controlwire
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -19,69 +18,34 @@ import (
 	"github.com/djylb/holepunch/internal/wiretype"
 )
 
-func TestNewConnRejectsNilAndDeadlineless(t *testing.T) {
-	if _, err := NewConn(nil, ConnOptions{}); !errors.Is(err, ErrNilConn) {
-		t.Fatalf("nil: %v", err)
-	}
-	var typed *net.TCPConn
-	if _, err := NewConn(typed, ConnOptions{}); !errors.Is(err, ErrNilConn) {
-		t.Fatalf("typed nil: %v", err)
-	}
-	a, b := net.Pipe()
-	defer func() { _ = a.Close() }()
-	defer func() { _ = b.Close() }()
-	rc := faultconn.Wrap(a)
-	rc.OnSetWriteDeadline(func(time.Time) { panic("no deadlines here") })
-	if _, err := NewConn(rc, ConnOptions{}); !errors.Is(err, ErrDeadlineUnsupported) {
-		t.Fatalf("panicking SetWriteDeadline: %v", err)
-	}
-	if rc.Reads() != 0 || rc.Writes() != 0 {
-		t.Fatal("NewConn read or wrote before failing")
-	}
-	unsupported := faultconn.Wrap(a)
-	unsupported.NoDeadlines()
-	if _, err := NewConn(unsupported, ConnOptions{}); !errors.Is(err, ErrDeadlineUnsupported) {
-		t.Fatalf("unsupported: %v", err)
+func TestNewConnRejectsNil(t *testing.T) {
+	for _, sig := range []Signal{nil, (*stream)(nil), Stream((*net.TCPConn)(nil), nil)} {
+		if _, err := NewConn(sig, ConnOptions{}); !errors.Is(err, ErrNilConn) {
+			t.Fatalf("NewConn(%T): %v", sig, err)
+		}
 	}
 }
 
-// TestNoPollingWakeups: an idle link costs one blocked Read and no deadline
-// calls; every frame costs at most two Reads.
 func TestNoPollingWakeups(t *testing.T) {
 	a, b := net.Pipe()
 	defer func() { _ = b.Close() }()
 	rc := faultconn.Wrap(a)
 	c := mustConn(t, rc, ConnOptions{})
 	testkit.WaitFor(t, "the reader to block", func() bool { return rc.Reads() == 1 })
-	time.Sleep(300 * time.Millisecond)
-	if r, d := rc.Reads(), rc.ReadDeadlines(); r != 1 || d != 1 {
-		t.Fatalf("idle: %d reads, %d SetReadDeadline (want 1 and the 1 probe)", r, d)
-	}
 	const frames = 40
-	for i := range frames {
-		if _, err := b.Write(frameBytes(wiretype.PunchGo, `{"round":`+strconv.Itoa(i%8+1)+`}`)); err != nil {
+	for range frames {
+		if _, err := b.Write(frameBytes(wiretype.PunchGo, "{}")); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := c.ReadFrame(context.Background()); err != nil {
+		if _, err := c.ReadFrame(t.Context()); err != nil {
 			t.Fatal(err)
 		}
 	}
-	time.Sleep(100 * time.Millisecond)
 	if r := rc.Reads(); r > 2*frames+1 {
 		t.Fatalf("%d reads for %d frames", r, frames)
 	}
-	if d := rc.ReadDeadlines(); d != 1 {
-		t.Fatalf("%d SetReadDeadline calls while reading", d)
-	}
-	if w := rc.WriteDeadlines(); w != 1 {
-		t.Fatalf("%d SetWriteDeadline calls without writes", w)
-	}
-	if err := c.Release(); err != nil {
-		t.Fatal(err)
-	}
-	// Release: one interrupt, one clear on the read side; one clear on the write side.
-	if d, w := rc.ReadDeadlines(), rc.WriteDeadlines(); d != 3 || w != 2 {
-		t.Fatalf("after Release: %d read and %d write deadline calls", d, w)
+	if rc.ReadDeadlines() != 0 || rc.WriteDeadlines() != 0 {
+		t.Fatal("unexpected deadline polling")
 	}
 }
 
@@ -426,201 +390,45 @@ func TestReadFrameHonoursContext(t *testing.T) {
 	if _, err := c.ReadFrame(ctx); !errors.Is(err, cause) {
 		t.Fatalf("ReadFrame = %v", err)
 	}
-	if rc.ReadDeadlines() != 1 {
+	if rc.ReadDeadlines() != 0 {
 		t.Fatal("ReadFrame touched the read deadline")
 	}
-	must(t, c.Release())
-	if _, err := c.ReadFrame(context.Background()); !errors.Is(err, ErrReleased) {
-		t.Fatalf("after Release: %v", err)
-	}
-}
-
-// TestReleaseLeavesCleanStream: whatever the timing, after Release the peer
-// sees complete frames followed by exactly the caller's own bytes, and the
-// caller can use the connection with cleared deadlines. A peer starved for
-// longer than the release grace (a loaded machine) leaves the frame in flight
-// cut; Release must then say so, and nothing follows the cut.
-func TestReleaseLeavesCleanStream(t *testing.T) {
-	iterations := 150
-	if testing.Short() {
-		iterations = 20
-	}
-	cut := 0
-	for i := range iterations {
-		a, b := net.Pipe()
-		var peerBytes bytes.Buffer
-		peerDone := make(chan struct{})
-		go func() {
-			defer close(peerDone)
-			buf := make([]byte, 7) // small reads: frames are often cut mid-write
-			for {
-				n, err := b.Read(buf)
-				peerBytes.Write(buf[:n])
-				if err != nil {
-					return
-				}
-			}
-		}()
-		c, err := NewConn(a, ConnOptions{})
-		must(t, err)
-		for j := range 30 {
-			_ = c.Send(Frame{Type: wiretype.Progress, Payload: []byte(strconv.Itoa(j) + "-padding-padding")})
-		}
-		time.Sleep(time.Duration(i%7) * 100 * time.Microsecond)
-		rerr := c.Release()
-		switch {
-		case rerr == nil:
-			if _, err := a.Write([]byte("CALLER")); err != nil {
-				t.Fatalf("iteration %d: caller write after Release: %v", i, err)
-			}
-		case errors.Is(rerr, ErrUnreturnable):
-			cut++
-		default:
-			t.Fatalf("iteration %d: Release = %v", i, rerr)
-		}
-		_ = a.Close()
-		<-peerDone
-		rest := afterFrames(peerBytes.Bytes())
-		if rerr == nil && string(rest) != "CALLER" {
-			t.Fatalf("iteration %d: stream after the frames is %q", i, rest)
-		}
-		if rerr != nil && !framePrefix(rest) {
-			t.Fatalf("iteration %d: Release = %v, stream after the frames is %q", i, rerr, rest)
-		}
-		_ = b.Close()
-	}
-	if cut == iterations {
-		t.Fatalf("no Release of %d handed the stream back", iterations)
-	}
-	if cut > 0 {
-		t.Logf("%d of %d releases cut a frame: the peer was starved beyond the grace", cut, iterations)
-	}
-}
-
-// afterFrames skips the complete frames at the start of b and returns the
-// rest.
-func afterFrames(b []byte) []byte {
-	for len(b) >= HeaderSize {
-		_, n, err := ParseHeader([HeaderSize]byte(b), nil)
-		if err != nil || len(b) < HeaderSize+n {
-			break
-		}
-		b = b[HeaderSize+n:]
-	}
-	return b
-}
-
-// framePrefix reports whether b is the beginning of one frame, cut before
-// its end (or empty).
-func framePrefix(b []byte) bool {
-	if len(b) < HeaderSize {
-		hdr := []byte{'h', 'p', wiretype.Version}
-		return bytes.HasPrefix(hdr, b[:min(len(b), len(hdr))])
-	}
-	_, n, err := ParseHeader([HeaderSize]byte(b), nil)
-	return err == nil && len(b) < HeaderSize+n
-}
-
-// TestReleaseWithStalledPeer: the peer stopped reading in the middle of a
-// frame. Release returns within milliseconds, queued waiters learn their frame
-// was dropped, and the half-written frame makes the stream unreturnable.
-func TestReleaseWithStalledPeer(t *testing.T) {
-	a, b := net.Pipe()
-	defer func() { _ = b.Close() }()
-	c := mustConn(t, a, ConnOptions{})
-	must(t, c.Send(Frame{Type: wiretype.ProbeReport, Payload: bytes.Repeat([]byte("x"), 100)}))
-	if _, err := io.ReadFull(b, make([]byte, 20)); err != nil { // part of the frame, then stall
-		t.Fatal(err)
-	}
-	waiter := make(chan error, 1)
-	go func() {
-		waiter <- c.WriteFrame(context.Background(), Frame{Type: wiretype.PunchResult, Payload: []byte("r")})
-	}()
-	testkit.WaitFor(t, "the WriteFrame to queue", func() bool { return queued(c, wiretype.P1) == 1 })
-	start := time.Now()
-	err := c.Release()
-	if !errors.Is(err, ErrUnreturnable) {
-		t.Fatalf("Release = %v", err)
-	}
-	if d := time.Since(start); d > 300*time.Millisecond {
-		t.Fatalf("Release took %v", d)
-	}
-	if werr := <-waiter; !errors.Is(werr, ErrDropped) || !errors.Is(werr, ErrReleased) {
-		t.Fatalf("queued WriteFrame = %v", werr)
-	}
-}
-
-func TestReleaseOnIdleLinkIsCleanAndFast(t *testing.T) {
-	a, b := net.Pipe()
-	defer func() { _ = b.Close() }()
-	c := mustConn(t, a, ConnOptions{})
-	start := time.Now()
-	must(t, c.Release())
-	if d := time.Since(start); d > 100*time.Millisecond {
-		t.Fatalf("Release took %v", d)
-	}
-	// Deadlines are cleared: a read that waits longer than any interrupt works.
-	go func() { time.Sleep(30 * time.Millisecond); _, _ = b.Write([]byte("z")) }()
-	buf := make([]byte, 1)
-	if _, err := a.Read(buf); err != nil || buf[0] != 'z' {
-		t.Fatalf("caller read after Release: %v", err)
+	must(t, c.Close())
+	if _, err := c.ReadFrame(context.Background()); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("after Close: %v", err)
 	}
 }
 
 func TestShutdownIdempotentAndConcurrent(t *testing.T) {
-	for round := range 40 {
-		a, b := net.Pipe()
-		c, err := NewConn(a, ConnOptions{})
-		must(t, err)
-		releaseFirst := round%2 == 0
-		var wg sync.WaitGroup
-		results := make([]error, 8)
-		for i := range results {
-			wg.Go(func() {
-				if (i%2 == 0) == releaseFirst {
-					results[i] = c.Release()
-				} else {
-					results[i] = c.Close()
-				}
-			})
-		}
-		wg.Wait()
-		var rel, cls []error
-		for i, err := range results {
-			if (i%2 == 0) == releaseFirst {
-				rel = append(rel, err)
-			} else {
-				cls = append(cls, err)
+	a, b := net.Pipe()
+	defer func() { _ = b.Close() }()
+	c := mustConn(t, a, ConnOptions{})
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			if err := c.Close(); err != nil {
+				t.Errorf("Close: %v", err)
 			}
-		}
-		// One of the two operations ran; the other reports which one did.
-		ranRelease := c.term.mode == termRelease
-		for _, err := range rel {
-			if ranRelease && err != nil || !ranRelease && !errors.Is(err, net.ErrClosed) {
-				t.Fatalf("round %d: Release = %v (release ran: %v)", round, err, ranRelease)
-			}
-		}
-		for _, err := range cls {
-			if ranRelease && !errors.Is(err, ErrReleased) || !ranRelease && err != nil {
-				t.Fatalf("round %d: Close = %v (release ran: %v)", round, err, ranRelease)
-			}
-		}
-		_ = a.Close()
-		_ = b.Close()
+		})
+	}
+	wg.Wait()
+	if _, err := b.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		t.Fatalf("peer read after Close: %v", err)
 	}
 }
 
 func TestCloseUnblocksEverything(t *testing.T) {
 	a, b := net.Pipe() // b never reads nor writes
 	defer func() { _ = b.Close() }()
-	c := mustConn(t, a, ConnOptions{Side: SideServer})
+	rc := faultconn.Wrap(a)
+	c := mustConn(t, rc, ConnOptions{Side: SideServer})
 	readErr := make(chan error, 1)
 	go func() { _, err := c.ReadFrame(context.Background()); readErr <- err }()
 	writeErr := make(chan error, 1)
 	go func() {
 		writeErr <- c.WriteFrame(context.Background(), Frame{Type: wiretype.PunchGo, Payload: []byte("x")})
 	}()
-	time.Sleep(20 * time.Millisecond)
+	testkit.WaitFor(t, "both directions in flight", func() bool { return rc.Reads() > 0 && rc.Writes() > 0 })
 	must(t, within(t, "Close", time.Second, c.Close))
 	if err := <-readErr; !errors.Is(err, net.ErrClosed) {
 		t.Fatalf("ReadFrame after Close = %v", err)

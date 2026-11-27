@@ -10,6 +10,7 @@ import (
 
 	"github.com/djylb/holepunch"
 	"github.com/djylb/holepunch/coord"
+	"github.com/djylb/holepunch/holepunchtest"
 	"github.com/djylb/holepunch/natprobe"
 	"github.com/djylb/holepunch/nattest"
 	"github.com/djylb/holepunch/protocol"
@@ -47,8 +48,6 @@ type World struct {
 	T         testing.TB
 	Net       *nattest.Network
 	Host      *nattest.Host // the server's host
-	Registry  *natprobe.Registry
-	Probe     *natprobe.Server
 	Broker    *broker.Broker
 	Server    *server.Server
 	ClientTLS *tls.Config // pins the server's certificate
@@ -58,7 +57,7 @@ type World struct {
 
 // New builds a World. Each part is closed by the test's cleanup as soon as
 // it exists, so that a failure half-way leaks nothing; the cleanups run in
-// reverse: server, broker, natprobe, network.
+// reverse order: server, broker with its observers, network.
 func New(t testing.TB, o Options) *World {
 	t.Helper()
 	w := &World{T: t, pipeDelay: o.PipeDelay}
@@ -68,28 +67,15 @@ func New(t testing.TB, o Options) *World {
 	w.Net = nattest.NewNetwork(nattest.WithSeed(o.Seed))
 	t.Cleanup(func() { _ = w.Net.Close() })
 	w.Host = w.Net.PublicHost(netip.IPv4Unspecified())
-	w.Registry = natprobe.NewRegistry(natprobe.RegistryConfig{})
-	probe, err := natprobe.NewServer(natprobe.ServerConfig{
-		Registry: w.Registry, Groups: []natprobe.ObserverGroup{{Bind: w.Host.Addrs()[0]}},
-		Listen: w.Host.Listen, SourceRate: natprobe.Rate{PerSec: -1},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = probe.Close() })
-	if err := probe.Start(); err != nil {
-		t.Fatal(err)
-	}
-	w.Probe = probe
-	bcfg := broker.Config{Coord: coord.Config{
-		Registry:     w.Registry,
-		DefaultProbe: probe.ProbeSpec(),
-		Timeouts:     Timeouts(),
+	bcfg := broker.Config{Host: coord.HostConfig{
+		Env: holepunch.Env{Net: w.Host}, Policy: holepunchtest.AllowAll(),
+		Groups: []natprobe.ObserverGroup{{Bind: w.Host.Addrs()[0]}}, Timeouts: Timeouts(),
 	}}
+	var err error
 	if o.Broker != nil {
 		o.Broker(&bcfg)
 	}
-	w.Broker, err = broker.New(bcfg)
+	w.Broker, err = broker.New(t.Context(), bcfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -142,7 +128,6 @@ func (w *World) Client(h *nattest.Host, mutate func(*client.Config)) *client.Cli
 	w.T.Helper()
 	cfg := client.Config{
 		TLS: w.ClientTLS, Dial: w.Dial(h),
-		Session: holepunch.Options{Network: h},
 	}
 	if mutate != nil {
 		mutate(&cfg)

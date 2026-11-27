@@ -1,8 +1,8 @@
 // Package protocol is the holepunch control plane as data: the twelve
 // control messages and their shared structures, the domain model they
 // carry (Traits and its
-// predicates, plans, Policy and Budget), the client Phase, the 26 failure
-// Reasons with their classes, and ControlSecurity.
+// predicates, plans, Policy and Budget), the client Phase and the failure
+// Reasons with their classes.
 //
 // # Encoding and checking
 //

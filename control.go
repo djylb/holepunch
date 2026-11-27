@@ -89,11 +89,11 @@ func newControl(rt *runtime) *control {
 }
 
 // open wraps the caller's connection. Nothing is read or written on error.
-func (ct *control) open(nc net.Conn) error {
-	conn, err := controlwire.NewConn(nc, controlwire.ConnOptions{
+func (ct *control) open(sig Signal) error {
+	conn, err := controlwire.NewConn(sig, controlwire.ConnOptions{
 		Side:      controlwire.SideClient,
 		Intercept: ct.intercept,
-		Now:       ct.rt.clk.Now,
+		Clock:     ct.rt.clk,
 	})
 	if err != nil {
 		return err
@@ -140,7 +140,7 @@ func (ct *control) violation(err error) {
 	ct.fault(fail(r, d, err))
 }
 
-func (ct *control) order(detail string) {
+func (ct *control) order(detail protocol.Detail) {
 	ct.fault(fail(protocol.ReasonProtocolViolation, detail, nil))
 }
 
@@ -441,7 +441,7 @@ func sendElapsed[M protocol.Message](ct *control, m M, from time.Time, set func(
 // sendFailure is the failure of a reliable frame that could not be queued:
 // the link's own failure when the link stopped, internal otherwise (the
 // message did not encode: a bug).
-func (ct *control) sendFailure(what string, err error) *failure {
+func (ct *control) sendFailure(what protocol.Detail, err error) *failure {
 	if dead, _ := ct.dead(); dead {
 		return ct.lost()
 	}
@@ -501,16 +501,14 @@ func (ct *control) flush(d time.Duration) {
 
 // ctlCause maps the reason the control link stopped. A panic of the link's
 // reading or writing side is reported by that side's goroutine name
-// (panic:ctl-read, panic:ctl-write). The library never closes the caller's
-// connection, so net.ErrClosed means the caller closed it to stop the session.
+// (panic:ctl-read, panic:ctl-write). A signal closed during an active
+// session is reported as cancellation.
 func ctlCause(err error) *failure {
 	var pe *PanicError
 	switch {
 	case errors.As(err, &pe):
 		side, _, _ := strings.Cut(pe.Where(), ":")
-		return fail(protocol.ReasonInternal, "panic:"+side, err)
-	case errors.Is(err, controlwire.ErrReleased):
-		return fail(protocol.ReasonInternal, "control_released", err)
+		return fail(protocol.ReasonInternal, protocol.Detail("panic:"+side), err)
 	case errors.Is(err, net.ErrClosed):
 		return fail(protocol.ReasonCanceled, "control_closed", ErrClosed)
 	}

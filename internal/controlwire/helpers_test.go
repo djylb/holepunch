@@ -44,7 +44,7 @@ func (m *memConn) SetWriteDeadline(time.Time) error { return nil }
 
 func mustConn(t testing.TB, nc net.Conn, opts ConnOptions) *Conn {
 	t.Helper()
-	c, err := NewConn(nc, opts)
+	c, err := NewConn(Stream(nc, nil), opts)
 	if err != nil {
 		t.Fatalf("NewConn: %v", err)
 	}

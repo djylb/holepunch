@@ -37,7 +37,7 @@ func TestAcceptedMode(t *testing.T) {
 	}
 	f := abortFailure(protocol.Abort{By: protocol.RoleServer, Reason: protocol.ReasonCandidateTimeout, PairClass: "easy"})
 	e := rt.newError(f, protocol.PhasePunching, nil)
-	if e.Advice != "" || e.PairClass != "easy" || NextAttempt(e, 1).Action != ActionRetry {
+	if e.Advice != "" || e.PairClass != "easy" {
 		t.Fatalf("updated classification did not clear background advice: %+v", e)
 	}
 }
@@ -101,8 +101,8 @@ func TestPacedSockets(t *testing.T) {
 	var binds *countBinds
 	pr := runPair(t, w, [2]*nattest.NATConfig{prc(), prc()}, ps, func(i int, o *Options) {
 		if i == 0 {
-			binds = &countBinds{Network: o.Network}
-			o.Network = binds
+			binds = &countBinds{Network: o.Env.Net}
+			o.Env.Net = binds
 		}
 	})
 	pr.closeAll()
@@ -130,7 +130,7 @@ func TestPacedSockets(t *testing.T) {
 	ps = &pairScript{w: w, timeouts: to, round: pacedPlan}
 	pr = runPair(t, w, [2]*nattest.NATConfig{prc(), prc()}, ps, func(i int, o *Options) {
 		if i == 0 {
-			o.Network = failBirthday{o.Network}
+			o.Env.Net = failBirthday{o.Env.Net}
 		}
 	})
 	pr.closeAll()

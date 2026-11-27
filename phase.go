@@ -57,8 +57,8 @@ type phaseTracker struct {
 	session  Phase
 	families map[protocol.Family]Phase
 	timeline []Transition
-	last     string
-	onMove   func(from, to Phase, event string) // optional: every session transition, called without the lock; set before use
+	last     protocol.EventName
+	onMove   func(from, to Phase, event protocol.EventName) // optional: every session transition, called without the lock; set before use
 }
 
 func newPhaseTracker() *phaseTracker {
@@ -73,7 +73,7 @@ func (t *phaseTracker) current() Phase {
 }
 
 // lastEvent returns the last recorded event.
-func (t *phaseTracker) lastEvent() string {
+func (t *phaseTracker) lastEvent() protocol.EventName {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.last
@@ -82,7 +82,7 @@ func (t *phaseTracker) lastEvent() string {
 // advance moves the session forward to `to` and reports whether it moved.
 //
 //holepunch:callback
-func (t *phaseTracker) advance(to Phase, event string, at time.Time) bool {
+func (t *phaseTracker) advance(to Phase, event protocol.EventName, at time.Time) bool {
 	t.mu.Lock()
 	from := t.session
 	moved := t.moveLocked(scopeSession, &t.session, to, event, at)
@@ -97,7 +97,7 @@ func (t *phaseTracker) advance(to Phase, event string, at time.Time) bool {
 // Terminal phases are session-only.
 //
 //holepunch:callback
-func (t *phaseTracker) advanceFamily(f protocol.Family, to Phase, event string, at time.Time) bool {
+func (t *phaseTracker) advanceFamily(f protocol.Family, to Phase, event protocol.EventName, at time.Time) bool {
 	t.mu.Lock()
 	cur, ok := t.families[f]
 	if !ok {
@@ -117,7 +117,7 @@ func (t *phaseTracker) advanceFamily(f protocol.Family, to Phase, event string, 
 // moved reports a session transition to onMove, outside the lock.
 //
 //holepunch:callback
-func (t *phaseTracker) moved(from, to Phase, event string) {
+func (t *phaseTracker) moved(from, to Phase, event protocol.EventName) {
 	if t.onMove != nil {
 		t.onMove(from, to, event)
 	}
@@ -125,13 +125,13 @@ func (t *phaseTracker) moved(from, to Phase, event string) {
 
 // note records an event without a phase change (it still becomes the last
 // event).
-func (t *phaseTracker) note(event string) {
+func (t *phaseTracker) note(event protocol.EventName) {
 	t.mu.Lock()
 	t.last = event
 	t.mu.Unlock()
 }
 
-func (t *phaseTracker) moveLocked(scope string, cur *Phase, to Phase, event string, at time.Time) bool {
+func (t *phaseTracker) moveLocked(scope string, cur *Phase, to Phase, event protocol.EventName, at time.Time) bool {
 	t.last = event
 	from := *cur
 	if phaseRank(from) >= phaseRank(to) || phaseRank(from) == phaseRank(protocol.PhaseDone) {
@@ -147,7 +147,7 @@ func (t *phaseTracker) moveLocked(scope string, cur *Phase, to Phase, event stri
 }
 
 // snapshot returns the session phase, the timeline copy and the last event.
-func (t *phaseTracker) snapshot() (Phase, []Transition, string) {
+func (t *phaseTracker) snapshot() (Phase, []Transition, protocol.EventName) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.session, append([]Transition(nil), t.timeline...), t.last

@@ -12,7 +12,7 @@ import (
 )
 
 // PortMapper creates port mappings (UPnP, NAT-PMP, PCP) for a session's
-// primary sockets. Pass portmapper.New(...) in Options.PortMapper to enable
+// primary sockets. Pass portmapper.New(...) in Options.Sockets.PortMapper to enable
 // it; the root package itself never links a port-mapping implementation.
 type PortMapper interface {
 	// Map requests an external mapping for conn's local port. release must
@@ -111,16 +111,19 @@ func (rt *runtime) startPortMap(sock *udpSock, policy protocol.PortMappingPolicy
 		}
 		ok := err == nil && release != nil
 		var rc *releaseCloser
-		if ok {
+		if release != nil {
 			rc = &releaseCloser{release: release}
-			if !rt.g.Own(name, rc) {
+			if !ok {
+				// The mapper reported a partial mapping. Release it now.
+				_ = rc.Close()
+			} else if !rt.g.Own(name, rc) {
 				ok = false // the session is closing; Own released the mapping
 			}
 		}
 		m.mu.Lock()
 		m.done, m.ok, m.info, m.closer = true, ok, info, rc
 		m.mu.Unlock()
-		status, detail := protocol.StatusOK, string(info.Method)
+		status, detail := protocol.StatusOK, protocol.Detail(info.Method)
 		if !ok {
 			status, detail = protocol.StatusFail, ""
 		}

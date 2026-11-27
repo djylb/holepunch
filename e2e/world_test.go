@@ -2,6 +2,7 @@ package e2e
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math/rand/v2"
@@ -15,9 +16,9 @@ import (
 
 	"github.com/djylb/holepunch"
 	"github.com/djylb/holepunch/coord"
+	"github.com/djylb/holepunch/holepunchtest"
 	"github.com/djylb/holepunch/natprobe"
 	"github.com/djylb/holepunch/nattest"
-	"github.com/djylb/holepunch/plan"
 	"github.com/djylb/holepunch/protocol"
 )
 
@@ -85,29 +86,20 @@ type worldConfig struct {
 	// full round windows, only exist with them.
 	defaultTimeouts bool
 
-	extreme  bool             // coord Budget.AllowExtreme (p2p_allow_extreme)
-	policy   *protocol.Policy // coord default policy (the birthday tier)
-	coreLink nattest.LinkConfig
-	planner  plan.Planner
-	memory   coord.StrategyMemory
-	traits   natprobe.TraitsMemory
-	limits   coord.Limits
-	eventLog int // nattest event log; 0 = the default, < 0 = off
-	// measure wraps the default planner to record what natprobe measured
-	// of both sides (ClassifyInput.Measured). It is only for the cells that
-	// assert on that measurement: the wrapper changes nothing in the
-	// session, but a planner other than the default one has a fallback after
-	// a panic, which the injection-point tests must not see.
+	extreme   bool             // coord Budget.AllowExtreme (p2p_allow_extreme)
+	policy    *protocol.Policy // coord default policy (the birthday tier)
+	coreLink  nattest.LinkConfig
+	admission holepunch.Policy
+	limits    coord.Limits
+	eventLog  int // nattest event log; 0 = the default, < 0 = off
+	// measure records the classifications published in probe_summary.
 	measure bool
 	// noSecondSocket probes without the second socket, which leaves
 	// natprobe three port samples per side instead of six.
 	noSecondSocket bool
 	// stun runs a STUN server on a public host of its own and lists it in
 	// the probe spec.
-	stun     bool
-	observer func(coord.Event)
-	// onResult also runs in the coordinator's OnResult (user-code faults).
-	onResult func(coord.Result)
+	stun bool
 }
 
 // world is one simulated Internet with the server side of holepunch: a
@@ -115,28 +107,24 @@ type worldConfig struct {
 // an identity device (PublicOpen) so that a test can blackhole the server's
 // UDP while its control links, which are pipes, keep working.
 type world struct {
-	cfg    worldConfig
-	rng    *rand.Rand
-	n      *nattest.Network
-	srvNAT *nattest.NAT
-	server *nattest.Host
-	stun   netip.AddrPort // the STUN server of worldConfig.stun
-	reg    *natprobe.Registry
-	probe  *natprobe.Server
-	co     *coord.Coordinator
-	// measured records natprobe's measurement (worldConfig.measure).
-	measured *measuringPlanner
+	cfg           worldConfig
+	rng           *rand.Rand
+	n             *nattest.Network
+	srvNAT        *nattest.NAT
+	server        *nattest.Host
+	stun          netip.AddrPort // the STUN server of worldConfig.stun
+	co            *coord.Host
+	nextPeer      atomic.Uint64
+	observerHosts []*nattest.Host
 	// helpers are the goroutines a construct runs next to a session (the
 	// neighbours of a burst); close ends them through quit and waits for
 	// them.
 	helpers sync.WaitGroup
 	quit    chan struct{}
 
-	mu      sync.Mutex
-	results map[string]int // OnResult calls per session
-	gotRes  map[string]chan struct{}
-	closed  bool
-	nextIP  int // explicit addresses handed out
+	mu     sync.Mutex
+	closed bool
+	nextIP int // explicit addresses handed out
 }
 
 // newWorld builds a world; the caller must close it.
@@ -151,7 +139,7 @@ func newWorld(t testing.TB, cfg worldConfig) *world {
 		cfg.timeouts = e2eTimeouts()
 	}
 	w := &world{cfg: cfg, rng: rand.New(rand.NewPCG(uint64(cfg.seed), 0x6532655f776f726c)),
-		results: map[string]int{}, gotRes: map[string]chan struct{}{}, quit: make(chan struct{})}
+		quit: make(chan struct{})}
 	opts := []nattest.Option{nattest.WithSeed(cfg.seed), nattest.WithCoreLink(cfg.coreLink)}
 	switch {
 	case cfg.eventLog > 0:
@@ -170,7 +158,6 @@ func newWorld(t testing.TB, cfg worldConfig) *world {
 			if w.co != nil {
 				_ = closeStep(w.co.Close)
 			}
-			_ = closeStep(w.probe.Close)
 			_ = closeStep(w.n.Close)
 		}
 	}()
@@ -181,105 +168,55 @@ func newWorld(t testing.TB, cfg worldConfig) *world {
 	}
 	w.srvNAT = w.n.NAT(srv)
 	w.server = w.srvNAT.Host()
-	w.reg = natprobe.NewRegistry(natprobe.RegistryConfig{})
 	var groups []natprobe.ObserverGroup
 	for _, a := range w.server.Addrs() {
 		groups = append(groups, natprobe.ObserverGroup{Bind: a})
 	}
-	listen := w.server.Listen
+	w.observerHosts = append(w.observerHosts, w.server)
+	var network holepunch.Network = w.server
 	if cfg.secondObserver {
-		extra := w.n.PublicHost()
+		extra := w.n.PublicHost(netip.IPv4Unspecified())
 		ip := extra.Addrs()[0]
 		groups = append(groups, natprobe.ObserverGroup{Bind: ip})
-		listen = func(network string, addr netip.AddrPort) (net.PacketConn, error) {
-			if addr.Addr() == ip {
-				return extra.Listen(network, addr)
-			}
-			return w.server.Listen(network, addr)
-		}
+		network = &observerNetwork{Host: w.server, second: extra, secondAddr: ip}
+		w.observerHosts = append(w.observerHosts, extra)
 	}
-	probe, err := natprobe.NewServer(natprobe.ServerConfig{Registry: w.reg, Groups: groups, Listen: listen})
-	if err != nil {
-		t.Fatalf("natprobe: %v", err)
+	ccfg := coord.HostConfig{
+		Env: holepunch.Env{Net: network}, Groups: groups, Timeouts: cfg.timeouts,
+		Policy: cfg.admission, TTL: coord.TTLConfig{BindTimeout: bind},
+		Budget: coord.BudgetConfig{AllowExtreme: cfg.extreme}, Limits: cfg.limits,
 	}
-	w.probe = probe
-	if err := probe.Start(); err != nil {
-		t.Fatalf("natprobe start: %v", err)
-	}
-	spec := protocol.ProbeSpec{V: protocol.ProbeSpecVersion, ExtraReply: true, SecondSocket: !cfg.noSecondSocket,
-		Observers: probe.Observers(protocol.FamilyUDP4)}
-	if cfg.serverV6 {
-		spec.Observers = append(spec.Observers, probe.Observers(protocol.FamilyUDP6)...)
+	if ccfg.Policy == nil {
+		ccfg.Policy = holepunchtest.AllowAll()
 	}
 	if cfg.stun {
 		w.stun = w.stunServer(t)
-		spec.STUN = []netip.AddrPort{w.stun}
+		ccfg.STUN = []string{w.stun.String()}
 	}
-	if cfg.measure {
-		w.measured = &measuringPlanner{Planner: coord.DefaultPlanner()}
-		cfg.planner = w.measured
-	}
-	ccfg := coord.Config{
-		Registry: w.reg, DefaultProbe: spec, Timeouts: cfg.timeouts, Policy: cfg.policy,
-		TTL:    coord.TTLConfig{BindTimeout: bind},
-		Budget: coord.BudgetConfig{AllowExtreme: cfg.extreme}, Limits: cfg.limits,
-		Planner: cfg.planner, Memory: cfg.memory, TraitsMemory: cfg.traits,
-		Observer: cfg.observer, OnResult: w.onResult,
-	}
-	w.co, err = coord.New(ccfg)
+	var err error
+	w.co, err = coord.NewHost(t.Context(), ccfg)
 	if err != nil {
-		t.Fatalf("coord: %v", err)
+		t.Fatalf("coord.NewHost: %v", err)
 	}
 	built = true
 	return w
 }
 
-func (w *world) onResult(r coord.Result) {
-	if f := w.cfg.onResult; f != nil {
-		defer f(r)
-	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	w.results[r.SessionID]++
-	if w.results[r.SessionID] == 1 {
-		close(w.resultChan(r.SessionID))
-	}
+// observerNetwork binds the second public address on its simulated host.
+type observerNetwork struct {
+	*nattest.Host
+	second     *nattest.Host
+	secondAddr netip.Addr
 }
 
-// resultChan returns the channel closed by a session's first OnResult;
-// w.mu is held.
-func (w *world) resultChan(id string) chan struct{} {
-	ch, ok := w.gotRes[id]
-	if !ok {
-		ch = make(chan struct{})
-		w.gotRes[id] = ch
+func (n *observerNetwork) ListenPacket(ctx context.Context, family string, ap netip.AddrPort, purpose string) (net.PacketConn, error) {
+	if ap.Addr() == n.secondAddr {
+		return n.second.ListenPacket(ctx, family, ap, purpose)
 	}
-	return ch
+	return n.Host.ListenPacket(ctx, family, ap, purpose)
 }
 
-// waitResult waits until OnResult has seen the session: the coordinator
-// calls it after Done is closed.
-func (w *world) waitResult(id string, d time.Duration) bool {
-	w.mu.Lock()
-	ch := w.resultChan(id)
-	w.mu.Unlock()
-	select {
-	case <-ch:
-		return true
-	case <-time.After(d):
-		return false
-	}
-}
-
-// resultCalls returns how often OnResult saw a session.
-func (w *world) resultCalls(id string) int {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return w.results[id]
-}
-
-// close shuts the world down and checks that the server side holds
-// nothing: no session, no registry entry, no key in use.
+// close joins the host before checking all observation sockets are released.
 func (w *world) close() error {
 	w.mu.Lock()
 	if w.closed {
@@ -289,70 +226,21 @@ func (w *world) close() error {
 	w.closed = true
 	w.mu.Unlock()
 	var errs []error
-	if n := w.co.Len(); n != 0 {
-		errs = append(errs, fmt.Errorf("coordinator holds %d sessions", n))
-	}
-	if st := w.co.Stats(); st.ActiveByKey != 0 || st.SessionsActive != 0 {
-		errs = append(errs, fmt.Errorf("coordinator stats: %d keys in use, %d sessions active", st.ActiveByKey, st.SessionsActive))
-	}
-	if n := w.reg.Len(); n != 0 {
-		errs = append(errs, fmt.Errorf("registry holds %d entries", n))
-	}
 	close(w.quit)
 	w.helpers.Wait()
-	for _, c := range []struct {
-		name string
-		fn   func() error
-	}{{"coordinator", w.co.Close}, {"natprobe", w.probe.Close}, {"network", w.n.Close}} {
-		if err := closeStep(c.fn); err != nil {
-			errs = append(errs, fmt.Errorf("%s close: %w", c.name, err))
+	if err := closeStep(w.co.Close); err != nil {
+		errs = append(errs, fmt.Errorf("host close: %w", err))
+	}
+	for _, h := range w.observerHosts {
+		st := h.Stats()
+		if st.SocketsOpened != st.SocketsClosed {
+			errs = append(errs, fmt.Errorf("observer opened %d sockets and closed %d", st.SocketsOpened, st.SocketsClosed))
 		}
 	}
+	if err := closeStep(w.n.Close); err != nil {
+		errs = append(errs, fmt.Errorf("network close: %w", err))
+	}
 	return errors.Join(errs...)
-}
-
-// abandon closes a world whose session could not be created and returns the
-// problems: err, and the close's failure if any.
-func (w *world) abandon(err error) []string {
-	v := []string{err.Error()}
-	if cerr := w.close(); cerr != nil {
-		v = append(v, fmt.Sprintf("world close: %v", cerr))
-	}
-	return v
-}
-
-// measuringPlanner is the default planner with a record of what natprobe
-// itself measured of both sides when the session was classified
-// (ClassifyInput.Measured): the evidence the
-// summary-time verdict rests on, and the classification the deliberately
-// misclassified cells compare with the NAT's real
-// behaviour. A world classifies one session at a time; the record is the
-// latest one.
-type measuringPlanner struct {
-	plan.Planner
-
-	mu       sync.Mutex
-	measured [2]protocol.PeerView
-	seen     bool
-}
-
-// Classify records the measurement and classifies as the default planner.
-func (p *measuringPlanner) Classify(in plan.ClassifyInput) plan.Classification {
-	p.mu.Lock()
-	p.measured, p.seen = in.Measured, true
-	p.mu.Unlock()
-	return p.Planner.Classify(in)
-}
-
-// get returns the latest measurement by role; ok is false before the first
-// classification.
-func (p *measuringPlanner) get() (v [2]protocol.PeerView, ok bool) {
-	if p == nil {
-		return v, false
-	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.measured, p.seen
 }
 
 // randomHigh reports whether natprobe measured every family it observed of
@@ -412,6 +300,7 @@ func (w *world) delay(lo, hi time.Duration) time.Duration {
 // side is one client: its host, the NAT devices in front of it (nearest
 // first), its Network wrapper and an optional port mapper.
 type side struct {
+	id     holepunch.PeerID
 	host   *nattest.Host
 	nats   []*nattest.NAT
 	net    *clientNet
@@ -441,19 +330,20 @@ func (w *world) behind(cfgs []nattest.NATConfig, lan ...netip.Addr) *side {
 		chain = append([]*nattest.NAT{nat}, chain...)
 	}
 	h := nat.Host(lan...)
-	return &side{host: h, nats: chain, net: newClientNet(h)}
+	return w.client(h, chain)
 }
 
 // on builds a second client on an existing NAT (same LAN as an earlier side).
 func (w *world) on(nats []*nattest.NAT, lan ...netip.Addr) *side {
 	h := nats[0].Host(lan...)
-	return &side{host: h, nats: nats, net: newClientNet(h)}
+	return w.client(h, nats)
 }
 
-// sameHost returns a second client on the host of s (two processes on one
-// machine).
-func sameHost(s *side) *side {
-	return &side{host: s.host, nats: s.nats, net: newClientNet(s.host)}
+// client creates a synthetic, authenticated identity for one simulated process.
+func (w *world) client(h *nattest.Host, chain []*nattest.NAT) *side {
+	network := newClientNet(h)
+	network.singleProbe = w.cfg.noSecondSocket
+	return &side{id: binary.BigEndian.AppendUint64(nil, w.nextPeer.Add(1)), host: h, nats: chain, net: network}
 }
 
 // natStats sums the counters of a side's NAT devices.

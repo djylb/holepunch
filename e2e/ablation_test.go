@@ -387,11 +387,7 @@ func memorySequences(t *testing.T, p memoryPair, abl ablation.Set, n int) [][]me
 			if p.silent {
 				spec.prepare = func(r *run) { silenceRung(r, sides, firstRung) }
 			}
-			r, err := newRun(w, sides, spec)
-			if err != nil {
-				t.Errorf("memory %s: %v", p.name, err)
-				break
-			}
+			r := newRun(w, sides, spec)
 			r.execute()
 			for _, s := range sides {
 				s.nats[len(s.nats)-1].DropUpstream(nil)

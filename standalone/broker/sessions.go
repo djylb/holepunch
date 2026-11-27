@@ -1,92 +1,132 @@
 package broker
 
 import (
-	"errors"
+	"bytes"
+	"context"
+	"crypto/rand"
 	"fmt"
 	"maps"
-	"net"
+	"time"
 
+	"github.com/djylb/holepunch"
 	"github.com/djylb/holepunch/coord"
 	"github.com/djylb/holepunch/protocol"
 	"github.com/djylb/holepunch/standalone/internal/life"
 	"github.com/djylb/holepunch/standalone/proto"
+	"github.com/djylb/timeshim"
 )
 
-// OpenRequest asks for a session with a host.
+// OpenRequest asks to pair the peer authenticated at ingress with a registered host.
 type OpenRequest struct {
-	Mode     protocol.SessionMode // background requires both clients to accept the offer
+	Peer     holepunch.PeerID
+	Mode     protocol.SessionMode
 	HostID   string
-	DialerID string // optional, self-declared
+	DialerID string // optional display name, self-declared
 	Metadata map[string]string
-	// ClientKey is the dialer's key for the coordinator's per-key limits and
-	// quotas (coord.SessionOptions.ClientKeys); the server uses the dialer's
-	// address, since dialer IDs are self-declared. "" is not limited.
-	ClientKey string
 }
 
-// Session is one session the broker matched: a dialer and a host around a
-// coord.Session.
+// Session is a single-use rendezvous for two authorized streams.
 type Session struct {
 	b         *Broker
-	cs        *coord.Session
 	host      *Host
+	ctx       context.Context
+	cancel    context.CancelFunc
+	done      chan struct{}
+	ready     chan struct{}
 	info      proto.SessionInfo
+	mode      protocol.SessionMode
 	ticketSum secret
-
-	joined bool // guarded by b.mu
+	deadline  time.Time
+	// Guarded by b.mu. The request worker consumes the two signals exactly once.
+	signals [2]holepunch.Signal
+	joined  bool
+	paired  bool
 }
 
-// Open matches a dialer with the registered host req.HostID: it calls
-// Authorize, creates the coord session (its responder key is "host:" + the
-// host ID), and sends the host an Incoming with a fresh ticket. The dialer's
-// stream is then attached as the initiator. Errors: ErrInvalidRequest,
-// ErrClosed, ErrHostNotFound (also when the host cannot be notified),
-// ErrRefused, and the coordinator's (coord.ErrBusy, …).
+// Open reserves admission before authorization and notifies the current
+// registration. The request ID and both role bindings belong to the broker.
 func (b *Broker) Open(req OpenRequest) (*Session, error) {
-	if !proto.ValidName(req.HostID) || req.DialerID != "" && !proto.ValidName(req.DialerID) {
-		return nil, fmt.Errorf("%w: host or dialer ID", ErrInvalidRequest)
+	if !proto.ValidName(req.HostID) || req.DialerID != "" && !proto.ValidName(req.DialerID) ||
+		len(req.Peer) == 0 || len(req.Peer) > proto.MaxPeerBytes ||
+		!req.Mode.Valid() {
+		return nil, fmt.Errorf("%w: host, peer or mode", ErrInvalidRequest)
 	}
 	b.mu.Lock()
-	if b.closed {
+	h := b.hosts[req.HostID]
+	switch {
+	case b.closed:
 		b.mu.Unlock()
 		return nil, ErrClosed
-	}
-	h := b.hosts[req.HostID]
-	if h == nil {
+	case h == nil:
 		b.mu.Unlock()
 		return nil, ErrHostNotFound
+	case b.pending >= b.maxPending:
+		b.mu.Unlock()
+		return nil, ErrPendingFull
 	}
+	b.pending++
 	hi := h.infoLocked()
 	b.mu.Unlock()
-
+	indexed := false
+	defer func() {
+		if !indexed {
+			b.mu.Lock()
+			b.pending--
+			b.mu.Unlock()
+		}
+	}()
+	req.Peer = bytes.Clone(req.Peer)
+	var timer *timeshim.ChanTimer
+	var deadline time.Time
+	if err := life.Safe("broker.join.timer", func() { deadline = b.clock.Now().Add(b.joinTimeout); timer = timeshim.NewTimer(b.clock, b.joinTimeout) }); err != nil {
+		return nil, err
+	}
+	defer func() {
+		if !indexed {
+			_ = life.Safe("broker.join.stop", func() { timer.Stop() })
+		}
+	}()
 	policy, err := b.policy(req, hi)
 	if err != nil {
 		return nil, err
 	}
-	labels := map[string]string{"host_id": req.HostID}
-	if req.DialerID != "" {
-		labels["dialer_id"] = req.DialerID
-	}
-	cs, err := b.coord.NewSession(coord.SessionOptions{
-		Mode: req.Mode, ClientKeys: [2]string{req.ClientKey, "host:" + req.HostID},
-		Labels: labels,
-	})
-	if err != nil {
-		return nil, err
+	select {
+	case <-timer.C:
+		return nil, context.DeadlineExceeded
+	default:
 	}
 	ticket, sum := newSecret()
-	s := &Session{b: b, cs: cs, host: h, ticketSum: sum, info: proto.SessionInfo{
-		SessionID: cs.ID(), HostID: req.HostID, DialerID: req.DialerID,
-		HostMetadata: maps.Clone(h.metadata), DialerMetadata: maps.Clone(req.Metadata), Policy: policy,
-	}}
-	if err := b.index(s); err != nil {
-		cs.Abort(protocol.ReasonPeerOffline, "host_gone")
+	ctx, cancel := context.WithCancel(b.group.Context())
+	s := &Session{
+		b: b, host: h, ctx: ctx, cancel: cancel, done: make(chan struct{}), ready: make(chan struct{}),
+		deadline: deadline, ticketSum: sum, mode: req.Mode,
+		info: proto.SessionInfo{
+			SessionID: rand.Text(), HostID: req.HostID, DialerPeer: req.Peer, DialerID: req.DialerID,
+			HostMetadata: maps.Clone(h.metadata), DialerMetadata: maps.Clone(req.Metadata), Policy: policy,
+		},
+	}
+	b.mu.Lock()
+	if b.closed || h.gone {
+		closed := b.closed
+		b.mu.Unlock()
+		cancel()
+		if closed {
+			return nil, ErrClosed
+		}
+		return nil, ErrHostNotFound
+	}
+	b.sessions[s.ID()] = s
+	h.sessions[s.ID()] = s
+	indexed = true
+	b.group.Go("broker.pair", func(context.Context) { s.run(timer) })
+	b.mu.Unlock()
+	in := proto.Incoming{SessionID: s.ID(), Ticket: ticket, DialerID: req.DialerID, DialerMetadata: maps.Clone(req.Metadata)}
+	if err := h.notify(ctx, in); err != nil {
+		s.Cancel()
 		return nil, err
 	}
-	in := proto.Incoming{SessionID: cs.ID(), Ticket: ticket, DialerID: req.DialerID, DialerMetadata: maps.Clone(req.Metadata)}
-	if err := h.notify(in); err != nil {
-		cs.Abort(protocol.ReasonPeerOffline, "host_unreachable")
-		return nil, err
+	if ctx.Err() != nil {
+		return nil, context.Cause(ctx)
 	}
 	return s, nil
 }
@@ -99,6 +139,7 @@ func (b *Broker) policy(req OpenRequest, hi HostInfo) (proto.AccessPolicy, error
 		return proto.AccessPolicy{}, nil
 	}
 	req.Metadata = maps.Clone(req.Metadata)
+	req.Peer = bytes.Clone(req.Peer)
 	var (
 		p   proto.AccessPolicy
 		err error
@@ -131,84 +172,120 @@ func (b *Broker) policy(req OpenRequest, hi HostInfo) (proto.AccessPolicy, error
 	return out, nil
 }
 
-// index records a new session, unless its host went away or the session
-// ended meanwhile. The Done check under the lock closes the race with
-// forget: the coordinator closes Done before it reports the Result, so a
-// session that ended before it was indexed is never indexed.
-func (b *Broker) index(s *Session) error {
+// Join redeems the one-time ticket on the responder's dedicated stream.
+func (b *Broker) Join(id, ticket string) (*Session, error) {
+	var now time.Time
+	if err := life.Safe("broker.clock", func() { now = b.clock.Now() }); err != nil {
+		return nil, err
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	switch {
-	case b.closed:
-		return ErrClosed
-	case s.host.gone:
-		return ErrHostNotFound
-	}
-	select {
-	case <-s.cs.Done():
-		return fmt.Errorf("%w: session ended", ErrHostNotFound)
-	default:
-	}
-	b.sessions[s.info.SessionID] = s
-	s.host.sessions[s.info.SessionID] = s
-	return nil
-}
-
-// Join returns the session a host was told about, once: the ticket must be
-// the one its Incoming carried. Any mismatch — unknown or finished session,
-// a second join, a wrong ticket — is ErrSessionNotFound.
-func (b *Broker) Join(sessionID, ticket string) (*Session, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	s := b.sessions[sessionID]
-	if s == nil || s.joined || !s.ticketSum.matches(ticket) {
+	s := b.sessions[id]
+	if s == nil || s.joined || s.host.gone || s.ctx.Err() != nil || !now.Before(s.deadline) || !s.ticketSum.matches(ticket) {
 		return nil, ErrSessionNotFound
 	}
 	s.joined = true
 	return s, nil
 }
 
-// ID returns the session ID.
+// ID is the broker request identifier used on registration and reporting streams.
 func (s *Session) ID() string { return s.info.SessionID }
 
-// Info returns the session's description, the SessionInfo both sides
-// receive.
+// Info returns an independent copy of the description sent to both peers.
 func (s *Session) Info() proto.SessionInfo { return s.info.Clone() }
 
-// Coord returns the coord session, for Inject, Snapshot, Done and Result.
-func (s *Session) Coord() *coord.Session { return s.cs }
-
-// Attach hands role's control stream to the session and always takes it:
-// on success the coordinator owns conn, on failure Attach closes conn and
-// aborts the session, which cannot complete without that side. The error is
-// the coordinator's (coord.ErrSessionDone, coord.ErrInvalidConn, an
-// insecure_control invalid_argument, …).
-func (s *Session) Attach(role protocol.Role, conn net.Conn, opts coord.AttachOptions) error {
-	err := s.cs.Attach(role, conn, opts)
-	if err == nil {
-		return nil
+// Offer consumes the dedicated signal for role. Once both are present,
+// the broker transfers them together to the pairing host.
+func (s *Session) Offer(role protocol.Role, sig holepunch.Signal) error {
+	if life.IsNil(sig) {
+		return ErrInvalidRequest
 	}
-	if !life.IsNil(conn) {
-		_ = life.Safe("broker.Attach.close", func() { _ = conn.Close() })
+	var err error
+	b := s.b
+	var now time.Time
+	if err := life.Safe("broker.clock", func() { now = b.clock.Now() }); err != nil {
+		closeSignal(sig)
+		return err
 	}
-	code := protocol.ReasonControlInterrupted
-	if invalidArgument(err) {
-		code = protocol.ReasonInvalidArgument
+	b.mu.Lock()
+	i := 0
+	if role == protocol.RoleResponder {
+		i = 1
 	}
-	s.cs.Abort(code, "attach_failed")
+	switch {
+	case role != protocol.RoleInitiator && role != protocol.RoleResponder:
+		err = ErrInvalidRequest
+	case b.closed:
+		err = ErrClosed
+	case b.sessions[s.ID()] != s || s.paired || s.host.gone || s.ctx.Err() != nil || !now.Before(s.deadline):
+		err = ErrSessionNotFound
+	case s.signals[i] != nil || i == 1 && !s.joined:
+		err = ErrInvalidRequest
+	default:
+		s.signals[i] = sig
+		if s.signals[0] != nil && s.signals[1] != nil {
+			s.paired = true
+			b.pending--
+			close(s.ready)
+		}
+	}
+	b.mu.Unlock()
+	if err != nil {
+		closeSignal(sig)
+	}
 	return err
 }
 
-// invalidArgument reports whether err, an error of the coordinator, is an
-// invalid_argument refusal. A recovered panic is tested first, since its
-// panic value may wrap any error.
-func invalidArgument(err error) bool {
-	if life.IsPanic(err) {
-		return false
+func closeSignal(sig holepunch.Signal) {
+	if !life.IsNil(sig) {
+		_ = life.Safe("broker.signal.close", func() { _ = sig.Close() })
 	}
-	var ve *protocol.ValidationError
-	return errors.As(err, &ve) && ve.Reason == protocol.ReasonInvalidArgument
 }
 
-// Abort ends the session (coord.Session.Abort).
-func (s *Session) Abort(code protocol.Reason, detail string) { s.cs.Abort(code, detail) }
+// Cancel ends the rendezvous or cancels its running Pair, and waits for
+// the two streams and the request's index entries to be released.
+func (s *Session) Cancel() { s.cancel(); <-s.done }
+
+func (s *Session) run(timer *timeshim.ChanTimer) {
+	b := s.b
+	var result coord.PairResult
+	var err error
+	var delivered bool
+	defer func() {
+		_ = life.Safe("broker.join.stop", func() { timer.Stop() })
+		s.cancel()
+		b.mu.Lock()
+		if !s.paired {
+			b.pending--
+		}
+		abandoned := s.signals
+		s.signals = [2]holepunch.Signal{}
+		delete(b.sessions, s.ID())
+		delete(s.host.sessions, s.ID())
+		b.mu.Unlock()
+		for _, sig := range abandoned {
+			closeSignal(sig)
+		}
+		close(s.done)
+		if delivered && b.onResult != nil {
+			_ = life.Safe("broker.OnResult", func() { b.onResult(s.ID(), result, err) })
+		}
+	}()
+	select {
+	case <-s.ctx.Done():
+	case <-timer.C:
+	case <-s.ready:
+	}
+	b.mu.Lock()
+	if !s.paired {
+		// Prevent a late Offer from winning between expiration and cleanup.
+		s.cancel()
+		b.mu.Unlock()
+		return
+	}
+	signals := s.signals
+	s.signals = [2]holepunch.Signal{}
+	b.mu.Unlock()
+	delivered = true
+	result, err = b.host.Pair(s.ctx, coord.Peer{ID: s.info.DialerPeer, Signal: signals[0]}, coord.Peer{ID: holepunch.PeerID(s.host.id), Signal: signals[1]}, coord.PairOptions{Mode: s.mode})
+}

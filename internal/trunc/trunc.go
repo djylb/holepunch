@@ -12,9 +12,9 @@ import (
 // UTF-8 is first replaced with U+FFFD, as a JSON encoder would replace it, so
 // that the result keeps within n bytes after a round trip through JSON. s
 // itself is returned when it is valid and fits.
-func String(s string, n int) string {
-	if !utf8.ValidString(s) {
-		s = strings.ToValidUTF8(s, "\uFFFD")
+func String[S ~string](s S, n int) S {
+	if !utf8.ValidString(string(s)) {
+		s = S(strings.ToValidUTF8(string(s), "\uFFFD"))
 	}
 	if len(s) <= n {
 		return s

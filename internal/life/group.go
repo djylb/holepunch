@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-// JoinTimeout is the join bound Close uses when it is given a non-positive
+// JoinTimeout is the join bound Close uses when it is given a zero
 // duration.
 const JoinTimeout = 2 * time.Second
 
@@ -178,7 +178,8 @@ func (g *Group) countPanic() {
 // Close shuts the group down: it stops accepting goroutines and resources,
 // cancels the context (cause ErrClosed unless a failure came first), closes
 // the owned resources in reverse order of Own, and then waits at most join
-// for the managed goroutines (JoinTimeout when join <= 0). Goroutines still
+// for the managed goroutines (JoinTimeout when join == 0). A negative join
+// waits until every worker has exited. Goroutines still
 // running when the bound expires are counted in Stats.Leaked; Close returns
 // anyway.
 //
@@ -202,7 +203,7 @@ func (g *Group) Close(join time.Duration) error {
 //
 //goland:noinspection DuplicatedCode
 func (g *Group) shutdown(join time.Duration) error {
-	if join <= 0 {
+	if join == 0 {
 		join = JoinTimeout
 	}
 	g.mu.Lock()
@@ -241,6 +242,10 @@ func (g *Group) shutdown(join time.Duration) error {
 	g.idle = idle
 	g.mu.Unlock()
 
+	if join < 0 {
+		<-idle
+		return first
+	}
 	t := time.NewTimer(join)
 	defer t.Stop()
 	select {

@@ -35,7 +35,7 @@ func TestReason(t *testing.T) {
 	for _, tc := range []struct {
 		err    error
 		reason protocol.Reason
-		detail string
+		detail protocol.Detail
 		ok     bool
 	}{
 		{nil, "", "", false},
@@ -45,12 +45,12 @@ func TestReason(t *testing.T) {
 		{controlwire.ErrFrameTooLarge, protocol.ReasonProtocolViolation, "frame_too_large", true},
 		{controlwire.ErrTooManyUnknown, protocol.ReasonProtocolViolation, "unknown_frames", true},
 		{controlwire.ErrFlood, protocol.ReasonProtocolViolation, "control_flood", true},
-		{controlwire.ErrDeadlineUnsupported, protocol.ReasonInvalidArgument, "deadline_unsupported", true},
+		{controlwire.ErrHandshake, protocol.ReasonInvalidArgument, "tls_handshake", true},
+		{controlwire.ErrFrameLength, protocol.ReasonProtocolViolation, "frame_length", true},
 		{controlwire.ErrNilConn, protocol.ReasonInvalidArgument, "nil_control", true},
 		{fmt.Errorf("%w: x", protocol.ErrUnexpectedMessage), protocol.ReasonProtocolViolation, "unexpected_message", true},
 		{protocol.Ping{}.Validate(), protocol.ReasonProtocolViolation, "seq", true},
 		// Everything else is the caller's to classify.
-		{controlwire.ErrReleased, "", "", false},
 		{net.ErrClosed, "", "", false},
 		{context.Canceled, "", "", false},
 		{io.EOF, "", "", false},

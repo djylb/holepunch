@@ -3,6 +3,7 @@ package holepunch
 import (
 	"context"
 	"errors"
+	"net"
 	"net/netip"
 	"testing"
 	"time"
@@ -43,7 +44,7 @@ func newSoloOn(t *testing.T, w *world, host *nattest.Host, tweak func(o *Options
 	so.cli, so.srvEnd = w.pipe(so.host, time.Millisecond)
 	so.s = w.newSession()
 	o := clientOpts(so.host)
-	o.Network = so.track
+	o.Env.Net = so.track
 	if tweak != nil {
 		tweak(&o)
 	}
@@ -172,27 +173,11 @@ func (so *solo) wantError(r attachResult, reason protocol.Reason) *Error {
 	return e
 }
 
-// checkControlReturned asserts that after Punch the control
-// connection reads with no deadline, and the library no longer reads it.
-func (so *solo) checkControlReturned() {
+// Punch consumes its signal on every terminal path.
+func (so *solo) checkSignalClosed() {
 	so.t.Helper()
-	if so.link != nil {
-		_ = so.link.conn.Release()
-	}
-	got := make(chan error, 1)
-	go func() {
-		b := make([]byte, 1)
-		_, err := so.cli.Read(b)
-		got <- err
-	}()
-	_, _ = so.srvEnd.Write([]byte{0x42})
-	select {
-	case err := <-got:
-		if err != nil {
-			so.t.Fatalf("control read after return: %v", err)
-		}
-	case <-time.After(2 * time.Second):
-		so.t.Fatal("control conn not readable after return")
+	if err := so.cli.SetReadDeadline(time.Now()); !errors.Is(err, net.ErrClosed) {
+		so.t.Fatalf("signal stream still open after Punch: %v", err)
 	}
 }
 

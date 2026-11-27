@@ -142,10 +142,7 @@ func shapeAcross(t *testing.T, p shapePair, seed int64) (v []string) {
 		for _, s := range sides {
 			s.net.record()
 		}
-		r, err := newRun(w, sides, sessionSpec{ablation: ablation.Set{}})
-		if err != nil {
-			return append(v, err.Error())
-		}
+		r := newRun(w, sides, sessionSpec{ablation: ablation.Set{}})
 		r.execute()
 		for i := range 2 {
 			socks := r.out[i].host.Sockets[opened[i]:]

@@ -13,6 +13,7 @@ import (
 	"github.com/djylb/holepunch/internal/life"
 	"github.com/djylb/holepunch/internal/netaddr"
 	"github.com/djylb/holepunch/protocol"
+	"github.com/djylb/timeshim"
 )
 
 // stunLookupTimeout bounds the name lookup of one STUN server in ResolveSTUN.
@@ -37,6 +38,10 @@ type LookupFunc func(ctx context.Context, network, host string) ([]netip.Addr, e
 // The addresses behind a name change: a long-running server keeps the list
 // fresh with a STUNList, which resolves again from time to time.
 func ResolveSTUN(ctx context.Context, lookup LookupFunc, servers []string) ([]netip.AddrPort, error) {
+	return resolveSTUN(ctx, timeshim.Real, lookup, servers)
+}
+
+func resolveSTUN(ctx context.Context, clk timeshim.Clock, lookup LookupFunc, servers []string) ([]netip.AddrPort, error) {
 	type resolved struct {
 		v4, v6 netip.AddrPort
 		err    error
@@ -69,7 +74,7 @@ func ResolveSTUN(ctx context.Context, lookup LookupFunc, servers []string) ([]ne
 		names = append(names, host)
 		named = append(named, i)
 	}
-	addrs, errs := lookupHosts(ctx, lookup, names)
+	addrs, errs := lookupHosts(ctx, clk, lookup, names)
 	for k, i := range named {
 		r := &res[i]
 		lerr := errs[k]
@@ -99,16 +104,10 @@ func ResolveSTUN(ctx context.Context, lookup LookupFunc, servers []string) ([]ne
 	return append(v4, v6...), errors.Join(all...)
 }
 
-// errLookupUnfinished is the error of a lookup that did not report back
-// before lookupHosts gave up on it.
-var errLookupUnfinished = errors.New("lookup did not finish")
-
-// lookupHosts looks hosts up in parallel with lookup (nil: the system
-// resolver) for network "ip", each within 3 s and ctx; lookup runs inside a
-// recover boundary. addrs[i] and errs[i] are hosts[i]'s. It returns within
-// about 4 s even when a lookup ignores its context, which then counts as
-// errLookupUnfinished.
-func lookupHosts(ctx context.Context, lookup LookupFunc, hosts []string) (addrs [][]netip.Addr, errs []error) {
+// lookupHosts resolves each configured hostname within the caller's time
+// budget and joins every lookup before returning. A custom resolver must
+// release its work when the context ends.
+func lookupHosts(ctx context.Context, clk timeshim.Clock, lookup LookupFunc, hosts []string) (addrs [][]netip.Addr, errs []error) {
 	if lookup == nil {
 		lookup = systemLookup
 	}
@@ -117,45 +116,25 @@ func lookupHosts(ctx context.Context, lookup LookupFunc, hosts []string) (addrs 
 	if len(hosts) == 0 {
 		return addrs, errs
 	}
-	type result struct {
-		i     int
-		addrs []netip.Addr
-		err   error
-	}
-	// Lookups report on a channel with room for all of them: one that
-	// outlives the join below writes nothing the caller reads.
-	done := make(chan result, len(hosts))
+	done := make(chan struct{}, len(hosts))
 	g := life.New(ctx)
 	for i, host := range hosts {
-		errs[i] = errLookupUnfinished
 		g.Go("natprobe.lookup", func(ctx context.Context) {
-			lctx, cancel := context.WithTimeout(ctx, stunLookupTimeout)
-			defer cancel()
-			r := result{i: i}
-			if perr := life.Safe("natprobe.lookup", func() { r.addrs, r.err = lookup(lctx, "ip", host) }); perr != nil {
-				r.addrs, r.err = nil, perr
+			defer func() { done <- struct{}{} }()
+			pe := life.Safe("natprobe.lookup", func() {
+				lctx, cancel := timeshim.WithTimeout(ctx, clk, stunLookupTimeout)
+				defer cancel()
+				addrs[i], errs[i] = lookup(lctx, "ip", host)
+			})
+			if pe != nil {
+				addrs[i], errs[i] = nil, pe
 			}
-			done <- r
 		})
 	}
-	// Every lookup ends within stunLookupTimeout; the timer only stops the
-	// wait for one that ignores its context. Close cancels what is left.
-	backstop := time.NewTimer(stunLookupTimeout + stunLookupTimeout/4)
-	defer backstop.Stop()
-	store := func(r result) { addrs[r.i], errs[r.i] = r.addrs, r.err }
-collect:
 	for range hosts {
-		select {
-		case r := <-done:
-			store(r)
-		case <-backstop.C:
-			break collect
-		}
+		<-done
 	}
-	_ = g.Close(stunLookupTimeout / 4)
-	for len(done) > 0 {
-		store(<-done)
-	}
+	_ = g.Close(-1)
 	return addrs, errs
 }
 

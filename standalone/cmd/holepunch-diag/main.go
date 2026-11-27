@@ -13,6 +13,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/djylb/holepunch"
 	"github.com/djylb/holepunch/protocol"
 	"github.com/djylb/holepunch/standalone/client"
 	"github.com/djylb/holepunch/standalone/cmd/internal/cli"
@@ -69,18 +70,35 @@ func runEcho(args []string) error {
 	ctx, stop := cli.SignalContext()
 	defer stop()
 	fmt.Printf("echo host %s registered; waiting for sessions\n", id)
-	return c.Serve(ctx, client.Registration{HostID: id, TransportMode: mode}, func(ctx context.Context, s *client.Session) {
-		report(os.Stdout, s)
+	opts := udpOptions(c, protocol.RoleResponder)
+	return c.Serve(ctx, client.Registration{HostID: id}, func(ctx context.Context, ch *client.Channel) {
+		s, err := holepunch.Punch(ctx, ch.Signal, opts)
+		if err != nil {
+			_ = ch.ReportTransport(proto.TransportFailed, "UDP punch failed")
+			return
+		}
+		defer func() { _ = s.Close() }()
+		report(os.Stdout, ch.Info(), s)
 		n := echo(ctx, s)
-		_ = s.ReportTransport(proto.TransportDiagnostic, fmt.Sprintf("echoed %d datagrams", n))
-		fmt.Printf("session %s: echoed %d datagrams\n", s.ID(), n)
+		_ = ch.ReportTransport(proto.TransportDiagnostic, fmt.Sprintf("echoed %d datagrams", n))
+		fmt.Printf("request %s: echoed %d datagrams\n", ch.Info().SessionID, n)
 	})
+}
+
+// udpOptions declares the diagnostic's transport and the role this
+// dedicated stream was authorized for.
+func udpOptions(c *clientcfg.Client, role protocol.Role) holepunch.Options {
+	opts := holepunch.Options{Env: c.Env, Sockets: c.Sockets, ExpectRole: role, TransportMode: mode}
+	if !c.InteractiveOnly {
+		opts.Mode = protocol.ModeBackground
+	}
+	return opts
 }
 
 // echo returns the punched peer's datagrams until ctx ends or the path is
 // idle for idleLimit; it returns how many it echoed.
-func echo(ctx context.Context, s *client.Session) int {
-	pc := s.PacketConn()
+func echo(ctx context.Context, s *holepunch.Session) int {
+	pc := s.FilterResidual(s.PacketConn())
 	peer := s.Result().Path.RemoteAddr
 	restore := life.InterruptRead(ctx, pc)
 	defer func() { _ = restore() }()
@@ -127,19 +145,24 @@ func runProbe(args []string) error {
 	ctx, stop := cli.SignalContext()
 	defer stop()
 	start := time.Now()
-	s, err := c.Open(ctx, client.OpenRequest{HostID: id, TransportMode: mode})
+	opts := udpOptions(c, protocol.RoleInitiator)
+	ch, err := c.Open(ctx, client.OpenRequest{HostID: id})
+	if err != nil {
+		return err
+	}
+	s, err := holepunch.Punch(ctx, ch.Signal, opts)
 	if err != nil {
 		return fmt.Errorf("punch failed after %v: %w", time.Since(start).Round(time.Millisecond), err)
 	}
 	defer func() { _ = s.Close() }()
-	report(os.Stdout, s)
+	report(os.Stdout, ch.Info(), s)
 	return ping(ctx, os.Stdout, s, count, interval)
 }
 
 // ping sends count datagrams over the punched path and prints each
 // round-trip time.
-func ping(ctx context.Context, w io.Writer, s *client.Session, count int, interval time.Duration) error {
-	pc := s.PacketConn()
+func ping(ctx context.Context, w io.Writer, s *holepunch.Session, count int, interval time.Duration) error {
+	pc := s.FilterResidual(s.PacketConn())
 	peer := net.UDPAddrFromAddrPort(s.Result().Path.RemoteAddr)
 	buf := make([]byte, 2048)
 	lost := 0
@@ -198,11 +221,10 @@ func pause(ctx context.Context, d time.Duration) bool {
 }
 
 // report prints how the session's punch went.
-func report(w io.Writer, s *client.Session) {
+func report(w io.Writer, info proto.SessionInfo, s *holepunch.Session) {
 	printf := func(format string, args ...any) { _, _ = fmt.Fprintf(w, format, args...) }
 	res, diag := s.Result(), s.Diagnostics()
-	info := s.Info()
-	printf("session %s (%s) host=%s dialer=%s\n", s.ID(), res.Role, info.HostID, info.DialerID)
+	printf("session %s (%s) request=%s host=%s dialer=%s\n", res.SessionID, res.Role, info.SessionID, info.HostID, info.DialerID)
 	printf("  path      %s %s %v -> %v, variant %s, %d round(s)\n", res.Path.Kind, res.Path.Family, res.Path.LocalAddr, res.Path.RemoteAddr, res.Variant, res.Rounds)
 	for _, p := range res.ExtraPaths {
 		printf("  extra     %s %s %v -> %v\n", p.Kind, p.Family, p.LocalAddr, p.RemoteAddr)

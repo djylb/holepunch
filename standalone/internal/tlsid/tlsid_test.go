@@ -9,11 +9,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/djylb/holepunch/internal/goroutines"
+	"github.com/djylb/holepunch/holepunchtest"
 	"github.com/djylb/holepunch/nattest"
 )
 
-func TestMain(m *testing.M) { goroutines.VerifyTestMain(m) }
+func TestMain(m *testing.M) { holepunchtest.VerifyTestMain(m) }
 
 func TestNewAndPin(t *testing.T) {
 	cert, pin, err := New("example.test", time.Hour)

@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
+	"net"
 	"os"
 	"sync/atomic"
 	"time"
@@ -12,6 +12,7 @@ import (
 	"github.com/djylb/holepunch/internal/faultinject"
 	"github.com/djylb/holepunch/internal/life"
 	"github.com/djylb/holepunch/internal/wiretype"
+	"github.com/djylb/timeshim"
 )
 
 // outFrame is a frame in a write queue.
@@ -35,18 +36,17 @@ type outFrame struct {
 // full, P3 evicts its oldest frame. Send takes ownership of f.Payload.
 //
 // Errors: ErrWrongDirection, ErrFrameTooLarge, ErrQueueFull, and after the
-// write side stopped, the reason it stopped (a write error, ErrReleased or
+// write side stopped, the reason it stopped (a write error or
 // net.ErrClosed).
 func (c *Conn) Send(f Frame) error {
 	if err := c.checkSend(f.Type, len(f.Payload)); err != nil {
 		return err
 	}
-	return c.enqueue(&outFrame{typ: f.Type, payload: f.Payload}, false)
+	return c.enqueue(&outFrame{typ: f.Type, payload: f.Payload}, false, nil)
 }
 
 // WriteTiming records one frame's actual queue admission and full write on
-// the system clock. Using the native monotonic clock at both boundaries
-// measures the socket delay independently of the protocol clock.
+// the protocol clock.
 type WriteTiming struct {
 	queued, written atomic.Pointer[time.Time]
 }
@@ -64,12 +64,12 @@ func (t *WriteTiming) Times() (queued, written time.Time) {
 
 // SendMarked queues f and records its completed write as elapsed nanoseconds
 // since epoch plus one on the injected protocol clock. An optional timing records
-// the native queue and write instants. Failed writes leave both write marks unset.
-func (c *Conn) SendMarked(f Frame, epoch time.Time, written *atomic.Int64, timing *WriteTiming) error {
+// the queue and write instants. Failed writes leave both write marks unset.
+func (c *Conn) SendMarked(f Frame, epoch time.Time, written *atomic.Int64, timing *WriteTiming, queued time.Time) error {
 	if err := c.checkSend(f.Type, len(f.Payload)); err != nil {
 		return err
 	}
-	return c.enqueue(&outFrame{typ: f.Type, payload: f.Payload, epoch: epoch, written: written, timing: timing}, false)
+	return c.enqueue(&outFrame{typ: f.Type, payload: f.Payload, epoch: epoch, written: written, timing: timing}, false, &queued)
 }
 
 // SendCoalesced is Send, except that a queued frame of the same type and key
@@ -80,15 +80,15 @@ func (c *Conn) SendCoalesced(f Frame, key string) error {
 	if err := c.checkSend(f.Type, len(f.Payload)); err != nil {
 		return err
 	}
-	return c.enqueue(&outFrame{typ: f.Type, payload: f.Payload, key: key}, true)
+	return c.enqueue(&outFrame{typ: f.Type, payload: f.Payload, key: key}, true, nil)
 }
 
 // SendFunc queues a frame whose payload is produced by build right before it
 // is written, on the writing goroutine; build gets the current time
-// (ConnOptions.Now). A pong built this way reports how long the ping waited,
+// (ConnOptions.Clock). A pong built this way reports how long the ping waited,
 // queue time included. If build fails, panics or returns more than the type's
 // Cap, the frame is dropped and counted; the Conn stays usable. build must not
-// block or call Release or Close.
+// block or call Close.
 func (c *Conn) SendFunc(t Type, build func(now time.Time) ([]byte, error)) error {
 	if build == nil {
 		return errors.New("controlwire: SendFunc with a nil builder")
@@ -96,7 +96,7 @@ func (c *Conn) SendFunc(t Type, build func(now time.Time) ([]byte, error)) error
 	if err := c.checkSend(t, 0); err != nil {
 		return err
 	}
-	return c.enqueue(&outFrame{typ: t, build: build}, false)
+	return c.enqueue(&outFrame{typ: t, build: build}, false, nil)
 }
 
 // WriteFrame queues f like Send and waits until it has been written. The
@@ -108,25 +108,29 @@ func (c *Conn) SendFunc(t Type, build func(now time.Time) ([]byte, error)) error
 // If ctx ends while the frame is still queued, it is withdrawn and ctx's
 // cause is returned; if it is already being written, the cause is returned
 // and the outcome of that write is not reported.
-func (c *Conn) WriteFrame(ctx context.Context, f Frame) error {
+func (c *Conn) WriteFrame(ctx context.Context, f Frame) (err error) {
+	if pe := life.Safe("ctl-write:wait", func() { err = c.writeFrame(ctx, f) }); pe != nil {
+		return pe
+	}
+	return err
+}
+
+func (c *Conn) writeFrame(ctx context.Context, f Frame) error {
 	if err := c.checkSend(f.Type, len(f.Payload)); err != nil {
 		return err
 	}
 	// A frame queued with a deadline already past would fail the write side
 	// as soon as the writer picked it.
 	if ctx.Err() != nil {
-		return context.Cause(ctx)
+		return life.Cause(ctx)
 	}
-	deadline := time.Now().Add(c.wtimeout)
-	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
-		deadline = d
-	}
+	deadline := c.clock.Now().Add(c.wtimeout)
+	t := timeshim.NewTimer(c.clock, timeshim.Until(c.clock, deadline)+stallSlack)
+	defer t.Stop()
 	of := &outFrame{typ: f.Type, payload: f.Payload, deadline: deadline, done: make(chan error, 1)}
-	if err := c.enqueue(of, false); err != nil {
+	if err := c.enqueue(of, false, nil); err != nil {
 		return err
 	}
-	t := time.NewTimer(time.Until(deadline) + stallSlack)
-	defer t.Stop()
 	select {
 	case err := <-of.done:
 		return err
@@ -153,7 +157,7 @@ func (c *Conn) WriteFrame(ctx context.Context, f Frame) error {
 	case err := <-of.done:
 		return err
 	default:
-		return context.Cause(ctx)
+		return life.Cause(ctx)
 	}
 }
 
@@ -163,15 +167,16 @@ func (c *Conn) WriteFrame(ctx context.Context, f Frame) error {
 // ends first, and an error wrapping os.ErrDeadlineExceeded when the queues do
 // not drain within WriteTimeout (frames stay queued in that case). Flush
 // returns within min(WriteTimeout, ctx deadline) whatever the connection does.
-func (c *Conn) Flush(ctx context.Context) error {
-	// The own bound only matters when ctx does not end sooner; otherwise ctx
-	// reports the expiry with its own cause.
-	var bound <-chan time.Time
-	if d, ok := ctx.Deadline(); !ok || time.Until(d) > c.wtimeout {
-		t := time.NewTimer(c.wtimeout)
-		defer t.Stop()
-		bound = t.C
+func (c *Conn) Flush(ctx context.Context) (err error) {
+	if pe := life.Safe("ctl-flush", func() { err = c.flush(ctx) }); pe != nil {
+		return pe
 	}
+	return err
+}
+
+func (c *Conn) flush(ctx context.Context) error {
+	t := timeshim.NewTimer(c.clock, c.wtimeout)
+	defer t.Stop()
 	c.qmu.Lock()
 	target := c.seq
 	for {
@@ -188,8 +193,8 @@ func (c *Conn) Flush(ctx context.Context) error {
 		select {
 		case <-progress:
 		case <-ctx.Done():
-			return context.Cause(ctx)
-		case <-bound:
+			return life.Cause(ctx)
+		case <-t.C:
 			return fmt.Errorf("controlwire: flush: %w", os.ErrDeadlineExceeded)
 		}
 		c.qmu.Lock()
@@ -206,7 +211,7 @@ func (c *Conn) checkSend(t Type, n int) error {
 	return nil
 }
 
-func (c *Conn) enqueue(f *outFrame, coalesce bool) error {
+func (c *Conn) enqueue(f *outFrame, coalesce bool, queued *time.Time) error {
 	inf, _ := f.typ.Info()
 	p := inf.Prio
 	c.qmu.Lock()
@@ -238,8 +243,7 @@ func (c *Conn) enqueue(f *outFrame, coalesce bool) error {
 	f.seq = c.seq
 	c.queues[p] = append(q, f)
 	if f.timing != nil {
-		now := time.Now()
-		f.timing.queued.Store(&now)
+		f.timing.queued.Store(queued)
 	}
 	c.qcond.Signal()
 	return nil
@@ -334,9 +338,7 @@ func writeTimeout(t Type) error {
 	return fmt.Errorf("controlwire: write %v: %w", t, os.ErrDeadlineExceeded)
 }
 
-// writeLoop is the writing goroutine: the only code that writes the
-// connection or changes its write deadline (apart from Release's interrupt,
-// which it excludes through dmu).
+// writeLoop is the only sender on the signal.
 func (c *Conn) writeLoop() {
 	for {
 		f := c.nextOut()
@@ -384,7 +386,6 @@ func (c *Conn) nextOut() *outFrame {
 			q[n] = nil
 			c.queues[p] = q[:n]
 			c.flight = f
-			c.flightDone = make(chan struct{})
 			return f
 		}
 		c.qcond.Wait()
@@ -397,7 +398,6 @@ func (c *Conn) endFlight(f *outFrame, err error, lost bool) {
 	c.qmu.Lock()
 	defer c.qmu.Unlock()
 	c.flight = nil
-	close(c.flightDone)
 	c.complete(f, err, lost)
 }
 
@@ -406,7 +406,7 @@ func (c *Conn) writeOut(f *outFrame) bool {
 	payload := f.payload
 	if f.build != nil {
 		var err error
-		if perr := life.Safe("ctl-write:build "+f.typ.String(), func() { payload, err = f.build(c.now()) }); perr != nil {
+		if perr := life.Safe("ctl-write:build "+f.typ.String(), func() { payload, err = f.build(c.clock.Now()) }); perr != nil {
 			err = perr
 		}
 		if err == nil && len(payload) > f.typ.Cap() {
@@ -425,7 +425,7 @@ func (c *Conn) writeOut(f *outFrame) bool {
 	}
 	c.wbuf = buf
 
-	now := time.Now()
+	now := c.clock.Now()
 	deadline := now.Add(c.wtimeout)
 	if !f.deadline.IsZero() {
 		if !f.deadline.After(now) {
@@ -439,96 +439,37 @@ func (c *Conn) writeOut(f *outFrame) bool {
 		}
 	}
 
-	// Ordering against Release without holding a lock across connection
-	// calls: the deadline is set first and dstop checked afterwards under dmu.
-	// A Write starts only if dstop was still false; then Release finds
-	// writing set and moves the deadline into the past after this
-	// SetWriteDeadline returned. Otherwise the frame is dropped without a
-	// Write and Release clears the deadline once the writer has exited.
-	// Either way no deadline set here can outlive Release's interrupt.
-	if c.writeStopped() {
-		c.endFlight(f, fmt.Errorf("%w: %w", ErrDropped, c.stopCause()), true)
-		return false
-	}
-	var derr error
-	if perr := life.Safe("ctl-write:set-deadline", func() { derr = c.nc.SetWriteDeadline(deadline) }); perr != nil {
-		derr = perr
-	}
-	if derr != nil {
-		c.failWrite(derr)
-		c.endFlight(f, derr, true)
-		return false
-	}
-	c.dmu.Lock()
-	stopped := c.dstop
-	c.writing = !stopped
-	c.dmu.Unlock()
-	if stopped {
-		c.endFlight(f, fmt.Errorf("%w: %w", ErrDropped, c.stopCause()), true)
-		return false
-	}
-
-	var (
-		n    int
-		werr error
-	)
-	perr := life.Safe("ctl-write:write", func() {
+	ctx, cancel := context.WithCancelCause(c.g.Context())
+	defer cancel(nil)
+	timer := c.clock.AfterFunc(deadline.Sub(now), func() { cancel(writeTimeout(f.typ)) })
+	defer timer.Stop()
+	var werr error
+	pe := life.Safe("ctl-write:write", func() {
 		if werr = faultinject.Point("ctl.write"); werr == nil {
-			n, werr = c.nc.Write(buf)
+			werr = c.sig.Send(ctx, buf)
 		}
 	})
-
-	if f.timing != nil && perr == nil && werr == nil && n == len(buf) {
-		now := time.Now()
+	if pe != nil {
+		werr = pe
+	}
+	if ctx.Err() != nil {
+		werr = context.Cause(ctx)
+	} else if c.closing.Load() && werr != nil {
+		werr = net.ErrClosed
+	}
+	if f.timing != nil && werr == nil {
+		now := c.clock.Now()
 		f.timing.written.Store(&now)
 	}
-	c.dmu.Lock()
-	c.writing = false
-	switch {
-	case perr != nil:
-		// How much of the frame reached the wire is unknown.
-		werr = perr
-		c.wdirty = true
-	case n < 0 || n > len(buf):
-		// A count io.Writer does not allow: the stream position is unknown.
-		if werr == nil {
-			werr = fmt.Errorf("controlwire: Write returned invalid count %d", n)
-		}
-		c.wdirty = true
-	case werr == nil && n != len(buf):
-		werr = io.ErrShortWrite
-		c.wdirty = n > 0
-	case werr != nil && n > 0 && n < len(buf):
-		c.wdirty = true
-	}
-	c.dmu.Unlock()
-
 	if werr != nil {
 		c.failWrite(werr)
 		c.endFlight(f, werr, true)
 		return false
 	}
 	if f.written != nil {
-		f.written.Store(int64(c.now().Sub(f.epoch)) + 1)
+		f.written.Store(int64(c.clock.Now().Sub(f.epoch)) + 1)
 	}
 	c.framesOut.Add(1)
 	c.endFlight(f, nil, false)
 	return true
-}
-
-func (c *Conn) writeStopped() bool {
-	c.dmu.Lock()
-	defer c.dmu.Unlock()
-	return c.dstop
-}
-
-// stopCause is the reason the write side stopped, for frames dropped after
-// the stop.
-func (c *Conn) stopCause() error {
-	c.qmu.Lock()
-	defer c.qmu.Unlock()
-	if c.wstop != nil {
-		return c.wstop
-	}
-	return ErrReleased
 }

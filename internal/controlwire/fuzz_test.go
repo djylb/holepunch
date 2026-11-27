@@ -60,7 +60,7 @@ func FuzzReadFrame(f *testing.F) {
 		if server {
 			side = SideServer
 		}
-		c, err := NewConn(newMemConn(data, int(chunk)), ConnOptions{Side: side})
+		c, err := NewConn(Stream(newMemConn(data, int(chunk)), nil), ConnOptions{Side: side})
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/djylb/holepunch/internal/goroutines"
+	"github.com/djylb/holepunch/internal/life"
 	"github.com/djylb/holepunch/internal/nat"
 	"github.com/djylb/holepunch/internal/probetest"
 	"github.com/djylb/holepunch/internal/udpwire"
@@ -514,4 +515,26 @@ func TestRegistryFullOfExpiredRightAfterSweep(t *testing.T) {
 	if reg.sweepIfExpired() != 0 || reg.nextExpiry.Load() != before {
 		t.Fatal("a table full of live entries was swept again")
 	}
+}
+
+func TestRegisterClockPanicReleasesReservation(t *testing.T) {
+	r := NewRegistry(RegistryConfig{MaxEntries: 1})
+	read := 0
+	r.now = func() time.Time {
+		read++
+		if read == 2 {
+			panic("clock failed during codec creation")
+		}
+		return r.epoch
+	}
+	reg := nat.Registration{SessionID: "clock", Token: tok(1), Route: rt(1)}
+	err := life.Safe("register", func() { _, _ = r.register(reg) })
+	if err == nil || r.Len() != 0 {
+		t.Fatalf("register returned %v, live %d", err, r.Len())
+	}
+	h, err := r.register(reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.Close()
 }

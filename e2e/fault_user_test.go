@@ -9,12 +9,10 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/djylb/holepunch/coord"
+	"github.com/djylb/holepunch"
 	"github.com/djylb/holepunch/internal/goroutines"
 	"github.com/djylb/holepunch/internal/testkit"
-	"github.com/djylb/holepunch/natprobe"
 	"github.com/djylb/holepunch/nattest"
-	"github.com/djylb/holepunch/plan"
 	"github.com/djylb/holepunch/protocol"
 	"github.com/djylb/timeshim"
 )
@@ -27,10 +25,7 @@ var errUserPanic = errors.New("e2e: user code panic")
 // wait of the session reads, may turn it into internal) and the panic is
 // counted.
 type userFault struct {
-	name string
-	// server installs panicking server-side code; client the client's.
-	// Both count the panics in n.
-	server func(wc *worldConfig, n *atomic.Int32)
+	name   string
 	client func(sides [2]*side, spec *sessionSpec, n *atomic.Int32)
 	// allowInternal accepts internal instead of success.
 	allowInternal bool
@@ -40,16 +35,13 @@ type userFault struct {
 	// round runs.
 	quiet silence
 	// count reports the panics the library counted.
-	count func(r *run, w *world) int
+	count func(r *run) int
 	// check adds an assertion.
 	check func(r *run) error
 }
 
 // clientPanics is the initiator's Counters.CallbackPanics.
-func clientPanics(r *run, _ *world) int { return r.out[observed].diag.Counters.CallbackPanics }
-
-// serverPanics is the coordinator's Stats.Panics.
-func serverPanics(_ *run, w *world) int { return int(w.co.Stats().Panics) }
+func clientPanics(r *run) int { return r.out[observed].diag.Counters.CallbackPanics }
 
 // panicMapper is a PortMapper that panics.
 type panicMapper struct{ n *atomic.Int32 }
@@ -75,54 +67,6 @@ func nthNowPanics(nth int32, n *atomic.Int32) timeshim.Clock {
 	}}
 }
 
-// panicPlanner panics in Classify; the coordinator replaces it with the
-// built-in planner.
-type panicPlanner struct {
-	plan.Planner
-	n *atomic.Int32
-}
-
-func (p panicPlanner) Classify(plan.ClassifyInput) plan.Classification {
-	p.n.Add(1)
-	panic(errUserPanic)
-}
-
-// panicMemory is a StrategyMemory that panics.
-type panicMemory struct{ n *atomic.Int32 }
-
-func (m panicMemory) Recommend(coord.StrategyKey, []plan.VariantID) []plan.VariantID {
-	m.n.Add(1)
-	panic(errUserPanic)
-}
-
-func (m panicMemory) Score(coord.StrategyKey, plan.VariantID) int {
-	m.n.Add(1)
-	panic(errUserPanic)
-}
-
-func (m panicMemory) Report(coord.StrategyKey, plan.VariantID, coord.MemoryResult) {
-	m.n.Add(1)
-	panic(errUserPanic)
-}
-
-// panicTraits is a TraitsMemory that panics.
-type panicTraits struct{ n *atomic.Int32 }
-
-func (m panicTraits) Apply(natprobe.TraitsKey, protocol.Traits) protocol.Traits {
-	m.n.Add(1)
-	panic(errUserPanic)
-}
-
-func (m panicTraits) Observe(natprobe.TraitsKey, protocol.Traits, bool) {
-	m.n.Add(1)
-	panic(errUserPanic)
-}
-
-func (m panicTraits) Recall(natprobe.TraitsKey) (protocol.Traits, bool) {
-	m.n.Add(1)
-	panic(errUserPanic)
-}
-
 func userFaults() []userFault {
 	return []userFault{
 		{name: "client_on_progress", count: clientPanics, client: func(_ [2]*side, spec *sessionSpec, n *atomic.Int32) {
@@ -145,7 +89,7 @@ func userFaults() []userFault {
 		{name: "client_port_mapper", count: clientPanics, client: func(sides [2]*side, _ *sessionSpec, n *atomic.Int32) {
 			sides[observed].pm = panicMapper{n: n}
 		}},
-		{name: "client_hop_limiter", quiet: silenceRound1, count: func(r *run, _ *world) int {
+		{name: "client_hop_limiter", quiet: silenceRound1, count: func(r *run) int {
 			return r.out[0].diag.Counters.CallbackPanics + r.out[1].diag.Counters.CallbackPanics
 		}, client: func(sides [2]*side, _ *sessionSpec, n *atomic.Int32) {
 			// Round 2 of the easy ladder has a low-TTL receiver; round 1 is
@@ -170,21 +114,6 @@ func userFaults() []userFault {
 		{name: "client_clock", allowInternal: true, client: func(_ [2]*side, spec *sessionSpec, n *atomic.Int32) {
 			spec.clock[observed] = nthNowPanics(clockPanicCall, n)
 		}},
-		{name: "server_planner", count: serverPanics, server: func(wc *worldConfig, n *atomic.Int32) {
-			wc.planner = panicPlanner{Planner: coord.DefaultPlanner(), n: n}
-		}},
-		{name: "server_strategy_memory", count: serverPanics, server: func(wc *worldConfig, n *atomic.Int32) {
-			wc.memory = panicMemory{n: n}
-		}},
-		{name: "server_traits_memory", server: func(wc *worldConfig, n *atomic.Int32) {
-			wc.traits = panicTraits{n: n}
-		}},
-		{name: "server_observer", count: serverPanics, server: func(wc *worldConfig, n *atomic.Int32) {
-			wc.observer = func(coord.Event) { n.Add(1); panic(errUserPanic) }
-		}},
-		{name: "server_on_result", count: serverPanics, server: func(wc *worldConfig, n *atomic.Int32) {
-			wc.onResult = func(coord.Result) { n.Add(1); panic(errUserPanic) }
-		}},
 	}
 }
 
@@ -192,11 +121,7 @@ func userFaults() []userFault {
 func runUserFault(t *testing.T, uf userFault, seed int64) []string {
 	t.Helper()
 	fired := new(atomic.Int32)
-	wc := worldConfig{seed: seed}
-	if uf.server != nil {
-		uf.server(&wc, fired)
-	}
-	w := newWorld(t, wc)
+	w := newWorld(t, worldConfig{seed: seed})
 	var sides [2]*side
 	for i := range sides {
 		prof := profPRC
@@ -211,10 +136,7 @@ func runUserFault(t *testing.T, uf userFault, seed int64) []string {
 	}
 	h := newCellHelpers()
 	spec.prepare = func(r *run) { silencePeers(r, sides, uf.quiet, h) }
-	r, err := newRun(w, sides, spec)
-	if err != nil {
-		return w.abandon(err)
-	}
+	r := newRun(w, sides, spec)
 	r.execute()
 	var v []string
 	add := func(format string, args ...any) { v = append(v, fmt.Sprintf(format, args...)) }
@@ -246,11 +168,9 @@ func runUserFault(t *testing.T, uf userFault, seed int64) []string {
 	if err := w.close(); err != nil {
 		add("world close: %v", err)
 	}
-	// OnResult runs after Session.Done closes. Coordinator.Close joins
-	// callbacks and their panic accounting before either counter is read.
 	if n := fired.Load(); n == 0 {
 		add("the user code never ran")
-	} else if uf.count != nil && uf.count(r, w) == 0 {
+	} else if uf.count != nil && uf.count(r) == 0 {
 		add("%d panics, none counted", n)
 	}
 	if len(v) > 0 {
@@ -259,9 +179,8 @@ func runUserFault(t *testing.T, uf userFault, seed int64) []string {
 	return v
 }
 
-// TestFaultUserCode is the user-code row of the client fault matrix: a
-// panicking user callback or implementation on either side leaves the
-// result unchanged, is counted and leaks nothing.
+// TestFaultUserCode exercises client callbacks and injected dependencies
+// while the paired endpoints probe and hand over their sockets.
 func TestFaultUserCode(t *testing.T) {
 	t.Run("cells", func(t *testing.T) {
 		for _, uf := range userFaults() {
@@ -281,4 +200,45 @@ func TestFaultUserCode(t *testing.T) {
 		}
 	})
 	goroutines.VerifyNone(t)
+}
+
+// TestFaultPairAdmissionPanic checks the disclosure boundary on both links.
+func TestFaultPairAdmissionPanic(t *testing.T) {
+	var calls atomic.Int32
+	w := newWorld(t, worldConfig{admission: holepunch.PolicyFuncs{
+		Pair: func(context.Context, holepunch.PeerID, holepunch.PeerID) error {
+			calls.Add(1)
+			panic(errUserPanic)
+		},
+	}})
+	t.Cleanup(func() {
+		if err := w.close(); err != nil {
+			t.Error(err)
+		}
+	})
+	sides := [2]*side{
+		w.behind([]nattest.NATConfig{profPRC()}),
+		w.behind([]nattest.NATConfig{profPRC()}),
+	}
+	r := newRun(w, sides, sessionSpec{})
+	r.execute()
+	t.Cleanup(func() {
+		if err := r.closeSessions(); err != nil {
+			t.Error(err)
+		}
+	})
+	if n := calls.Load(); n != 1 {
+		t.Errorf("AllowPair ran %d times", n)
+	}
+	if _, ok := errors.AsType[*holepunch.PanicError](r.pairErr); !ok || !errors.Is(r.pairErr, holepunch.ErrDenied) || !errors.Is(r.pairErr, errUserPanic) {
+		t.Errorf("Pair returned %v, want a denial carrying the recovered panic", r.pairErr)
+	}
+	for i, o := range r.out {
+		if o.ok() || errors.Is(o.err, errUserPanic) || r.taps[i].frames.Load() != 0 || o.host.SocketsOpened != 0 {
+			t.Errorf("%s: err %v, %d control frames, %d UDP sockets", roles[i], o.err, r.taps[i].frames.Load(), o.host.SocketsOpened)
+		}
+		if o.inflight != 0 || o.closes != 1 {
+			t.Errorf("%s: %d reads in flight, %d closes", roles[i], o.inflight, o.closes)
+		}
+	}
 }

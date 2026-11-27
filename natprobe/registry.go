@@ -164,11 +164,14 @@ func (r *Registry) register(reg nat.Registration) (*handle, error) {
 	if ttl <= 0 {
 		ttl = defaultTTL
 	}
-	if n := r.live.Load(); n >= minSweepLen && n >= 2*r.keptAtSweep.Load() && r.sweepMu.TryLock() {
-		if n := r.live.Load(); n >= minSweepLen && n >= 2*r.keptAtSweep.Load() {
-			r.sweepLocked(r.now())
+	if n := r.live.Load(); n >= minSweepLen && n >= 2*r.keptAtSweep.Load() {
+		now := r.now()
+		if r.sweepMu.TryLock() {
+			if n := r.live.Load(); n >= minSweepLen && n >= 2*r.keptAtSweep.Load() {
+				r.sweepLocked(now)
+			}
+			r.sweepMu.Unlock()
 		}
-		r.sweepMu.Unlock()
 	}
 	h, err := r.registerOnce(reg, ttl)
 	if errors.Is(err, ErrRegistryFull) && r.sweepIfExpired() > 0 {
@@ -186,24 +189,23 @@ func (r *Registry) registerOnce(reg nat.Registration, ttl time.Duration) (*handl
 	tag := tokenTag(reg.Token)
 	var e *entry // built once, outside the retries
 	reserved := false
-	release := func() {
+	// The codec consults the injected clock. Roll back admission on every
+	// exit until the new entry is actually published, including a panic.
+	defer func() {
 		if reserved {
 			r.live.Add(-1)
 		}
-	}
+	}()
 	for {
 		cur := r.lookup(reg.Route)
 		if cur != nil && cur.alive(mono) {
 			switch {
 			case cur.id != reg.SessionID:
-				release()
 				return nil, ErrRouteInUse
 			case subtle.ConstantTimeCompare(cur.tokenTag[:], tag[:]) != 1:
-				release()
 				return nil, ErrConflict
 			}
 			if cur.extendAlive(mono, addSat(mono, int64(ttl))) {
-				release()
 				return &handle{r: r, e: cur}, nil
 			}
 		}
@@ -222,13 +224,13 @@ func (r *Registry) registerOnce(reg nat.Registration, ttl time.Duration) (*handl
 		if e == nil {
 			codec, err := udpwire.NewCodec(reg.Token, reg.Route, udpwire.RoleServer, udpwire.PadPolicy{}, r.now)
 			if err != nil {
-				release()
 				return nil, fmt.Errorf("natprobe: session codec: %w", err)
 			}
 			e = newEntry(reg, tag, codec, now, r.cfg)
 			e.expiresAt.Store(addSat(mono, int64(ttl)))
 		}
 		if _, loaded := r.m.LoadOrStore(reg.Route, e); !loaded {
+			reserved = false
 			// After the store: a sweep that reset nextExpiry before it
 			// either sees the entry or is lowered here.
 			r.lowerNextExpiry(e.expiresAt.Load())

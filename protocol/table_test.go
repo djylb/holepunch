@@ -229,7 +229,6 @@ func TestEnumValues(t *testing.T) {
 		"portalloc": {texts(6, func(i int) ([]byte, error) { return PortAlloc(i).MarshalText() }), "unknown preserving sequential pool random preserve_fresh"},
 		"conf":      {texts(4, func(i int) ([]byte, error) { return Conf(i).MarshalText() }), "none low medium high"},
 		"tri":       {texts(3, func(i int) ([]byte, error) { return Tri(i).MarshalText() }), "unknown false true"},
-		"security":  {texts(3, func(i int) ([]byte, error) { return ControlSecurity(i).MarshalText() }), "auto declared insecure_for_testing"},
 		"class":     {texts(5, func(i int) ([]byte, error) { return ReasonClass(i).MarshalText() }), "none fatal transient nat_hard canceled"},
 	} {
 		if strings.Join(tc.got, " ") != tc.want {
@@ -265,9 +264,9 @@ func TestEnumValues(t *testing.T) {
 	var names []string
 	n := testing.AllocsPerRun(10, func() {
 		names = append(names[:0], MapAPDM.String(), FiltNotPDF.String(), AllocPreserveFresh.String(), ConfHigh.String(),
-			TriTrue.String(), ControlSecurityDeclared.String(), ClassNATHard.String())
+			TriTrue.String(), ClassNATHard.String())
 	})
-	if n != 0 || strings.Join(names, " ") != "apdm not_pdf preserve_fresh high true declared nat_hard" {
+	if n != 0 || strings.Join(names, " ") != "apdm not_pdf preserve_fresh high true nat_hard" {
 		t.Errorf("String allocated %v times: %v", n, names)
 	}
 	for _, s := range []string{"udp4", "udp6"} {
@@ -309,8 +308,8 @@ func TestEnumValues(t *testing.T) {
 		"advice":        {strs(AdviceBackgroundViable, AdviceRelayOnly), "background_viable relay_only"},
 		"birthday tier": {strs(BirthdayOff, BirthdayConservative, BirthdayBalanced, BirthdayAggressive), "off conservative balanced aggressive"},
 		"feature":       {strs(SupportedFeatures()...), "sandwich"},
-		"warn": {strs(WarnClockSkew, WarnGoroutineJoinTimeout, WarnLowTTLUnsupported, WarnPeerResultMissing, WarnUnverifiedTargets, WarnInsecureControlForTesting, WarnInterfaceListUnavailable, WarnLANObserved),
-			"clock_skew goroutine_join_timeout low_ttl_unsupported peer_result_missing unverified_targets insecure_control_for_testing interface_list_unavailable lan_observed"},
+		"warn": {strs(WarnClockSkew, WarnGoroutineJoinTimeout, WarnLowTTLUnsupported, WarnPeerResultMissing, WarnUnverifiedTargets, WarnInterfaceListUnavailable, WarnLANObserved),
+			"clock_skew goroutine_join_timeout low_ttl_unsupported peer_result_missing unverified_targets interface_list_unavailable lan_observed"},
 		"drops": {DropKeys(), "short foreign rate auth payload role replay budget target_rejected send_err"},
 	} {
 		if strings.Join(tc.got, " ") != tc.want {

@@ -8,10 +8,10 @@ import (
 )
 
 func TestResultSnapshots(t *testing.T) {
-	s := &Session{done: make(chan struct{})}
+	s := &session{done: make(chan struct{})}
 	close(s.done)
 	mode := protocol.MapEIM
-	s.result.Store(&Result{Labels: map[string]string{"pair": "original"}, Clients: [2]*ClientFinal{{Traits: []protocol.TraitsUpdate{{Mapping: &mode}}}}})
+	s.result.Store(&sessionResult{Labels: map[string]string{"pair": "original"}, Clients: [2]*clientFinal{{Traits: []protocol.TraitsUpdate{{Mapping: &mode}}}}})
 	got, _ := s.Result()
 	got.Labels["pair"] = "changed"
 	*got.Clients[0].Traits[0].Mapping = protocol.MapADM
@@ -23,8 +23,8 @@ func TestResultSnapshots(t *testing.T) {
 
 func TestHandoverEvidenceCounters(t *testing.T) {
 	var c counters
-	c.record(&Result{Outcome: OutcomeSucceeded, Confirmed: [2]bool{true}})
-	c.record(&Result{Outcome: OutcomeSucceeded, Confirmed: [2]bool{true, true}, Clients: [2]*ClientFinal{
+	c.record(&sessionResult{Outcome: outcomeSucceeded, Confirmed: [2]bool{true}})
+	c.record(&sessionResult{Outcome: outcomeSucceeded, Confirmed: [2]bool{true, true}, Clients: [2]*clientFinal{
 		{OK: true, Path: &protocol.PathInfo{ConfirmedBy: protocol.ConfirmedByQuiet}}, {OK: true},
 	}})
 	got := c.snapshot()

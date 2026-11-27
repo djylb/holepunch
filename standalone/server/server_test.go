@@ -4,9 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
-	"encoding/json"
 	"errors"
-	"io"
 	"net"
 	"strings"
 	"sync"
@@ -14,8 +12,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/djylb/holepunch"
 	"github.com/djylb/holepunch/coord"
-	"github.com/djylb/holepunch/internal/goroutines"
+	"github.com/djylb/holepunch/holepunchtest"
 	"github.com/djylb/holepunch/nattest"
 	"github.com/djylb/holepunch/protocol"
 	"github.com/djylb/holepunch/standalone/broker"
@@ -25,7 +24,7 @@ import (
 	"github.com/djylb/holepunch/standalone/proto"
 )
 
-func TestMain(m *testing.M) { goroutines.VerifyTestMain(m) }
+func TestMain(m *testing.M) { holepunchtest.VerifyTestMain(m) }
 
 const token = "secret"
 
@@ -39,7 +38,7 @@ type rig struct {
 
 func newRig(t *testing.T, mutate func(*Config)) *rig {
 	t.Helper()
-	b, err := broker.New(broker.Config{Coord: coord.Config{NoObserver: true}})
+	b, err := broker.New(t.Context(), broker.Config{Host: coord.HostConfig{NoObserver: true, Policy: holepunchtest.AllowAll()}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -130,47 +129,26 @@ func expectFail(t *testing.T, c net.Conn, code proto.Code) {
 	}
 }
 
-// punchStart checks that c, the stream of role in session cs, carries
-// holepunch's punch_start next — the stream has become a control
-// connection: a payload that protocol.Unmarshal takes as the PunchStart of
-// cs for role, whatever frames it.
-func punchStart(t *testing.T, c net.Conn, cs *coord.Session, role protocol.Role) {
+// punchStart reads exactly one wire frame after the standalone response.
+func punchStart(t *testing.T, c net.Conn, role protocol.Role) protocol.PunchStart {
 	t.Helper()
-	_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
-	var got []byte
-	buf := make([]byte, 4<<10)
-	for !carries(got, cs.ID(), role) {
-		n, err := c.Read(buf)
-		if err != nil {
-			t.Fatalf("no punch_start in %q: %v", got, err)
-		}
-		got = append(got, buf[:n]...)
+	sig := holepunch.StreamSignal(c)
+	t.Cleanup(func() { _ = sig.Close() })
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	frame, err := sig.Recv(ctx)
+	if err != nil {
+		t.Fatal(err)
 	}
-	_ = c.SetReadDeadline(time.Time{})
-	go func() { _, _ = io.Copy(io.Discard, c) }()
-}
-
-// carries reports whether b holds a JSON object that is the punch_start of
-// session id for role.
-func carries(b []byte, id string, role protocol.Role) bool {
-	for i := bytes.IndexByte(b, '{'); i >= 0; i = nextObject(b, i) {
-		var raw json.RawMessage
-		if json.NewDecoder(bytes.NewReader(b[i:])).Decode(&raw) != nil {
-			continue
-		}
-		if ps, err := protocol.Unmarshal[protocol.PunchStart](protocol.MsgPunchStart, raw); err == nil && ps.SessionID == id && ps.Role == role {
-			return true
-		}
+	const headerSize = 8
+	if len(frame) < headerSize {
+		t.Fatal("short punch_start frame")
 	}
-	return false
-}
-
-// nextObject is the position of the next '{' in b after i, or -1.
-func nextObject(b []byte, i int) int {
-	if j := bytes.IndexByte(b[i+1:], '{'); j >= 0 {
-		return i + 1 + j
+	ps, err := protocol.Unmarshal[protocol.PunchStart](protocol.MessageType(frame[3]), frame[headerSize:])
+	if err != nil || ps.Role != role {
+		t.Fatalf("punch_start for %s: role %s, error %v", role, ps.Role, err)
 	}
-	return -1
+	return ps
 }
 
 // register2 registers a host over a plain stream (a server without TLS).
@@ -209,11 +187,6 @@ func TestFlow(t *testing.T) {
 	if info.HostID != "office" || info.DialerID != "laptop" {
 		t.Fatalf("info %+v", info)
 	}
-	cs, ok := r.b.Coordinator().Lookup(info.SessionID)
-	if !ok {
-		t.Fatal("no coord session")
-	}
-	punchStart(t, dc, cs, protocol.RoleInitiator)
 	in := expect[*proto.Incoming](t, hl)
 	if in.SessionID != info.SessionID {
 		t.Fatalf("incoming %+v", in)
@@ -223,13 +196,17 @@ func TestFlow(t *testing.T) {
 	if j := expect[*proto.SessionInfo](t, jc); j.SessionID != info.SessionID {
 		t.Fatalf("join info %+v", j)
 	}
-	punchStart(t, jc, cs, protocol.RoleResponder)
+	a := punchStart(t, dc, protocol.RoleInitiator)
+	b := punchStart(t, jc, protocol.RoleResponder)
+	if a.SessionID != b.SessionID || a.SessionID == info.SessionID {
+		t.Fatal("two streams did not share an independent protocol session ID")
+	}
+	if len(info.DialerPeer) == 0 || bytes.Equal(info.DialerPeer, []byte(info.DialerID)) {
+		t.Fatal("missing trusted ingress identity")
+	}
 	st := r.s.Stats()
 	if st.Registered != 1 || st.Opened != 1 || st.Joined != 1 || st.Conns != 1 || st.Refused != 0 {
 		t.Fatalf("stats %+v", st)
-	}
-	if !cs.Snapshot().Attached[0] || !cs.Snapshot().Attached[1] {
-		t.Fatal("streams not attached")
 	}
 
 	// A second join with the same ticket is refused.
@@ -492,7 +469,7 @@ func TestMaxConns(t *testing.T) {
 }
 
 func TestNew(t *testing.T) {
-	b, err := broker.New(broker.Config{Coord: coord.Config{NoObserver: true}})
+	b, err := broker.New(t.Context(), broker.Config{Host: coord.HostConfig{NoObserver: true, Policy: holepunchtest.AllowAll()}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -597,14 +574,59 @@ func TestIncomingAfterRegistered(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("old link not revoked")
 	}
-	sess, err := r.b.Open(broker.OpenRequest{HostID: "office"})
-	if err != nil {
-		t.Fatal(err)
+	type result struct {
+		session *broker.Session
+		err     error
 	}
+	done := make(chan result, 1)
+	go func() {
+		s, err := r.b.Open(broker.OpenRequest{HostID: "office", Peer: []byte("caller")})
+		done <- result{s, err}
+	}()
+	testkit.WaitFor(t, "a request awaiting the new registration", func() bool { return r.b.Snapshot().Sessions == 1 })
 	open()
 	expect[*proto.Registered](t, b)
-	if in := expect[*proto.Incoming](t, b); in.SessionID != sess.ID() {
-		t.Fatalf("incoming %+v", in)
+	in := expect[*proto.Incoming](t, b)
+	select {
+	case res := <-done:
+		if res.err != nil {
+			t.Fatal(res.err)
+		}
+		if in.SessionID != res.session.ID() {
+			t.Fatalf("incorrect request ID: %s", in.SessionID)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("open did not finish after registration")
+	}
+}
+
+// An expired request that waited for Registered must never deliver its
+// Incoming, even when the registration subsequently becomes usable.
+func TestCanceledIncomingBeforeRegistered(t *testing.T) {
+	r := newRig(t, nil)
+	a, b := r.pipe()
+	link := newHostLink(r.s, b, b)
+	ctx, cancel := context.WithCancel(t.Context())
+	returned := make(chan error, 1)
+	go func() { returned <- link.Notify(ctx, proto.Incoming{SessionID: "expired", Ticket: "TICKET"}) }()
+	cancel()
+	select {
+	case err := <-returned:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expired notice: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("expired notice remained blocked")
+	}
+	if err := link.welcome(&proto.Registered{Credential: "cred", HeartbeatMs: 1000}); err != nil {
+		t.Fatal(err)
+	}
+	expect[*proto.Registered](t, a)
+	if err := link.Notify(t.Context(), proto.Incoming{SessionID: "live", Ticket: "TICKET"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := expect[*proto.Incoming](t, a).SessionID; got != "live" {
+		t.Fatalf("unexpected request after welcome: %s", got)
 	}
 }
 
@@ -634,7 +656,7 @@ func TestNotifyPanicClosesLink(t *testing.T) {
 	send(t, a, &proto.Register{HostID: "office", AuthToken: token})
 	expect[*proto.Registered](t, a)
 	conn.armed.Store(true)
-	if _, err := r.b.Open(broker.OpenRequest{HostID: "office"}); !life.IsPanic(err) {
+	if _, err := r.b.Open(broker.OpenRequest{HostID: "office", Peer: []byte("caller")}); !life.IsPanic(err) {
 		t.Fatalf("open: %v", err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -645,21 +667,23 @@ func TestNotifyPanicClosesLink(t *testing.T) {
 	testkit.WaitFor(t, "the host to be dropped", func() bool { return len(r.b.Snapshot().Hosts) == 0 && r.s.Stats().Hosts == 0 })
 }
 
-// TestDeliverPanicFreesLock: a Write that panics leaves the link's lock free
-// for its reader and the other dialers.
-func TestDeliverPanicFreesLock(t *testing.T) {
+// A panic during an Incoming write releases its turn for other writers.
+func TestNotifyPanicReleasesWriteTurn(t *testing.T) {
 	r := newRig(t, func(c *Config) { c.TLS = nil })
 	_, b := r.pipe()
 	conn := &writePanicConn{Conn: b}
 	conn.armed.Store(true)
-	l := &hostLink{s: r.s, conn: conn, raw: conn, registered: true}
-	if perr := life.Safe("test", func() { _ = l.deliver(&proto.Incoming{SessionID: "s", Ticket: "TICKET"}) }); perr == nil {
+	l := newHostLink(r.s, conn, conn)
+	close(l.ready)
+	if perr := life.Safe("test", func() { _ = l.Notify(t.Context(), proto.Incoming{SessionID: "s", Ticket: "TICKET"}) }); perr == nil {
 		t.Fatal("the write did not panic")
 	}
-	if !l.mu.TryLock() {
-		t.Fatal("the lock is still held after the panic")
+	select {
+	case l.turn <- struct{}{}:
+		<-l.turn
+	default:
+		t.Fatal("the write turn is still held after the panic")
 	}
-	l.mu.Unlock()
 }
 
 func TestCodeOf(t *testing.T) {
@@ -669,12 +693,12 @@ func TestCodeOf(t *testing.T) {
 	}
 	for err, want := range map[error]proto.Code{
 		broker.ErrClosed:          proto.CodeShutdown,
-		coord.ErrClosed:           proto.CodeShutdown,
+		holepunch.ErrClosed:       proto.CodeShutdown,
 		broker.ErrInvalidRequest:  proto.CodeInvalidRequest,
 		broker.ErrHostNotFound:    proto.CodeHostNotFound,
 		broker.ErrHostExists:      proto.CodeHostExists,
 		broker.ErrRegistryFull:    proto.CodeBusy,
-		coord.ErrBusy:             proto.CodeBusy,
+		broker.ErrPendingFull:     proto.CodeBusy,
 		broker.ErrRefused:         proto.CodeUnauthorized,
 		broker.ErrSessionNotFound: proto.CodeSessionNotFound,
 		&protocol.ValidationError{Reason: protocol.ReasonInvalidArgument}: proto.CodeInvalidRequest,

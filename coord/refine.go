@@ -17,7 +17,7 @@ type refineIn struct {
 	views   [2]protocol.PeerView // the merged views the plan stands on
 	cin     plan.ClassifyInput
 	planner plan.Planner
-	memory  StrategyMemory
+	memory  strategyMemory
 }
 
 // refineOut is what refining computed outside the lock.
@@ -43,13 +43,13 @@ type refineOut struct {
 // Otherwise the plan keeps its traits: the recalled ones stand for what
 // the early sample could not show. A new family goes into the planner and the
 // clients' admission sets together at a later go (activateLateFamily).
-func (s *Session) refine(r int) {
+func (s *session) refine(r int) {
 	var in refineIn
 	ok := func() bool {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		st := &s.st
-		if st.state == StateClosed || st.reports[r] == nil || !st.plan.warm[r].early() || !st.plan.planned {
+		if st.state == stateClosed || st.reports[r] == nil || !st.plan.warm[r].early() || !st.plan.planned {
 			return false
 		}
 		in = refineIn{r: r, gen: st.plan.gen, report: *st.reports[r], views: [2]protocol.PeerView{st.plan.views[0].Clone(), st.plan.views[1].Clone()},
@@ -64,7 +64,7 @@ func (s *Session) refine(r int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	st := &s.st
-	if st.state == StateClosed || !st.plan.warm[r].early() {
+	if st.state == stateClosed || !st.plan.warm[r].early() {
 		return
 	}
 	if out.raw.Families != nil {
@@ -75,10 +75,10 @@ func (s *Session) refine(r int) {
 		st.plan.finalRaw[r] = true
 	}
 	switch st.state {
-	case StateProbing, StateSummarized, StatePunching:
+	case stateProbing, stateSummarized, statePunching:
 	default:
 		if out.contradicted {
-			st.plan.warm[r] = WarmContradicted
+			st.plan.warm[r] = warmContradicted
 		}
 		return
 	}
@@ -92,7 +92,7 @@ func (s *Session) refine(r int) {
 	if !out.contradicted {
 		return
 	}
-	st.plan.warm[r] = WarmContradicted
+	st.plan.warm[r] = warmContradicted
 	if st.plan.gen != in.gen {
 		return
 	}
@@ -109,7 +109,7 @@ func (s *Session) refine(r int) {
 
 // refineWork merges the final report and, when it contradicts the plan,
 // classifies the pair again, outside the lock.
-func (s *Session) refineWork(in refineIn) refineOut {
+func (s *session) refineWork(in refineIn) refineOut {
 	var out refineOut
 	mem := s.c.set.traits
 	if s.ablate.NoMemory {
@@ -174,10 +174,10 @@ func adoptTraits(v *protocol.PeerView, from protocol.PeerView) {
 // endpoints must come from a cookie-verified public primary observation of
 // this registration. Existing admission sets (including drift and port
 // mappings) stay live. No unverified or LAN endpoints cross this boundary.
-func (s *Session) activateLateFamily() {
+func (s *session) activateLateFamily() {
 	s.mu.Lock()
 	st := &s.st
-	if st.state != StatePunching || !st.plan.finalRaw[0] || !st.plan.finalRaw[1] || st.plan.lateFamily[0].Family.Valid() || s.handle == nil || len(st.adm.pair.SharedFamilies) != 1 {
+	if st.state != statePunching || !st.plan.finalRaw[0] || !st.plan.finalRaw[1] || st.plan.lateFamily[0].Family.Valid() || s.handle == nil || len(st.adm.pair.SharedFamilies) != 1 {
 		s.mu.Unlock()
 		return
 	}
@@ -216,7 +216,7 @@ func (s *Session) activateLateFamily() {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if st.state != StatePunching || st.plan.gen != gen {
+	if st.state != statePunching || st.plan.gen != gen {
 		return
 	}
 	st.plan.lateFamily, st.plan.familyFrom[f.Index()] = views, len(st.rounds.prev)

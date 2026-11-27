@@ -12,10 +12,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/djylb/holepunch/internal/goroutines"
+	"github.com/djylb/holepunch/holepunchtest"
 )
 
-func TestMain(m *testing.M) { goroutines.VerifyTestMain(m) }
+func TestMain(m *testing.M) { holepunchtest.VerifyTestMain(m) }
 
 // samples has one valid message of every type.
 func samples() []Message {
@@ -24,7 +24,7 @@ func samples() []Message {
 		&Registered{Credential: "CRED42", HeartbeatMs: 15000},
 		&Open{HostID: "office-1", DialerID: "laptop", AuthToken: "secret", Metadata: map[string]string{"user": "ann"}},
 		&Join{SessionID: "abc_DEF-123", Ticket: "TICKET"},
-		&SessionInfo{SessionID: "abc_DEF-123", HostID: "office-1", DialerID: "laptop",
+		&SessionInfo{DialerPeer: []byte("peer"), SessionID: "abc_DEF-123", HostID: "office-1", DialerID: "laptop",
 			HostMetadata: map[string]string{"os": "linux"}, DialerMetadata: map[string]string{"user": "ann"},
 			Policy: AccessPolicy{Targets: []string{"127.0.0.1:22", "db.internal:5432"}}},
 		&Incoming{SessionID: "abc_DEF-123", Ticket: "TICKET", DialerID: "laptop", DialerMetadata: map[string]string{"user": "ann"}},
@@ -150,7 +150,7 @@ func TestLargestMessages(t *testing.T) {
 		for _, m := range []Message{
 			&Register{HostID: name, AuthToken: secret, Credential: secret, Metadata: meta},
 			&Open{HostID: name, DialerID: name, AuthToken: secret, Metadata: meta},
-			&SessionInfo{SessionID: name, HostID: name, DialerID: name, HostMetadata: meta, DialerMetadata: meta,
+			&SessionInfo{DialerPeer: bytes.Repeat([]byte{0xff}, MaxPeerBytes), SessionID: name, HostID: name, DialerID: name, HostMetadata: meta, DialerMetadata: meta,
 				Policy: AccessPolicy{Targets: targets}},
 			&Incoming{SessionID: name, Ticket: secret, DialerID: name, DialerMetadata: meta},
 			&Transport{SessionID: name, State: TransportAuthenticated, Detail: repeat(MaxTextLen)},
@@ -197,7 +197,7 @@ func TestValidation(t *testing.T) {
 		&Registered{Credential: "c", HeartbeatMs: MaxHeartbeatMs + 1},
 		&Open{HostID: "h", DialerID: "bad id"},
 		&Join{SessionID: strings.Repeat("s", MaxNameLen+1), Ticket: "t"},
-		&SessionInfo{SessionID: "s", HostID: "h", Policy: AccessPolicy{Targets: make([]string, MaxTargets+1)}},
+		&SessionInfo{DialerPeer: []byte("peer"), SessionID: "s", HostID: "h", Policy: AccessPolicy{Targets: make([]string, MaxTargets+1)}},
 		&Incoming{SessionID: "s"},
 		&Transport{SessionID: "s", State: "unknown"},
 		&Transport{SessionID: "s", State: TransportFailed, Detail: strings.Repeat("d", MaxTextLen+1)},
@@ -373,3 +373,16 @@ func BenchmarkEncodeDecode(b *testing.B) {
 		}
 	}
 }
+
+// A truncated application frame cannot precede transfer of the stream to
+// the punching protocol, even if the connection omitted its write error.
+func TestWriteIncomplete(t *testing.T) {
+	c := incompleteWriter{}
+	if err := Write(c, &Heartbeat{}, 0); !errors.Is(err, io.ErrShortWrite) {
+		t.Fatalf("short frame: %v", err)
+	}
+}
+
+type incompleteWriter struct{ net.Conn }
+
+func (incompleteWriter) Write(p []byte) (int, error) { return len(p) - 1, nil }

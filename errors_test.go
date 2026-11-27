@@ -18,6 +18,9 @@ func TestErrorFormatAndAs(t *testing.T) {
 	if got := e.Error(); got != "holepunch: candidate_timeout in punching: icmp_unreachable" {
 		t.Fatalf("Error() = %q", got)
 	}
+	if got := (&Error{Reason: protocol.ReasonServerBusy}).Error(); got != "holepunch: server_busy" {
+		t.Fatalf("no phase: %q", got)
+	}
 	if !errors.Is(e, inner) {
 		t.Fatal("Unwrap")
 	}
@@ -41,14 +44,14 @@ func TestClassify(t *testing.T) {
 		ctx    context.Context
 		cause  error
 		reason protocol.Reason
-		detail string
+		detail protocol.Detail
 	}{
 		{"panic first even when it wraps Canceled", canceled, pe, protocol.ReasonInternal, "panic:worker"},
 		{"caller canceled", canceled, errors.New("io"), protocol.ReasonCanceled, ""},
 		{"structured", bg, fail(protocol.ReasonControlTimeout, "go_wait", nil), protocol.ReasonControlTimeout, "go_wait"},
 		{"wire version", bg, controlwire.ErrVersion, protocol.ReasonControlVersionMismatch, "frame_version"},
 		{"wire flood", bg, controlwire.ErrFlood, protocol.ReasonProtocolViolation, "control_flood"},
-		{"deadline unsupported", bg, controlwire.ErrDeadlineUnsupported, protocol.ReasonInvalidArgument, "deadline_unsupported"},
+		{"incomplete TLS handshake", bg, controlwire.ErrHandshake, protocol.ReasonInvalidArgument, "tls_handshake"},
 		{"bare canceled", bg, context.Canceled, protocol.ReasonCanceled, ""},
 		{"the runtime's own panic failure keeps its detail", bg,
 			ctlCause(life.Safe("ctl-read:intercept", func() { panic("x") })), protocol.ReasonInternal, "panic:ctl-read"},
@@ -74,7 +77,7 @@ func TestAttributePunch(t *testing.T) {
 		row    string
 		ev     punchEvidence
 		reason protocol.Reason
-		detail string
+		detail protocol.Detail
 	}{
 		{"10a", with(func(e *punchEvidence) { e.udpBlocked = true; e.rxVerified = 3 }), protocol.ReasonUDPBlocked, "send_failed"},
 		{"12a", with(func(e *punchEvidence) { e.budgetUsedPct = 100; e.peerSeenUs = true }), protocol.ReasonPacketBudgetExceeded, ""},
@@ -105,7 +108,6 @@ func TestCtlCause(t *testing.T) {
 		reason protocol.Reason
 	}{
 		{pe, protocol.ReasonInternal},
-		{controlwire.ErrReleased, protocol.ReasonInternal},
 		{fmt.Errorf("read: %w", errClosedForTest()), protocol.ReasonCanceled},
 		{controlwire.ErrBadMagic, protocol.ReasonProtocolViolation},
 		{errors.New("EOF"), protocol.ReasonControlInterrupted},
@@ -119,7 +121,7 @@ func TestCtlCause(t *testing.T) {
 		t.Fatal("closed control is ErrClosed")
 	}
 	// A panic names the side of the link that panicked.
-	for where, detail := range map[string]string{
+	for where, detail := range map[string]protocol.Detail{
 		"ctl-read": "panic:ctl-read", "ctl-read:intercept": "panic:ctl-read",
 		"ctl-write": "panic:ctl-write", "ctl-write:build punch_ready": "panic:ctl-write",
 	} {
@@ -137,7 +139,7 @@ func (panicAsError) As(_ any) bool { panic("caller As") }
 
 // The caller's cancellation cause is the caller's code: a panic in its
 // methods while the cause is classified fails the session as internal, and
-// the cleanup still runs to the end — control returned, sockets closed.
+// the cleanup still runs to the end — signal and sockets closed.
 func TestCallerCausePanicsInClassify(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)
@@ -149,5 +151,5 @@ func TestCallerCausePanicsInClassify(t *testing.T) {
 	if e.Detail != "panic:finish.classify" || e.Diagnostics == nil {
 		t.Fatalf("error %+v", e)
 	}
-	so.checkControlReturned()
+	so.checkSignalClosed()
 }

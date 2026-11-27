@@ -18,7 +18,7 @@ import (
 // target passes admission. It charges the grants and makes the plan the
 // round under way; it fails with no_probe_endpoint when neither side keeps a
 // stage that sends.
-func (s *Session) prepareRoundLocked(k int, dec plan.RoundDecision, now time.Duration) *terminal {
+func (s *session) prepareRoundLocked(k int, dec plan.RoundDecision, now time.Duration) *terminal {
 	st := &s.st
 	name := dec.VariantName
 	if !isName(name) {
@@ -111,7 +111,7 @@ func (s *Session) prepareRoundLocked(k int, dec plan.RoundDecision, now time.Dur
 
 // sideClampLocked is what the clamp of side r's round k takes from the
 // session besides the admission sets and the audit.
-func (s *Session) sideClampLocked(k, r int, lim protocol.ClassLimits, now time.Duration) sideClamp {
+func (s *session) sideClampLocked(k, r int, lim protocol.ClassLimits, now time.Duration) sideClamp {
 	st := &s.st
 	return sideClamp{
 		k:          k,
@@ -131,7 +131,7 @@ func (s *Session) sideClampLocked(k, r int, lim protocol.ClassLimits, now time.D
 // promoted variant (then heavy); later rounds rise at most one class above
 // the last grant; heavy needs round 2 and random-EDM evidence, else round 3;
 // extreme needs AllowExtreme, round 3 and the keys' hourly allowance.
-func (s *Session) guardClassLocked(k int, class protocol.BudgetClass, now time.Duration) protocol.BudgetClass {
+func (s *session) guardClassLocked(k int, class protocol.BudgetClass, now time.Duration) protocol.BudgetClass {
 	st := &s.st
 	in := class
 	if !class.Valid() {
@@ -180,26 +180,26 @@ func (s *Session) guardClassLocked(k int, class protocol.BudgetClass, now time.D
 }
 
 // clampedLocked counts one plan change and reports it as an event.
-func (s *Session) clampedLocked(k int, field string, from, to int64) {
+func (s *session) clampedLocked(k int, field string, from, to int64) {
 	s.st.ctr.PlanClamped++
-	s.c.emit(Event{Kind: EvPlanClamped, SessionID: s.id, Round: k, Labels: s.labels,
-		Data: PlanClampedData{Field: field, From: from, To: to}})
+	s.c.emit(event{Kind: evPlanClamped, SessionID: s.id, Round: k, Labels: s.labels,
+		Data: planClampedData{Field: field, From: from, To: to}})
 }
 
 // admitTargetLocked is admitDirectLocked for one address outside a plan.
-func (s *Session) admitTargetLocked(p int, fam protocol.Family, a netip.AddrPort, now time.Duration) bool {
+func (s *session) admitTargetLocked(p int, fam protocol.Family, a netip.AddrPort, now time.Duration) bool {
 	return s.admitDirectLocked(p, fam, a, s.st.rounds.round, now) != admitRejected
 }
 
 // rejectedLocked counts one refused target and reports it as an event.
-func (s *Session) rejectedLocked(k int, rule string, a netip.AddrPort, now time.Duration) {
+func (s *session) rejectedLocked(k int, rule string, a netip.AddrPort, now time.Duration) {
 	s.st.ctr.TargetRejected++
-	s.c.emit(Event{Kind: EvTargetRejected, At: s.at(now), SessionID: s.id, Round: k, Labels: s.labels,
-		Data: TargetRejectedData{Rule: rule, Addr: a}})
+	s.c.emit(event{Kind: evTargetRejected, At: s.at(now), SessionID: s.id, Round: k, Labels: s.labels,
+		Data: targetRejectedData{Rule: rule, Addr: a}})
 }
 
 // sawOneWay reports whether a round of the session carried packets one way
 // only.
 func (rs *roundsState) sawOneWay() bool {
-	return slices.ContainsFunc(rs.records, func(r RoundRecord) bool { return r.Class == plan.RoundOneWay })
+	return slices.ContainsFunc(rs.records, func(r roundRecord) bool { return r.Class == plan.RoundOneWay })
 }

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/djylb/holepunch/internal/wiretype"
+	"github.com/djylb/timeshim"
 )
 
 type vectorFile struct {
@@ -304,7 +305,7 @@ func TestOversizeAllocatesNoPayload(t *testing.T) {
 	runtime.GC()
 	runtime.ReadMemStats(&before)
 	for range runs {
-		c, err := NewConn(newMemConn(stream, 0), ConnOptions{Side: SideServer})
+		c, err := NewConn(Stream(newMemConn(stream, 0), nil), ConnOptions{Side: SideServer})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -318,11 +319,11 @@ func TestOversizeAllocatesNoPayload(t *testing.T) {
 	}
 }
 
-// TestFrameAtUsesNow: Frame.At comes from ConnOptions.Now, taken after the
+// TestFrameAtUsesNow: Frame.At comes from ConnOptions.Clock, taken after the
 // frame was read completely.
 func TestFrameAtUsesNow(t *testing.T) {
 	fixed := time.Date(2030, 1, 2, 3, 4, 5, 0, time.UTC)
-	c := mustConn(t, newMemConn(frameBytes(wiretype.PunchGo, "{}"), 0), ConnOptions{Now: func() time.Time { return fixed }})
+	c := mustConn(t, newMemConn(frameBytes(wiretype.PunchGo, "{}"), 0), ConnOptions{Clock: timeshim.NewFake(fixed)})
 	f, err := c.ReadFrame(context.Background())
 	if err != nil {
 		t.Fatal(err)
@@ -331,3 +332,39 @@ func TestFrameAtUsesNow(t *testing.T) {
 		t.Fatalf("At = %v", f.At)
 	}
 }
+
+// A message transport may return arbitrary bytes, even an empty successful
+// message. The engine validates its framing before the protocol sees it.
+func TestMessageInputBoundaries(t *testing.T) {
+	good := frameBytes(wiretype.Ping, "{}")
+	for _, tc := range []struct {
+		name string
+		msg  []byte
+		want error
+	}{
+		{"empty", nil, ErrFrameLength},
+		{"short header", good[:HeaderSize-1], ErrFrameLength},
+		{"short payload", good[:len(good)-1], ErrFrameLength},
+		{"second frame", append(append([]byte(nil), good...), good...), ErrFrameLength},
+		{"over global cap", make([]byte, HeaderSize+MaxPayload+1), ErrFrameTooLarge},
+		{"over type cap", frameBytes(wiretype.Ping, strings.Repeat("x", 257)), ErrFrameTooLarge},
+		{"wrong direction over smaller type cap", frameBytes(wiretype.Pong, strings.Repeat("x", 257)), ErrFrameTooLarge},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, err := NewConn(&rawMessage{msg: tc.msg}, ConnOptions{Side: SideClient})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = c.Close() }()
+			if _, err := c.ReadFrame(t.Context()); !errors.Is(err, tc.want) {
+				t.Fatalf("ReadFrame = %v, want %v", err, tc.want)
+			}
+		})
+	}
+}
+
+type rawMessage struct{ msg []byte }
+
+func (r *rawMessage) Recv(context.Context) ([]byte, error) { return r.msg, nil }
+func (*rawMessage) Send(context.Context, []byte) error     { return nil }
+func (*rawMessage) Close() error                           { return nil }

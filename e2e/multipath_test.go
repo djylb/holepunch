@@ -58,8 +58,13 @@ func checkTwoPaths(cr *cellRun) error {
 		if len(paths[i]) != 2 {
 			return fmt.Errorf("%s: %d paths %+v, want 2", roles[i], len(paths[i]), paths[i])
 		}
-		if !r.resOK || r.res.Winner == nil || len(r.res.Winner.ExtraPaths[i]) != 1 {
-			return fmt.Errorf("%s: the coordinator's result does not report the extra path", roles[i])
+		report := cr.links[i].result
+		if !r.res.Reported[i] || report == nil || len(report.ExtraPaths) != 1 {
+			return fmt.Errorf("%s: the host did not receive the final report with the extra path", roles[i])
+		}
+		extra := report.ExtraPaths[0]
+		if p := paths[i][1]; p.LocalAddr != extra.Local || p.RemoteAddr != extra.Remote || p.Family != extra.Family || p.Kind != extra.Kind {
+			return fmt.Errorf("%s: reported extra path %+v differs from the handed-over path %+v", roles[i], extra, p)
 		}
 	}
 	for k := range 2 {

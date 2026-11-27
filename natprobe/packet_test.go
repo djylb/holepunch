@@ -750,3 +750,37 @@ func TestGCRAExtremeBurst(t *testing.T) {
 		}
 	}
 }
+
+// Compare the actual writes, including from the extra-reply pool. Each case
+// requests an extra, so a rejection must suppress both kinds of response.
+func TestObserverRejectionsHaveSameWireResult(t *testing.T) {
+	for _, reason := range []string{"unknown route", "expired route", "invalid authentication", "wrong role", "source budget"} {
+		t.Run(reason, func(t *testing.T) {
+			r := newRig(t, rigOpts{srcRate: Rate{PerSec: 1, Burst: 1}})
+			h := register(t, r.reg, "session", tok(1), rt(1))
+			c := newClient(t, tok(1), rt(1), udpwire.RoleInitiator)
+			switch reason {
+			case "unknown route":
+				c = newClient(t, tok(1), rt(2), udpwire.RoleInitiator)
+			case "expired route":
+				r.clk.Advance(time.Minute)
+			case "invalid authentication":
+				c = newClient(t, tok(2), rt(1), udpwire.RoleInitiator)
+			case "wrong role":
+				// The slot was announced only to the initiator. The responder
+				// can generate a valid session ciphertext but has no such slot.
+				h.Announce(protocol.RoleResponder, nil)
+				c = newClient(t, tok(1), rt(1), udpwire.RoleResponder)
+			case "source budget":
+				if len(r.deliver(0, c.probe(probetest.Probe{}), srcA)) != 1 {
+					t.Fatal("first probe was not acknowledged")
+				}
+			}
+			before := r.stats.bytesOut.Load()
+			got := r.deliver(0, c.probe(probetest.Probe{Extra: true}), srcA)
+			if len(got) != 0 || r.stats.bytesOut.Load() != before {
+				t.Fatalf("rejection emitted %d packets", len(got))
+			}
+		})
+	}
+}

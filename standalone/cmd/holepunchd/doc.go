@@ -6,11 +6,11 @@
 //
 // Usage:
 //
-//	holepunchd -probe-ip 203.0.113.5 [-probe-ip 2001:db8::5] [-listen :4343]
+//	holepunchd -probe-ip BIND [-probe-ip BIND=ADVERTISE] [-listen :4343]
 //	           [-cert cert.pem -key key.pem] [-auth-token SECRET] [-debug]
 //
 // -probe-ip binds a natprobe observer group to a public address; behind a
-// 1:1 NAT (a cloud VM) write BIND=ADVERTISE, e.g. 10.0.0.5=203.0.113.5.
+// 1:1 NAT write BIND=ADVERTISE to supply the address clients can reach.
 // -probe-alt-ip adds a second public IP for change-IP replies. Without
 // -cert/-key the server makes a self-signed certificate at every start and
 // logs its pin for the clients' -pin; a certificate of your own keeps the pin

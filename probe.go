@@ -2,7 +2,6 @@ package holepunch
 
 import (
 	"context"
-	"errors"
 	"math"
 	"net/netip"
 	"slices"
@@ -16,6 +15,7 @@ import (
 	"github.com/djylb/holepunch/internal/probe"
 	"github.com/djylb/holepunch/internal/udpwire"
 	"github.com/djylb/holepunch/protocol"
+	"github.com/djylb/holepunch/udpsock"
 )
 
 // Probing constants.
@@ -105,9 +105,6 @@ func (rt *runtime) probePhase() error {
 		slices.SortFunc(fs.observers, func(a, b nat.Observer) int { return int(a.ID) - int(b.ID) })
 		fams = append(fams, fs)
 	}
-	if len(fams) == 0 {
-		return fail(protocol.ReasonNoProbeEndpoint, "no_observer", nil)
-	}
 	var bound []*famState
 	for _, fs := range fams {
 		if rt.bindProbePrimary(ctx, fs) {
@@ -115,16 +112,24 @@ func (rt *runtime) probePhase() error {
 		}
 	}
 	for _, fs := range fams {
-		if errors.Is(fs.bindErr, ErrLocalPortUnavailable) {
+		if rt.opts.Sockets.LocalPort != 0 && udpsock.IsPortUnavailable(fs.bindErr) {
 			return fail(protocol.ReasonLocalPortBindFailed, "local_port", fs.bindErr)
 		}
 	}
-	if len(bound) == 0 {
+	if len(fams) != 0 && len(bound) == 0 {
 		return fail(protocol.ReasonLocalPortBindFailed, "", fams[0].bindErr)
 	}
 	unprobed, err := rt.bindUnobserved(ctx)
 	if err != nil {
 		return fail(protocol.ReasonLocalPortBindFailed, "local_port", err)
+	}
+	if len(bound) == 0 {
+		if len(unprobed) == 0 {
+			return fail(protocol.ReasonNoProbeEndpoint, "no_observer", nil)
+		}
+		// A coordinator with no observers can only plan bounded direct
+		// attempts against self-reported, globally reachable sockets.
+		return rt.writeReport(nil, unprobed, false, 0)
 	}
 	for _, fs := range bound {
 		rt.bindSiblings(ctx, fs)
@@ -152,7 +157,7 @@ func (rt *runtime) probePhase() error {
 	}
 	warm := rt.start.Probe.Warm
 	incremental := rt.start.Probe.Incremental && len(bound) > 1
-	multipath := incremental && rt.opts.MaxPaths > 1
+	multipath := incremental && rt.opts.Sockets.MaxPaths > 1
 	if warm || incremental {
 		rt.ctl.warmWake(wake)
 		defer rt.ctl.warmWake(nil)
@@ -277,13 +282,16 @@ func (rt *runtime) bindUnobserved(ctx context.Context) ([]*famState, error) {
 		if fs.primary != nil || len(nat.Observers(fs.fam, rt.start.Probe.Observers)) > 0 {
 			continue
 		}
-		a := globalAddr(fs.fam, rt.hosts)
-		if !a.IsValid() {
+		a := rt.preferredAddr(fs.fam)
+		if !a.IsValid() || a.IsUnspecified() {
+			a = globalAddr(fs.fam, rt.hosts)
+		}
+		if !netaddr.Public(a) {
 			continue
 		}
 		s, err := rt.socks.openPrimary(ctx, fs.fam, a)
 		if err != nil {
-			if errors.Is(err, ErrLocalPortUnavailable) {
+			if rt.opts.Sockets.LocalPort != 0 && udpsock.IsPortUnavailable(err) {
 				return out, err
 			}
 			continue
@@ -327,8 +335,10 @@ func (rt *runtime) bindSiblings(ctx context.Context, fs *famState) {
 
 // preferredAddr is the bind address of a family's primary socket.
 func (rt *runtime) preferredAddr(f protocol.Family) netip.Addr {
-	if a := rt.opts.LocalAddr; a.IsValid() && f.Matches(a.Unmap()) {
-		return a.Unmap()
+	for _, a := range rt.opts.Sockets.LocalAddrs {
+		if f.Matches(a) && !a.IsUnspecified() {
+			return a
+		}
 	}
 	for _, a := range rt.ifacePrefer {
 		if f.Matches(a) {
@@ -405,7 +415,7 @@ func (rt *runtime) writeReport(bound, unprobed []*famState, early bool, measured
 				failures[r] = famFailure{detail: res.Detail, panic: res.Panic}
 			}
 		}
-		rt.progress(progressEvent{stage: stageProbeDone, status: status, detail: string(res.Failure), family: fs.fam,
+		rt.progress(progressEvent{stage: stageProbeDone, status: status, detail: protocol.Detail(res.Failure), family: fs.fam,
 			counters: map[string]uint32{"sent": uint32(res.Sent.Primary + res.Sent.Second + res.Sent.Sibling), "icmp": res.Sent.ICMP}})
 		if !ok {
 			continue
@@ -454,7 +464,7 @@ func (rt *runtime) writeReport(bound, unprobed []*famState, early bool, measured
 		Families:  reports,
 		Clock:     clk,
 		Transport: protocol.Transport{Mode: rt.opts.TransportMode, Data: rt.opts.TransportData},
-		Mode:      acceptedMode(rt.start.Mode, rt.opts.AcceptBackground),
+		Mode:      acceptedMode(rt.start.Mode, rt.opts.Mode == protocol.ModeBackground),
 		Early:     early,
 	}
 	if err := sendElapsed(rt.ctl, rep, rt.startAt, func(r *protocol.ProbeReport, ms uint32) { r.ElapsedMs = ms }); err != nil {
@@ -469,7 +479,7 @@ func (rt *runtime) writeReport(bound, unprobed []*famState, early bool, measured
 // famFailure is how a family's probing failed: the prober's detail and, when
 // a panic inside it failed the family, the recovered panic.
 type famFailure struct {
-	detail string
+	detail protocol.Detail
 	panic  *life.PanicError
 }
 

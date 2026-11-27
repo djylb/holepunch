@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/djylb/holepunch"
 	"github.com/djylb/holepunch/coord/internal/simclient"
 	"github.com/djylb/holepunch/internal/goroutines"
 	"github.com/djylb/holepunch/internal/testkit"
@@ -33,23 +34,27 @@ var mustAP = netip.MustParseAddrPort
 type rig struct {
 	t       *testing.T
 	clk     *timeshim.Fake
-	c       *Coordinator
-	results chan Result
+	c       *coordinator
+	results chan sessionResult
 
 	evMu   sync.Mutex
-	events []Event
+	events []event
 }
 
-type rigOpt func(*Config)
+type rigOpt func(*engineConfig)
 
 func newRig(t *testing.T, opts ...rigOpt) *rig {
 	t.Helper()
-	r := &rig{t: t, clk: timeshim.NewFake(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)), results: make(chan Result, 64)}
-	cfg := Config{
+	r := &rig{t: t, clk: timeshim.NewFake(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)), results: make(chan sessionResult, 64)}
+	// Protocol tests advance whole phase deadlines in one step. Give healthy
+	// in-memory writers time to drain across that jump. Stall tests set the
+	// actual write budget they intend to exercise.
+	cfg := engineConfig{
+		Limits:     Limits{WriteTimeout: time.Hour},
 		NoObserver: true,
 		Clock:      r.clk,
-		OnResult:   func(res Result) { r.results <- res },
-		Observer: func(ev Event) {
+		OnResult:   func(res sessionResult) { r.results <- res },
+		Observer: func(ev event) {
 			r.evMu.Lock()
 			r.events = append(r.events, ev)
 			r.evMu.Unlock()
@@ -58,7 +63,7 @@ func newRig(t *testing.T, opts ...rigOpt) *rig {
 	for _, o := range opts {
 		o(&cfg)
 	}
-	c, err := New(cfg)
+	c, err := newEngine(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,9 +72,9 @@ func newRig(t *testing.T, opts ...rigOpt) *rig {
 	return r
 }
 
-func (r *rig) session(opts SessionOptions) *Session {
+func (r *rig) session(opts sessionOptions) *session {
 	r.t.Helper()
-	s, err := r.c.NewSession(opts)
+	s, err := r.c.createSession(opts)
 	if err != nil {
 		r.t.Fatal(err)
 	}
@@ -77,20 +82,20 @@ func (r *rig) session(opts SessionOptions) *Session {
 }
 
 // attach attaches a scripted client for role over a pipe.
-func (r *rig) attach(s *Session, role protocol.Role, o ...simclient.Options) *simclient.Client {
+func (r *rig) attach(s *session, role protocol.Role, o ...simclient.Options) *simclient.Client {
 	r.t.Helper()
 	srv, cli := net.Pipe()
-	if err := s.Attach(role, srv, AttachOptions{Security: protocol.ControlSecurityInsecureForTesting}); err != nil {
+	if err := s.bindSignal(role, holepunch.StreamSignal(srv)); err != nil {
 		r.t.Fatal(err)
 	}
-	opt := simclient.Options{Now: r.clk.Now}
+	opt := simclient.Options{Clock: r.clk}
 	if len(o) > 0 {
 		opt = o[0]
-		if opt.Now == nil {
-			opt.Now = r.clk.Now
+		if opt.Clock == nil {
+			opt.Clock = r.clk
 		}
 	}
-	c, err := simclient.New(cli, role, opt)
+	c, err := simclient.New(holepunch.StreamSignal(cli), role, opt)
 	if err != nil {
 		r.t.Fatal(err)
 	}
@@ -106,7 +111,7 @@ func ctx(t *testing.T) context.Context {
 }
 
 // wait returns the session's Result once Done closes.
-func (r *rig) wait(s *Session) Result {
+func (r *rig) wait(s *session) sessionResult {
 	r.t.Helper()
 	select {
 	case <-s.Done():
@@ -169,13 +174,14 @@ func expectEOF(t *testing.T, c *simclient.Client) {
 
 // pair is a session with both clients attached and their starts read.
 type pair struct {
+	inject net.Conn // initiator wire for malformed-frame tests, with automatic pong disabled
 	r      *rig
-	s      *Session
+	s      *session
 	cl     [2]*simclient.Client
 	starts [2]*protocol.PunchStart
 }
 
-func (r *rig) pair(opts SessionOptions) *pair {
+func (r *rig) pair(opts sessionOptions) *pair {
 	r.t.Helper()
 	p := &pair{r: r, s: r.session(opts)}
 	for i := range 2 {
@@ -239,7 +245,7 @@ func (p *pair) readyRoundOne(sums [2]*protocol.ProbeSummary, elapsedMs uint32) [
 	return out
 }
 
-func (p *pair) path(i int, round uint8) *protocol.PathInfo {
+func scriptedPath(i int, round uint8) *protocol.PathInfo {
 	if i == 0 {
 		return simclient.Path(protocol.FamilyUDP4, localI, pubR, round)
 	}
@@ -249,13 +255,13 @@ func (p *pair) path(i int, round uint8) *protocol.PathInfo {
 // confirm sends side i's round_result{confirmed}.
 func (p *pair) confirm(i int, round uint8) {
 	p.r.t.Helper()
-	send(p.r.t, p.cl[i], simclient.Confirmed(p.s.ID(), roleOf(i), round, p.path(i, round)))
+	send(p.r.t, p.cl[i], simclient.Confirmed(p.s.ID(), roleOf(i), round, scriptedPath(i, round)))
 }
 
 // succeed sends side i's punch_result{ok}.
 func (p *pair) succeed(i int, round uint8) {
 	p.r.t.Helper()
-	send(p.r.t, p.cl[i], simclient.Success(p.s.ID(), roleOf(i), p.path(i, round)))
+	send(p.r.t, p.cl[i], simclient.Success(p.s.ID(), roleOf(i), scriptedPath(i, round)))
 }
 
 // windowEnd sends side i's round_result{window_end} with the outcome.
@@ -268,16 +274,16 @@ func (p *pair) windowEnd(i int, round uint8, o simclient.Outcome) {
 }
 
 // state waits until the session reaches st.
-func (p *pair) state(st State) {
+func (p *pair) state(st sessionStage) {
 	p.r.t.Helper()
 	testkit.WaitFor(p.r.t, string(st), func() bool { return p.s.Snapshot().State == st })
 }
 
 // eventsOf returns the events of kind k delivered so far.
-func (r *rig) eventsOf(k EventKind) []Event {
+func (r *rig) eventsOf(k eventKind) []event {
 	r.evMu.Lock()
 	defer r.evMu.Unlock()
-	var out []Event
+	var out []event
 	for _, ev := range r.events {
 		if ev.Kind == k {
 			out = append(out, ev)
@@ -287,14 +293,14 @@ func (r *rig) eventsOf(k EventKind) []Event {
 }
 
 // waitEvents waits until n events of kind k were delivered and returns them.
-func (r *rig) waitEvents(k EventKind, n int) []Event {
+func (r *rig) waitEvents(k eventKind, n int) []event {
 	r.t.Helper()
 	testkit.WaitFor(r.t, k.String()+" events", func() bool { return len(r.eventsOf(k)) >= n })
 	return r.eventsOf(k)
 }
 
 // waitCounters waits until the session's counters satisfy cond.
-func (p *pair) waitCounters(cond func(Counters) bool) {
+func (p *pair) waitCounters(cond func(sessionCounters) bool) {
 	p.r.t.Helper()
 	testkit.WaitFor(p.r.t, "counters", func() bool {
 		p.s.mu.Lock()
@@ -327,23 +333,11 @@ func expectEOFOrAbort(t *testing.T, c *simclient.Client) {
 	}
 }
 
-// noPongPair is a pair whose initiator does not answer pings, so that a
-// Release of it never races its own writes.
-func (r *rig) noPongPair() *pair {
-	r.t.Helper()
-	p := &pair{r: r, s: r.session(SessionOptions{})}
-	p.cl[0] = r.attach(p.s, protocol.RoleInitiator, simclient.Options{NoPong: true})
-	p.starts[0] = expect[protocol.PunchStart](r.t, p.cl[0])
-	p.cl[1] = r.attach(p.s, protocol.RoleResponder)
-	p.starts[1] = expect[protocol.PunchStart](r.t, p.cl[1])
-	return p
-}
-
 // expectOneResult returns the one OnResult call of a session and checks
 // that no second one follows.
-func expectOneResult(t *testing.T, r *rig) Result {
+func expectOneResult(t *testing.T, r *rig) sessionResult {
 	t.Helper()
-	var res Result
+	var res sessionResult
 	select {
 	case res = <-r.results:
 	case <-time.After(testkit.WaitBound(t)):
@@ -360,13 +354,12 @@ func expectOneResult(t *testing.T, r *rig) Result {
 // invalidArgument reports whether err is a *protocol.ValidationError with
 // reason invalid_argument.
 func invalidArgument(err error) bool {
-	var ve *protocol.ValidationError
-	return errors.As(err, &ve) && ve.Reason == protocol.ReasonInvalidArgument
+	return reasonOf(err) == protocol.ReasonInvalidArgument
 }
 
-// reasonOf is the reason of the *ReasonError in err's chain, or "".
+// reasonOf is the reason of the *holepunch.Error in err's chain, or "".
 func reasonOf(err error) protocol.Reason {
-	if re, ok := errors.AsType[*ReasonError](err); ok {
+	if re, ok := errors.AsType[*holepunch.Error](err); ok {
 		return re.Reason
 	}
 	return ""

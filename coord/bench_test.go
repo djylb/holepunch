@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/djylb/holepunch"
 	"github.com/djylb/holepunch/coord/internal/simclient"
 	"github.com/djylb/holepunch/internal/faultconn"
 	"github.com/djylb/holepunch/internal/testkit"
@@ -16,18 +17,18 @@ import (
 // parkedSession is a session parked in summarized, with the server ends of
 // its links counted.
 type parkedSession struct {
-	s   *Session
+	s   *session
 	cl  [2]*simclient.Client
 	srv [2]*faultconn.Conn
 }
 
 // park creates n sessions and runs each to summarized.
-func park(tb testing.TB, c *Coordinator, n int) []parkedSession {
+func park(tb testing.TB, c *coordinator, n int) []parkedSession {
 	tb.Helper()
 	out := make([]parkedSession, n)
 	for k := range out {
 		ps := &out[k]
-		s, err := c.NewSession(SessionOptions{})
+		s, err := c.createSession(sessionOptions{})
 		if err != nil {
 			tb.Fatal(err)
 		}
@@ -36,10 +37,10 @@ func park(tb testing.TB, c *Coordinator, n int) []parkedSession {
 		for i := range 2 {
 			a, b := net.Pipe()
 			ps.srv[i] = faultconn.Wrap(a)
-			if err := s.Attach(roleOf(i), ps.srv[i], AttachOptions{Security: protocol.ControlSecurityDeclared}); err != nil {
+			if err := s.bindSignal(roleOf(i), holepunch.StreamSignal(ps.srv[i])); err != nil {
 				tb.Fatal(err)
 			}
-			cl, err := simclient.New(b, roleOf(i), simclient.Options{})
+			cl, err := simclient.New(holepunch.StreamSignal(b), roleOf(i), simclient.Options{})
 			if err != nil {
 				tb.Fatal(err)
 			}
@@ -84,7 +85,7 @@ func serverReads(ps []parkedSession) (reads, deadlines int64) {
 	return reads, deadlines
 }
 
-func unpark(tb testing.TB, c *Coordinator, ps []parkedSession) {
+func unpark(tb testing.TB, c *coordinator, ps []parkedSession) {
 	tb.Helper()
 	for _, p := range ps {
 		p.s.Abort(protocol.ReasonCanceled, "")
@@ -105,7 +106,7 @@ func checkIdle(tb testing.TB, n int, idle time.Duration) (goroutinesPerSession, 
 	tb.Helper()
 	// The longest ready timeout keeps the first parked sessions from ending
 	// (and reading) while the last are parked, on a slow or loaded machine.
-	c, err := New(Config{NoObserver: true, Limits: Limits{NewSessions: Rate{PerSec: -1}, MaxPending: -1},
+	c, err := newEngine(engineConfig{NoObserver: true, Limits: Limits{NewSessions: Rate{PerSec: -1}, MaxPending: -1},
 		TTL: TTLConfig{ReadyTimeout: maxReady}})
 	if err != nil {
 		tb.Fatal(err)
@@ -151,10 +152,10 @@ func BenchmarkCoordinator1000(b *testing.B) {
 	}
 }
 
-// BenchmarkSessionLifecycle measures one session from NewSession to a
+// BenchmarkSessionLifecycle measures one session from createSession to a
 // confirmed success over pipes, with the scripted clients.
 func BenchmarkSessionLifecycle(b *testing.B) {
-	c, err := New(Config{NoObserver: true, Limits: Limits{NewSessions: Rate{PerSec: -1}}})
+	c, err := newEngine(engineConfig{NoObserver: true, Limits: Limits{NewSessions: Rate{PerSec: -1}}})
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -174,11 +175,10 @@ func BenchmarkSessionLifecycle(b *testing.B) {
 				b.Fatal(err)
 			}
 		}
-		p := &pair{s: ps.s}
 		for i := range 2 {
-			m := simclient.Confirmed(ps.s.ID(), roleOf(i), 1, p.path(i, 1))
+			m := simclient.Confirmed(ps.s.ID(), roleOf(i), 1, scriptedPath(i, 1))
 			_ = ps.cl[i].Send(ctxTB(b), &m)
-			ok := simclient.Success(ps.s.ID(), roleOf(i), p.path(i, 1))
+			ok := simclient.Success(ps.s.ID(), roleOf(i), scriptedPath(i, 1))
 			_ = ps.cl[i].Send(ctxTB(b), &ok)
 		}
 		<-ps.s.Done()

@@ -5,23 +5,20 @@ import (
 	"testing"
 
 	"github.com/djylb/holepunch"
-	"github.com/djylb/holepunch/quicpath"
+	"github.com/djylb/holepunch/protocol"
 	"github.com/djylb/holepunch/standalone/proto"
 )
 
-func TestRetryRefusal(t *testing.T) {
-	for _, tc := range []struct {
-		err  error
-		want holepunch.Action
-	}{
-		{quicpath.ErrPin, holepunch.ActionGiveUp},
-		{ErrTransport, holepunch.ActionGiveUp},
-		{&proto.Fail{Code: proto.CodeUnauthorized}, holepunch.ActionGiveUp},
-		{&proto.Fail{Code: proto.CodeBusy}, holepunch.ActionRetry},
-	} {
-		got := retryError(tc.err)
-		if !errors.Is(got, tc.err) || holepunch.NextAttempt(got, 1).Action != tc.want {
-			t.Errorf("refusal %v: got %v, want %v", tc.err, got, tc.want)
+func TestOpenError(t *testing.T) {
+	for _, code := range []proto.Code{proto.CodeUnauthorized, proto.CodeInvalidRequest, proto.CodeHostNotFound, proto.CodeBusy} {
+		fail := &proto.Fail{Code: code}
+		err := openError(fail)
+		if !errors.Is(err, fail) || errors.Is(err, holepunch.ErrDenied) != (code == proto.CodeUnauthorized) {
+			t.Errorf("refusal %v: %v", code, err)
+		}
+		hp, classified := errors.AsType[*holepunch.Error](err)
+		if classified != (code == proto.CodeInvalidRequest) || classified && hp.Reason != protocol.ReasonInvalidArgument {
+			t.Errorf("unexpected classification for %v: %v", code, err)
 		}
 	}
 }

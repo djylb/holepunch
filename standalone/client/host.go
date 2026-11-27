@@ -4,11 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"sync"
 	"time"
 
-	"github.com/djylb/holepunch/protocol"
+	"github.com/djylb/holepunch"
 	"github.com/djylb/holepunch/standalone/internal/life"
 	"github.com/djylb/holepunch/standalone/proto"
 )
@@ -25,15 +26,12 @@ const (
 type Registration struct {
 	HostID   string
 	Metadata map[string]string // shown to the dialers
-	// TransportMode and TransportData are this side's transport offer for
-	// every incoming session (holepunch.Options).
-	TransportMode string
-	TransportData []byte
 }
 
-// Handler serves one incoming session. ctx ends when Serve stops or the
-// Client is closed; the session is closed when the Handler returns.
-type Handler func(ctx context.Context, s *Session)
+// Handler receives one dedicated signal after the server authorizes the
+// request. The client closes the signal on return or shutdown. ctx spans
+// the registration lifetime and is suitable for a forwarding connection.
+type Handler func(ctx context.Context, ch *Channel)
 
 // link is a registration link.
 type link struct {
@@ -56,25 +54,29 @@ func (l *link) write(m proto.Message) error {
 // presenting the last credential. A refusal that retrying cannot cure
 // (unauthorized, invalid request, an ID held by someone else) is returned as
 // the server's *proto.Fail. Only one Serve may run at a time (ErrServing).
-func (c *Client) Serve(ctx context.Context, reg Registration, h Handler) error {
+func (c *Client) Serve(ctx context.Context, reg Registration, h Handler) (retErr error) {
+	if ctx == nil {
+		return fmt.Errorf("%w: nil context", proto.ErrInvalid)
+	}
 	if h == nil || !proto.ValidName(reg.HostID) {
 		return fmt.Errorf("client: Serve needs a handler and a valid host ID: %w", proto.ErrInvalid)
 	}
-	if err := c.beginServe(); err != nil {
+	g, err := c.beginServe(ctx)
+	if err != nil {
 		return err
 	}
-	defer c.endServe()
-	sctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	if !c.group.Go("client.serve-watch", func(gctx context.Context) {
-		select {
-		case <-gctx.Done():
-			cancel()
-		case <-sctx.Done():
+	defer func() {
+		joinErr := closeRegistration(g)
+		c.mu.Lock()
+		c.active = nil
+		closing := c.ctx.Err() != nil
+		c.mu.Unlock()
+		// Close reports its own join error to the caller closing the client.
+		if !closing && joinErr != nil {
+			retErr = errors.Join(retErr, joinErr)
 		}
-	}) {
-		return ErrClosed
-	}
+	}()
+	sctx := g.Context()
 	var credential string
 	backoff := retryFirst
 	for {
@@ -82,7 +84,7 @@ func (c *Client) Serve(ctx context.Context, reg Registration, h Handler) error {
 		l, regd, err := c.register(sctx, reg, credential)
 		if err == nil {
 			credential = regd.Credential
-			err = c.runLink(sctx, l, regd, reg, h)
+			err = c.runLink(g, l, regd, reg, h)
 			if time.Since(start) >= retryReset {
 				backoff = retryFirst
 			}
@@ -93,7 +95,7 @@ func (c *Client) Serve(ctx context.Context, reg Registration, h Handler) error {
 		if permanent(err) {
 			return err
 		}
-		c.log.Info("registration link lost", "host", reg.HostID, "err", err, "retry_in", backoff)
+		c.logEvent(slog.LevelInfo, "registration link lost", "host", reg.HostID, "err", err, "retry_in", backoff)
 		if !pause(sctx, backoff) {
 			return nil
 		}
@@ -101,23 +103,25 @@ func (c *Client) Serve(ctx context.Context, reg Registration, h Handler) error {
 	}
 }
 
-func (c *Client) beginServe() error {
+func (c *Client) beginServe(ctx context.Context) (*life.Group, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	switch {
-	case c.group.Context().Err() != nil:
-		return ErrClosed
-	case c.serving:
-		return ErrServing
+	case c.ctx.Err() != nil:
+		return nil, ErrClosed
+	case c.active != nil:
+		return nil, ErrServing
 	}
-	c.serving = true
-	return nil
+	c.active = life.New(ctx)
+	return c.active, nil
 }
 
-func (c *Client) endServe() {
-	c.mu.Lock()
-	c.serving = false
-	c.mu.Unlock()
+func closeRegistration(g *life.Group) error {
+	err := g.Close(closeJoin)
+	if n := g.Leaked(); n > 0 {
+		return errors.Join(err, fmt.Errorf("%w: %d left", ErrCloseTimeout, n))
+	}
+	return err
 }
 
 // register opens a registration link.
@@ -129,7 +133,7 @@ func (c *Client) register(ctx context.Context, reg Registration, credential stri
 		return nil, nil, err
 	}
 	m := &proto.Register{HostID: reg.HostID, AuthToken: c.cfg.AuthToken, Credential: credential, Metadata: reg.Metadata}
-	if err := proto.Write(conn, m, c.cfg.HandshakeTimeout); err != nil {
+	if err := writeRequest(hctx, conn, m); err != nil {
 		_ = conn.Close()
 		return nil, nil, err
 	}
@@ -146,7 +150,7 @@ func (c *Client) register(ctx context.Context, reg Registration, credential stri
 // is read with a deadline of three heartbeat intervals; a heartbeat
 // goroutine writes one every interval, and a watcher closes the link when
 // ctx or the Client ends.
-func (c *Client) runLink(ctx context.Context, l *link, regd *proto.Registered, reg Registration, h Handler) error {
+func (c *Client) runLink(g *life.Group, l *link, regd *proto.Registered, reg Registration, h Handler) error {
 	defer close(l.done)
 	defer func() { _ = l.conn.Close() }()
 	if !c.setLink(l) {
@@ -156,7 +160,6 @@ func (c *Client) runLink(ctx context.Context, l *link, regd *proto.Registered, r
 	hb := time.Duration(regd.HeartbeatMs) * time.Millisecond
 	watch := func(gctx context.Context) {
 		select {
-		case <-ctx.Done():
 		case <-gctx.Done():
 		case <-l.done:
 		}
@@ -179,10 +182,10 @@ func (c *Client) runLink(ctx context.Context, l *link, regd *proto.Registered, r
 			}
 		}
 	}
-	if !c.group.Go("client.link-watch", watch) || !c.group.Go("client.heartbeat", beat) {
+	if !g.Go("client.link-watch", watch) || !g.Go("client.heartbeat", beat) {
 		return ErrClosed
 	}
-	c.log.Debug("host registered", "host", reg.HostID)
+	c.logEvent(slog.LevelDebug, "host registered", "host", reg.HostID)
 	for {
 		if err := l.conn.SetReadDeadline(time.Now().Add(3 * hb)); err != nil {
 			return err
@@ -194,7 +197,7 @@ func (c *Client) runLink(ctx context.Context, l *link, regd *proto.Registered, r
 		switch m := m.(type) {
 		case *proto.Heartbeat:
 		case *proto.Incoming:
-			c.incoming(ctx, *m, reg, h)
+			c.incoming(g, *m, reg, h)
 		default:
 			return fmt.Errorf("%w: %v on the registration link", proto.ErrUnexpected, m.Type())
 		}
@@ -204,7 +207,7 @@ func (c *Client) runLink(ctx context.Context, l *link, regd *proto.Registered, r
 func (c *Client) setLink(l *link) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.group.Context().Err() != nil {
+	if c.ctx.Err() != nil {
 		return false
 	}
 	c.link = l
@@ -219,44 +222,52 @@ func (c *Client) clearLink(l *link) {
 	c.mu.Unlock()
 }
 
-// report sends a transport report on the current registration link.
-func (c *Client) report(t proto.Transport) error {
+// report uses the current link of the registration that accepted the request.
+func (c *Client) report(g *life.Group, t proto.Transport) error {
 	c.mu.Lock()
 	l := c.link
+	active := c.active == g
 	c.mu.Unlock()
-	if l == nil {
+	if !active || l == nil || g.Context().Err() != nil {
 		return ErrNoLink
 	}
 	return l.write(&t)
 }
 
 // incoming joins and serves one session on a goroutine of its own.
-func (c *Client) incoming(ctx context.Context, in proto.Incoming, reg Registration, h Handler) {
-	c.group.Go("client.session", func(context.Context) {
-		if perr := life.Safe("client.session", func() { c.serveIncoming(ctx, in, reg, h) }); perr != nil {
-			c.log.Warn("incoming session panicked", "session", in.SessionID, "err", perr)
+func (c *Client) incoming(g *life.Group, in proto.Incoming, reg Registration, h Handler) {
+	g.Go("client.session", func(context.Context) {
+		if perr := life.Safe("client.session", func() { c.serveIncoming(g, in, reg, h) }); perr != nil {
+			c.logEvent(slog.LevelWarn, "incoming session panicked", "session", in.SessionID, "err", perr)
 		}
 	})
 }
 
-func (c *Client) serveIncoming(ctx context.Context, in proto.Incoming, reg Registration, h Handler) {
+func (c *Client) serveIncoming(g *life.Group, in proto.Incoming, reg Registration, h Handler) {
+	ctx := g.Context()
 	conn, info, err := c.request(ctx, &proto.Join{SessionID: in.SessionID, Ticket: in.Ticket})
 	if err != nil {
-		c.log.Info("join failed", "session", in.SessionID, "err", err)
+		c.logEvent(slog.LevelInfo, "join failed", "session", in.SessionID, "err", err)
 		return
 	}
-	sess, err := c.attach(ctx, conn, info, protocol.RoleResponder, reg.TransportMode, reg.TransportData, c.report)
-	if err != nil {
-		c.log.Info("punch failed", "session", in.SessionID, "err", err)
+	if info.SessionID != in.SessionID || info.HostID != reg.HostID {
+		_ = conn.Close()
+		c.logEvent(slog.LevelWarn, "unexpected request in join response")
 		return
 	}
-	defer func() { _ = sess.Close() }()
-	if !c.track(sess) {
+	sig := holepunch.StreamSignal(conn)
+	if !g.Own("incoming signal", sig) {
 		return
 	}
-	defer c.untrack(sess)
-	if perr := life.Safe("client.Handler", func() { h(ctx, sess) }); perr != nil {
-		c.log.Warn("handler panicked", "session", sess.ID(), "err", perr)
+	defer func() {
+		g.Disown(sig)
+		_ = sig.Close()
+	}()
+	ch := &Channel{Signal: sig, info: *info, report: func(t proto.Transport) error {
+		return c.report(g, t)
+	}}
+	if perr := life.Safe("client.Handler", func() { h(ctx, ch) }); perr != nil {
+		c.logEvent(slog.LevelWarn, "handler panicked", "session", info.SessionID, "err", perr)
 	}
 }
 

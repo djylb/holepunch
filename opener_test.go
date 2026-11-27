@@ -99,7 +99,7 @@ func TestOpenerReceived(t *testing.T) {
 	if !rt.peerWin.accept(ph.Seq) {
 		t.Fatal("default receive path authenticated a STUN envelope")
 	}
-	rt.opts.AcceptSTUNEnvelope = true
+	rt.opts.Sockets.AcceptSTUNEnvelope = true
 	ph.Seq = peer.NextSeq()
 	pkt, err = peer.Seal(nil, &ph, nil, 0)
 	if err != nil {

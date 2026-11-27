@@ -1,0 +1,39 @@
+// Package socketconfig checks and snapshots UDP options shared by transports.
+package socketconfig
+
+import (
+	"errors"
+	"net/netip"
+	"slices"
+
+	"github.com/djylb/holepunch/protocol"
+)
+
+// Copy checks limits before allocating and canonicalizes one address per family.
+func Copy(addrs []netip.Addr, maxPaths int, limits *protocol.Policy) ([]netip.Addr, *protocol.Policy, error) {
+	if maxPaths < 0 || maxPaths > protocol.MaxPaths {
+		return nil, nil, errors.New("max_paths")
+	}
+	if len(addrs) > 2 {
+		return nil, nil, errors.New("local_addrs")
+	}
+	local := slices.Clone(addrs)
+	for i, a := range local {
+		a = a.Unmap()
+		if !a.IsValid() || a.IsMulticast() || i > 0 && a.Is4() == local[0].Is4() {
+			return nil, nil, errors.New("local_addrs")
+		}
+		local[i] = a
+	}
+	if limits != nil {
+		if len(limits.LowTTLHops) > protocol.MaxLowTTLHops {
+			return nil, nil, errors.New("policy.low_ttl_hops")
+		}
+		if b := limits.Budget.Birthday; b != "" && !b.Valid() {
+			return nil, nil, errors.New("policy.budget.birthday")
+		}
+		cloned := limits.Clone()
+		limits = &cloned
+	}
+	return local, limits, nil
+}

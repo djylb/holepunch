@@ -5,7 +5,7 @@
 // says.
 //
 // A Client owns a client-side controlwire.Conn (one reading and one writing
-// goroutine) until Close or Release; the builders (Report, Ready, Result, ...)
+// goroutine) until Close; the builders (Report, Ready, Result, ...)
 // are pure functions. Nothing here touches UDP.
 package simclient
 
@@ -13,22 +13,24 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
 	"net/netip"
 	"sync/atomic"
 	"time"
+
+	"github.com/djylb/holepunch"
 
 	"github.com/djylb/holepunch/internal/controlwire"
 	"github.com/djylb/holepunch/internal/msgframe"
 	"github.com/djylb/holepunch/internal/nat"
 	"github.com/djylb/holepunch/internal/wiretype"
 	"github.com/djylb/holepunch/protocol"
+	"github.com/djylb/timeshim"
 )
 
 // Options configures a Client.
 type Options struct {
-	// Now is the client's clock (pong hold times); nil means time.Now.
-	Now func() time.Time
+	// Clock drives protocol timestamps and signal deadlines.
+	Clock timeshim.Clock
 	// NoPong leaves pings unanswered.
 	NoPong bool
 }
@@ -36,17 +38,16 @@ type Options struct {
 // Client is one scripted client on a control link.
 type Client struct {
 	Role   protocol.Role
-	nc     net.Conn
 	conn   *controlwire.Conn
 	noPong atomic.Bool
 	pings  atomic.Int64
 }
 
 // New wraps the client end of a control link.
-func New(nc net.Conn, role protocol.Role, o Options) (*Client, error) {
-	c := &Client{Role: role, nc: nc}
+func New(sig holepunch.Signal, role protocol.Role, o Options) (*Client, error) {
+	c := &Client{Role: role}
 	c.noPong.Store(o.NoPong)
-	cw, err := controlwire.NewConn(nc, controlwire.ConnOptions{Side: controlwire.SideClient, Now: o.Now, Intercept: c.intercept})
+	cw, err := controlwire.NewConn(sig, controlwire.ConnOptions{Side: controlwire.SideClient, Clock: o.Clock, Intercept: c.intercept, WriteTimeout: time.Hour})
 	if err != nil {
 		return nil, err
 	}
@@ -121,15 +122,6 @@ func (c *Client) Send(ctx context.Context, m protocol.Message) error {
 // cap).
 func (c *Client) SendFrame(ctx context.Context, t wiretype.Type, payload []byte) error {
 	return c.conn.WriteFrame(ctx, controlwire.Frame{Type: t, Payload: payload})
-}
-
-// Release stops the Client and returns the raw connection, for tests that
-// write malformed bytes or stop reading altogether.
-func (c *Client) Release() (net.Conn, error) {
-	if err := c.conn.Release(); err != nil {
-		return nil, err
-	}
-	return c.nc, nil
 }
 
 // Close closes the link.

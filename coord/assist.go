@@ -35,11 +35,11 @@ const (
 // the next round (SeenFrom, PeerSeenUs) and is forwarded to the peer with
 // from set and local removed, unless the forward rate or the peer's queue
 // refuses it. Nothing here ends the session.
-func (s *Session) onAssistLocked(r int, m *protocol.Assist, now time.Duration) effects {
+func (s *session) onAssistLocked(r int, m *protocol.Assist, now time.Duration) effects {
 	st := &s.st
 	ctr := &st.ctr
 	switch {
-	case s.ablate.NoAssistRelay || st.state != StatePunching:
+	case s.ablate.NoAssistRelay || st.state != statePunching:
 		ctr.AssistDropped++
 		return effects{}
 	case m.Kind != protocol.AssistPeerSeen:
@@ -93,15 +93,15 @@ func (s *Session) onAssistLocked(r int, m *protocol.Assist, now time.Duration) e
 // and a 64-port window, at most TargetsPerRound per side and round. The
 // assist is cut to what the side may still be charged (trimPushLocked) and
 // charged when sent (chargePushLocked); with nothing left it is refused with
-// ErrBusy (dimension packets).
-func (s *Session) sendTargetsLocked(p int, a protocol.Assist, now time.Duration) error {
+// server_busy (dimension packets).
+func (s *session) sendTargetsLocked(p int, a protocol.Assist, now time.Duration) error {
 	st := &s.st
 	l := st.links[p]
 	switch {
-	case st.state != StatePunching:
+	case st.state != statePunching:
 		return argumentError("not_punching", "the session is not punching")
 	case l == nil || l.dead || st.gone[p]:
-		return ErrSessionDone
+		return errSessionDone
 	}
 	if lim := s.c.set.limits.TargetsPerRound; lim >= 0 && st.rounds.cur.targets[p] >= lim {
 		return busyError("peer_targets", time.Second)
@@ -155,8 +155,8 @@ func (s *Session) sendTargetsLocked(p int, a protocol.Assist, now time.Duration)
 	s.chargePushLocked(p, out.Family.Index(), n, now)
 	st.rounds.cur.targets[p]++
 	st.ctr.PeerTargets++
-	s.c.emit(Event{Kind: EvPeerTargets, At: s.at(now), SessionID: s.id, Role: roleOf(p), Round: st.rounds.round,
-		Labels: s.labels, Data: PeerTargetsData{Source: out.Source, Targets: out.Targets, Window: out.Window}})
+	s.c.emit(event{Kind: evPeerTargets, At: s.at(now), SessionID: s.id, Role: roleOf(p), Round: st.rounds.round,
+		Labels: s.labels, Data: peerTargetsData{Source: out.Source, Targets: out.Targets, Window: out.Window}})
 	return nil
 }
 
@@ -165,7 +165,7 @@ func (s *Session) sendTargetsLocked(p int, a protocol.Assist, now time.Duration)
 // budget and the key's quota, and at most protocol.MaxPushPerRound a family and round
 // (the client's cap). The window narrows around its middle. It returns the
 // targets and ports left.
-func (s *Session) trimPushLocked(p int, a *protocol.Assist, now time.Duration) int {
+func (s *session) trimPushLocked(p int, a *protocol.Assist, now time.Duration) int {
 	room := min(s.budgetLeftLocked(p, now)/protocol.PushPackets, protocol.MaxPushPerRound-s.st.rounds.cur.pushed[p][a.Family.Index()])
 	room = max(room, 0)
 	a.Targets = a.Targets[:min(len(a.Targets), room)]
@@ -190,7 +190,7 @@ func (s *Session) trimPushLocked(p int, a *protocol.Assist, now time.Duration) i
 // family index fi: protocol.PushPackets each against the session budget and the key's
 // quota, the ports against the 10 s window, and the packets as push credit, which
 // the audit pays out whichever round the client sends them in.
-func (s *Session) chargePushLocked(p, fi, n int, now time.Duration) {
+func (s *session) chargePushLocked(p, fi, n int, now time.Duration) {
 	st := &s.st
 	packets := n * protocol.PushPackets
 	st.audit.granted[p] += packets
@@ -204,20 +204,20 @@ func (s *Session) chargePushLocked(p, fi, n int, now time.Duration) {
 // peer_targets{source: inject}: only while punching, through the same
 // admission and the same per-round limit as the server's own targets. Only
 // a.Family, a.Targets, a.Window and a.Meta are used. Errors: ErrInvalidRole,
-// ErrSessionDone, ErrBusy (round limit, no budget left for the targets, or
+// ErrSessionDone, server_busy (round limit, no budget left for the targets, or
 // the link's queue), and a *protocol.ValidationError with Reason
 // invalid_argument (not punching, an unknown family or a malformed Meta,
 // nothing admitted).
-func (s *Session) Inject(target protocol.Role, a protocol.Assist) error {
+func (s *session) Inject(target protocol.Role, a protocol.Assist) error {
 	p, ok := roleIndex(target)
 	if !ok {
-		return ErrInvalidRole
+		return errInvalidRole
 	}
 	now := s.c.set.clock.Now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.st.state == StateClosed {
-		return ErrSessionDone
+	if s.st.state == stateClosed {
+		return errSessionDone
 	}
 	a.Source = protocol.TargetsInject
 	return s.sendTargetsLocked(p, a, s.since(now))
@@ -226,15 +226,22 @@ func (s *Session) Inject(target protocol.Role, a protocol.Assist) error {
 // onSandwich is the natprobe sink of sandwich probes: a bounded append
 // and an immediate timer, so the natprobe reader never waits; the timer
 // callback computes the window.
-func (s *Session) onSandwich(ev nat.SandwichEvent) {
+func (s *session) onSandwich(ev nat.SandwichEvent) {
+	if !s.acquire() {
+		return
+	}
+	defer s.release()
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	st := &s.st
-	if st.state != StatePunching && !st.refresh.pending || len(st.sand.box) >= sandwichBox {
+	if st.state != statePunching && !st.refresh.pending || len(st.sand.box) >= sandwichBox {
+		s.mu.Unlock()
 		return
 	}
 	st.sand.box = append(st.sand.box, ev)
-	s.timer.Reset(0)
+	s.timerAt = 0
+	s.timerDirty = true
+	s.mu.Unlock()
+	s.flushTimer()
 }
 
 // sandwichLocked turns the queued sandwich probes into windows: once
@@ -243,7 +250,7 @@ func (s *Session) onSandwich(ev nat.SandwichEvent) {
 // side as peer_targets{source: sandwich}. Probes are matched per family —
 // the family of the address natprobe saw — so the two families of a
 // dual-stack side each bracket their own punches.
-func (s *Session) sandwichLocked(now time.Duration) {
+func (s *session) sandwichLocked(now time.Duration) {
 	st := &s.st
 	box := st.sand.box
 	st.sand.box = nil
@@ -300,10 +307,10 @@ func sandwichWindow(a, b uint16) (lo, hi uint16) {
 // (ProbeHandle.Drifted) while punching — the handle stays open until the
 // first confirmation. It runs outside the lock; takeDriftLocked decides
 // what to push.
-func (s *Session) observeDrift() [2][]nat.Drift {
+func (s *session) observeDrift() [2][]nat.Drift {
 	var out [2][]nat.Drift
 	s.mu.Lock()
-	open := s.st.state == StatePunching
+	open := s.st.state == statePunching
 	s.mu.Unlock()
 	if !open || s.handle == nil {
 		return out
@@ -325,7 +332,7 @@ func (s *Session) observeDrift() [2][]nat.Drift {
 // its summary is not pushed again. Under the NoAssistRelay ablation nothing
 // is taken: the clients drop every assist, so the peer would never admit a
 // new IP that later plans aim at.
-func (s *Session) takeDriftLocked(drift [2][]nat.Drift) {
+func (s *session) takeDriftLocked(drift [2][]nat.Drift) {
 	st := &s.st
 	if s.ablate.NoAssistRelay {
 		return
@@ -365,7 +372,7 @@ func (s *Session) takeDriftLocked(drift [2][]nat.Drift) {
 // once the push is written, not when the drift is taken: the peer admits a
 // new IP only from the push on, and the go of the round the push goes with
 // was planned before.
-func (s *Session) adoptDriftLocked(r int, fam protocol.Family, a netip.AddrPort, k int) {
+func (s *session) adoptDriftLocked(r int, fam protocol.Family, a netip.AddrPort, k int) {
 	s.prependPlannerEndpointLocked(r, fam, protocol.Endpoint{Addr: a, Source: protocol.EndpointServer,
 		Socket: nat.SocketID(fam, nat.IndexPrimary), Verified: true})
 	s.addMappingLocked(r, k, a)

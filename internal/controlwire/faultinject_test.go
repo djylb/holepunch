@@ -63,12 +63,7 @@ func TestFaultWritePanicAndError(t *testing.T) {
 				t.Fatalf("WriteFrame = %v", err)
 			}
 			<-c.Done()
-			// An error leaves the stream clean; after a panic inside the write
-			// call nobody knows how much reached the wire.
-			rerr := within(t, "Release", time.Second, c.Release)
-			if name == "panic" && !errors.Is(rerr, ErrUnreturnable) || name != "panic" && rerr != nil {
-				t.Fatalf("Release = %v", rerr)
-			}
+			must(t, within(t, "Close", time.Second, c.Close))
 		})
 	}
 }

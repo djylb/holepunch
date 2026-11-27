@@ -62,7 +62,7 @@ func preserveFresh(t protocol.Traits) bool {
 // such sides. Every other pair keeps its class: an OPEN peer needs no
 // prediction, and a sequential or truly random peer cannot be aimed at
 // from a fresh socket.
-func freshPairClass(pairClass string, a, b protocol.Traits) string {
+func freshPairClass(pairClass protocol.PairClass, a, b protocol.Traits) protocol.PairClass {
 	switch {
 	case pairClass == PairPDFRnd && (preserveFresh(a) || preserveFresh(b)):
 		return PairPDFPres

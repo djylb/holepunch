@@ -15,12 +15,12 @@ import (
 
 // planIn is the planning input taken under the lock.
 type planIn struct {
-	unobserved []protocol.Family // Session.unobserved
+	unobserved []protocol.Family // session.unobserved
 	reports    [2]protocol.ProbeReport
 	early      [2]bool // reports[r] is side r's early report: merged warm
 	echoed     [2]bool
 	planner    plan.Planner
-	memory     StrategyMemory
+	memory     strategyMemory
 }
 
 // planOut is what the planning computed outside the lock.
@@ -30,9 +30,9 @@ type planOut struct {
 	cls                plan.Classification
 	cin                plan.ClassifyInput
 	planner            plan.Planner
-	memory             StrategyMemory
+	memory             strategyMemory
 	mode               string
-	key                StrategyKey
+	key                strategyKey
 	order              []plan.VariantID
 	hasKey             bool
 	memHit, promoted   bool
@@ -51,7 +51,7 @@ type planOut struct {
 // merges each report with natprobe's records (cookie verification), lets the
 // Planner classify the pair and plan round 1 — all outside the lock — and
 // then, if nothing changed meanwhile, writes both summaries.
-func (s *Session) planSession() {
+func (s *session) planSession() {
 	var (
 		t      planTicket
 		round1 bool
@@ -75,7 +75,7 @@ func (s *Session) planSession() {
 		return t, roundJob{p: st.plan.planner, cin: st.plan.cin, in: s.roundInputLocked(1, st.updated)}, true
 	}, s.decideJob, func(t planTicket, j roundJob, d decision, now time.Time) effects {
 		fx := s.applyRound1Locked(d, now)
-		if t.state = StateSummarized; s.validLocked(t) {
+		if t.state = stateSummarized; s.validLocked(t) {
 			// Round 1's anchor refresh runs while the summaries travel and
 			// the readies come back; the go waits for it.
 			if !s.beginRefreshLocked(t, d, j.cin, j.in, s.since(now)) && s.eagerGoLocked() {
@@ -88,9 +88,9 @@ func (s *Session) planSession() {
 
 // planInputLocked takes the session plan's input once each side has a
 // report to plan on (plannableLocked): its final report, else its early one.
-func (s *Session) planInputLocked(time.Duration) (planTicket, planIn, bool) {
+func (s *session) planInputLocked(time.Duration) (planTicket, planIn, bool) {
 	st := &s.st
-	if st.state != StateProbing || !s.plannableLocked(0) || !s.plannableLocked(1) || st.plan.planned {
+	if st.state != stateProbing || !s.plannableLocked(0) || !s.plannableLocked(1) || st.plan.planned {
 		return planTicket{}, planIn{}, false
 	}
 	in := planIn{
@@ -110,7 +110,7 @@ func (s *Session) planInputLocked(time.Duration) (planTicket, planIn, bool) {
 }
 
 // plan computes the session plan outside the lock.
-func (s *Session) plan(in planIn) planOut {
+func (s *session) plan(in planIn) planOut {
 	out := planOut{planner: in.planner, memory: in.memory}
 	if !s.mergeViews(in, &out) || out.cold[0] || out.cold[1] {
 		return out
@@ -167,7 +167,7 @@ func (s *Session) plan(in planIn) planOut {
 // endpoints whose cookie was echoed are verified), or in NoObserver mode
 // the clients' own reports, whose global endpoints the planner may aim at. The
 // planner sees the views as sent.
-func (s *Session) mergeViews(in planIn, out *planOut) bool {
+func (s *session) mergeViews(in planIn, out *planOut) bool {
 	if s.handle == nil {
 		for r := range in.reports {
 			out.views[r] = selfView(in.reports[r])
@@ -184,7 +184,7 @@ func (s *Session) mergeViews(in planIn, out *planOut) bool {
 		m, err := s.handle.Merge(roleOf(r), in.reports[r], nat.MergeOptions{Memory: mem, ClientKey: s.keys[r], VerifiedOnly: verifiedOnly,
 			Warm: in.early[r] && s.starts[r].Probe.Warm})
 		if err != nil {
-			out.term = &terminal{code: protocol.ReasonInternal, detail: trunc.String("merge: "+err.Error(), protocol.MaxDetail)}
+			out.term = &terminal{code: protocol.ReasonInternal, detail: trunc.String(protocol.Detail("merge: "+err.Error()), protocol.MaxDetail)}
 			return false
 		}
 		if in.early[r] {
@@ -255,7 +255,7 @@ func withoutFamily(v protocol.PeerView, f protocol.Family) protocol.PeerView {
 // IP and the LAN prefixes intersect, and shares an overlay when both
 // sides reported overlay addresses: the server cannot tell whether
 // two tunnels reach each other, and trying costs two packets a target.
-func (s *Session) pairFacts(in planIn, out *planOut) protocol.PairFacts {
+func (s *session) pairFacts(in planIn, out *planOut) protocol.PairFacts {
 	var p protocol.PairFacts
 	for _, f := range [2]protocol.Family{protocol.FamilyUDP6, protocol.FamilyUDP4} {
 		a, okA := familyView(out.views[0], f)
@@ -388,7 +388,7 @@ func sameLAN(a, b protocol.FamilyView) bool {
 // classify runs the planner's Classify; after a panic it falls back to the
 // default planner, which then plans the rest of the session. The planner
 // gets a copy: in is the session's own, kept for a later fallback.
-func (s *Session) classify(p plan.Planner, in plan.ClassifyInput) (plan.Classification, plan.Planner, bool) {
+func (s *session) classify(p plan.Planner, in plan.ClassifyInput) (plan.Classification, plan.Planner, bool) {
 	var cls plan.Classification
 	p, _, ok := s.callPlanner(p, func(p plan.Planner) { cls = p.Classify(in.Clone()) }, func(def plan.Planner) { cls = def.Classify(in) })
 	if !cls.Advice.Valid() {
@@ -399,9 +399,9 @@ func (s *Session) classify(p plan.Planner, in plan.ClassifyInput) (plan.Classifi
 
 // plannerEnd is the end a planner asked for; a planner that names no known
 // reason is defective (internal).
-func plannerEnd(code protocol.Reason, detail string) *terminal {
+func plannerEnd(code protocol.Reason, detail protocol.Detail) *terminal {
 	if !code.Known() {
-		return &terminal{code: protocol.ReasonInternal, detail: trunc.String("planner reason "+string(code), protocol.MaxDetail)}
+		return &terminal{code: protocol.ReasonInternal, detail: trunc.String(protocol.Detail("planner reason "+string(code)), protocol.MaxDetail)}
 	}
 	// The detail goes out in punch_abort, whose encoding refuses a longer one.
 	return &terminal{code: code, detail: trunc.String(detail, protocol.MaxDetail)}
@@ -434,13 +434,13 @@ func pickTransport(a, b, fallback string) (string, bool) {
 // of the variants (StrategyMemory). Only a variant the memory proved for
 // this pair (a positive score) may lift the first round's budget cap
 // (escalation guard).
-func (s *Session) recommend(out *planOut) {
+func (s *session) recommend(out *planOut) {
 	cls := out.cls
 	out.order = slices.Clone(cls.Ladder)
 	if out.memory == nil || len(cls.Ladder) == 0 || len(cls.Families) == 0 {
 		return
 	}
-	var sides [2]StrategySide
+	var sides [2]strategySide
 	a, ok := roleIndex(cls.SideA)
 	if !ok {
 		return
@@ -455,9 +455,9 @@ func (s *Session) recommend(out *planOut) {
 			bits = 64
 		}
 		pfx, _ := fv.Traits.PublicIP.Prefix(bits)
-		sides[i] = StrategySide{IPPrefix: pfx, ClassBits: nat.ClassBits(fv.Traits)}
+		sides[i] = strategySide{IPPrefix: pfx, ClassBits: nat.ClassBits(fv.Traits)}
 	}
-	out.key, out.hasKey = DeriveStrategyKey(s.c.salt, sides[0], sides[1]), true
+	out.key, out.hasKey = deriveStrategyKey(s.c.salt, sides[0], sides[1]), true
 	var (
 		order  []plan.VariantID
 		first  int
@@ -501,7 +501,7 @@ func samePermutation(a, b []plan.VariantID) bool {
 // session unplanned, waiting for that side's final report — or planning
 // again at once when it came meanwhile. A side planned on its early report
 // is WarmHit, and its final report, if it came meanwhile, refines the plan.
-func (s *Session) takePlanLocked(in planIn, out planOut, now time.Duration) (effects, bool) {
+func (s *session) takePlanLocked(in planIn, out planOut, now time.Duration) (effects, bool) {
 	st := &s.st
 	var fx effects
 	for r, early := range in.early {
@@ -522,7 +522,7 @@ func (s *Session) takePlanLocked(in planIn, out planOut, now time.Duration) (eff
 	if out.cold[0] || out.cold[1] {
 		for r, cold := range out.cold {
 			if cold {
-				st.plan.warm[r] = WarmCold
+				st.plan.warm[r] = warmCold
 			}
 		}
 		for r, l := range st.links {
@@ -541,9 +541,9 @@ func (s *Session) takePlanLocked(in planIn, out planOut, now time.Duration) (eff
 	for r, early := range in.early {
 		st.plan.finalRaw[r] = !early
 		if early {
-			st.plan.warm[r] = WarmHit
+			st.plan.warm[r] = warmHit
 			if out.measured[r] {
-				st.plan.warm[r] = WarmMeasured
+				st.plan.warm[r] = warmMeasured
 			}
 		}
 	}
@@ -577,8 +577,8 @@ func (s *Session) takePlanLocked(in planIn, out planOut, now time.Duration) (eff
 		return fx, true
 	}
 	st.plan.end()
-	s.c.emit(Event{Kind: EvPlanned, At: s.at(now), SessionID: s.id, Labels: s.labels,
-		Data: PlannedData{PairClass: out.cls.PairClass, Rejected: out.term.code}})
+	s.c.emit(event{Kind: evPlanned, At: s.at(now), SessionID: s.id, Labels: s.labels,
+		Data: plannedData{PairClass: out.cls.PairClass, Rejected: out.term.code}})
 	s.planEndLocked(&fx, out.term, now)
 	return fx, false
 }
@@ -587,14 +587,14 @@ func (s *Session) takePlanLocked(in planIn, out planOut, now time.Duration) (eff
 // rejection, a stop, no round left to run. The NoEarlyAbort ablation keeps
 // every such end but internal for the stage deadline, and no
 // further round starts meanwhile.
-func (s *Session) planEndLocked(fx *effects, term *terminal, now time.Duration) {
+func (s *session) planEndLocked(fx *effects, term *terminal, now time.Duration) {
 	st := &s.st
 	if !s.ablate.NoEarlyAbort || term.code == protocol.ReasonInternal {
 		fx.end(term)
 		return
 	}
 	st.deferred = term
-	if st.state == StatePunching {
+	if st.state == statePunching {
 		st.deadline = st.rounds.punchDeadline
 	}
 	s.rearmLocked(now)
@@ -602,7 +602,7 @@ func (s *Session) planEndLocked(fx *effects, term *terminal, now time.Duration) 
 
 // applyRound1Locked clamps round 1, writes both summaries and moves to
 // summarized.
-func (s *Session) applyRound1Locked(d decision, nowT time.Time) effects {
+func (s *session) applyRound1Locked(d decision, nowT time.Time) effects {
 	st := &s.st
 	var fx effects
 	st.plan.end()
@@ -648,16 +648,16 @@ func (s *Session) applyRound1Locked(d decision, nowT time.Time) effects {
 				BackgroundOnly: st.plan.bgOnly,
 			},
 		}
-		fx.merge(s.sendMarkedLocked(r, sum, &l.markSummary, nil))
+		fx.merge(s.sendMarkedLocked(r, sum, &l.markSummary, nil, time.Time{}))
 		if fx.term != nil {
 			return fx
 		}
 	}
-	st.state = StateSummarized
+	st.state = stateSummarized
 	st.summaryAt, st.summarized = now, true
 	st.deadline = now + s.ttl.ready
 	s.rearmLocked(now)
-	s.c.emit(Event{Kind: EvPlanned, At: nowT, SessionID: s.id, Labels: s.labels, Data: PlannedData{
+	s.c.emit(event{Kind: evPlanned, At: nowT, SessionID: s.id, Labels: s.labels, Data: plannedData{
 		PairClass: st.plan.cls.PairClass, Variant: st.rounds.cur.name, Budget: st.rounds.cur.class, MemoryHit: st.plan.memHit,
 		Transport: st.plan.transport,
 	}})
@@ -669,7 +669,7 @@ func (s *Session) applyRound1Locked(d decision, nowT time.Time) effects {
 // for a peer on the same LAN, port-mapping addresses (upstream-LAN
 // candidates) for a peer behind the same public IP — and its overlay
 // addresses only for a peer that has some too.
-func (s *Session) peerViewLocked(p int) protocol.PeerView {
+func (s *session) peerViewLocked(p int) protocol.PeerView {
 	st := &s.st
 	v := st.plan.views[p].Clone()
 	for i := range v.Families {
@@ -698,7 +698,7 @@ func (s *Session) peerViewLocked(p int) protocol.PeerView {
 // it: the planner aims Direct and spray stages at the first verified IP and
 // takes one server endpoint on it. A full view loses its last
 // endpoint.
-func (s *Session) prependPlannerEndpointLocked(r int, fam protocol.Family, e protocol.Endpoint) {
+func (s *session) prependPlannerEndpointLocked(r int, fam protocol.Family, e protocol.Endpoint) {
 	v := &s.st.plan.pviews[r]
 	for i := range v.Families {
 		fv := &v.Families[i]
@@ -712,7 +712,7 @@ func (s *Session) prependPlannerEndpointLocked(r int, fam protocol.Family, e pro
 
 // addPlannerEndpointLocked adds an admitted endpoint of side r to the
 // planner's view, so that later rounds aim at it.
-func (s *Session) addPlannerEndpointLocked(r int, fam protocol.Family, e protocol.Endpoint) {
+func (s *session) addPlannerEndpointLocked(r int, fam protocol.Family, e protocol.Endpoint) {
 	v := &s.st.plan.pviews[r]
 	for i := range v.Families {
 		fv := &v.Families[i]
@@ -749,7 +749,7 @@ func pairRND(views [2]protocol.PeerView, cls plan.Classification) bool {
 }
 
 // isName reports whether s has the wire name syntax [a-z][a-z0-9_]{0,63}.
-func isName(s string) bool {
+func isName[S ~string](s S) bool {
 	if len(s) < 1 || len(s) > 64 || s[0] < 'a' || s[0] > 'z' {
 		return false
 	}

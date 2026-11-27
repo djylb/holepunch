@@ -89,8 +89,8 @@ func TestLANNeedsSameLAN(t *testing.T) {
 	lanI := mustAP("192.168.1.10:40000")
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			r := newRig(t, func(cfg *Config) { cfg.Planner = lanPlanner{} })
-			p := r.pair(SessionOptions{})
+			r := newRig(t, func(cfg *engineConfig) { cfg.Planner = lanPlanner{} })
+			p := r.pair(sessionOptions{})
 			p.report(0, sharedNAT(0, lanI))
 			p.report(1, sharedNAT(1, c.lanR))
 			sum := expect[protocol.ProbeSummary](t, p.cl[0])
@@ -115,8 +115,8 @@ func TestLANNeedsSameLAN(t *testing.T) {
 			} else {
 				// Events reach the observer on a goroutine of their own.
 				testkit.WaitFor(t, "a not_same_lan rejection", func() bool {
-					return slices.ContainsFunc(r.eventsOf(EvTargetRejected), func(e Event) bool {
-						d := e.Data.(TargetRejectedData)
+					return slices.ContainsFunc(r.eventsOf(evTargetRejected), func(e event) bool {
+						d := e.Data.(targetRejectedData)
 						return d.Rule == "not_same_lan" && d.Addr == c.lanR
 					})
 				})
@@ -257,7 +257,7 @@ func v6Host(i int) simclient.Family {
 // observers only.
 func v4OnlyServer(t *testing.T, opts ...rigOpt) *rig {
 	t.Helper()
-	return newRig(t, append([]rigOpt{withRegistry(natprobe.NewRegistry(natprobe.RegistryConfig{})), func(c *Config) {
+	return newRig(t, append([]rigOpt{withRegistry(natprobe.NewRegistry(natprobe.RegistryConfig{})), func(c *engineConfig) {
 		c.DefaultProbe = protocol.ProbeSpec{Observers: []protocol.ObserverSpec{{ID: 0, Addr: mustAP("192.0.2.9:3000")}}}
 	}}, opts...)...)
 }
@@ -270,7 +270,7 @@ func TestUnverifiedFamily(t *testing.T) {
 	u4, u6 := protocol.FamilyUDP4, protocol.FamilyUDP6
 	t.Run("restricted", func(t *testing.T) {
 		r := v4OnlyServer(t)
-		p := r.pair(SessionOptions{})
+		p := r.pair(sessionOptions{})
 		if got := p.s.unobserved; !slices.Equal(got, []protocol.Family{u6}) {
 			t.Fatalf("unobserved %v", got)
 		}
@@ -322,8 +322,8 @@ func TestUnverifiedFamily(t *testing.T) {
 		}
 	})
 	t.Run("disabled", func(t *testing.T) {
-		r := v4OnlyServer(t, func(c *Config) { c.Targets = TargetsVerifiedOnly })
-		p := r.pair(SessionOptions{})
+		r := v4OnlyServer(t, func(c *engineConfig) { c.Targets = TargetsVerifiedOnly })
+		p := r.pair(sessionOptions{})
 		for i := range 2 {
 			p.report(i, v6Host(i), fam(i, simclient.OpenTraits))
 		}
@@ -344,8 +344,8 @@ func TestUnverifiedFamily(t *testing.T) {
 		}
 	})
 	t.Run("disabled, v6 only", func(t *testing.T) {
-		r := v4OnlyServer(t, func(c *Config) { c.Targets = TargetsVerifiedOnly })
-		p := r.pair(SessionOptions{})
+		r := v4OnlyServer(t, func(c *engineConfig) { c.Targets = TargetsVerifiedOnly })
+		p := r.pair(sessionOptions{})
 		p.report(0, v6Host(0))
 		p.report(1, v6Host(1))
 		if res := r.wait(p.s); res.Reason != protocol.ReasonNoCommonFamily {
@@ -358,7 +358,7 @@ func TestUnverifiedFamily(t *testing.T) {
 // no_common_family.
 func TestNoCommonFamily(t *testing.T) {
 	r := newRig(t)
-	p := r.pair(SessionOptions{})
+	p := r.pair(sessionOptions{})
 	p.report(0)
 	p.report(1, v6Host(1))
 	for i := range 2 {
@@ -366,7 +366,7 @@ func TestNoCommonFamily(t *testing.T) {
 			t.Fatalf("abort %+v", a)
 		}
 	}
-	if res := r.wait(p.s); res.Reason != protocol.ReasonNoCommonFamily || res.Outcome != OutcomeFailed {
+	if res := r.wait(p.s); res.Reason != protocol.ReasonNoCommonFamily || res.Outcome != outcomeFailed {
 		t.Fatalf("result %+v", res)
 	}
 }

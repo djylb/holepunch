@@ -30,7 +30,7 @@ func soloToGo(t *testing.T) *solo {
 func wantInternal(t *testing.T, so *solo, prefix string) {
 	t.Helper()
 	e := so.wantError(so.result(10*time.Second), protocol.ReasonInternal)
-	if !strings.HasPrefix(e.Detail, prefix) {
+	if !strings.HasPrefix(string(e.Detail), prefix) {
 		t.Fatalf("detail %q, want prefix %q", e.Detail, prefix)
 	}
 	if !strings.HasPrefix(prefix, "panic:") {
@@ -42,7 +42,7 @@ func wantInternal(t *testing.T, so *solo, prefix string) {
 	if !errors.As(e, &pe) {
 		t.Fatalf("no *PanicError in %v", e.Err)
 	}
-	if strings.HasPrefix(prefix, "panic:probe/") && e.Detail != "panic:"+pe.Where() {
+	if strings.HasPrefix(prefix, "panic:probe/") && e.Detail != protocol.Detail("panic:"+pe.Where()) {
 		t.Fatalf("detail %q, panic in %q", e.Detail, pe.Where())
 	}
 }
@@ -61,8 +61,8 @@ func TestFaultPanics(t *testing.T) {
 		setup         func(t *testing.T) *solo
 	}{
 		{fiRoundStage, "panic:round:udp4", soloToGo},
-		{fiWaitSummary, "panic:attach", soloStarted},
-		{fiAssistHandle, "panic:attach", func(t *testing.T) *solo {
+		{fiWaitSummary, "panic:punch", soloStarted},
+		{fiAssistHandle, "panic:punch", func(t *testing.T) *solo {
 			t.Helper()
 			so := soloToGo(t)
 			so.link.send(protocol.Assist{SessionID: so.s.sid, From: protocol.RoleServer, Kind: protocol.AssistPeerTargets, Round: 1,
@@ -166,7 +166,7 @@ func TestFaultHandover(t *testing.T) {
 		var maps [2]*fakeMapper
 		pr := runPair(t, w, [2]*nattest.NATConfig{prc(), prc()}, ps, func(i int, o *Options) {
 			maps[i] = &fakeMapper{ext: netipAP("198.51.100.200", 30000+i)}
-			o.PortMapper = maps[i]
+			o.Sockets.PortMapper = maps[i]
 		})
 		defer pr.closeAll()
 		for i, r := range pr.res {
@@ -224,7 +224,7 @@ func TestFaultHandover(t *testing.T) {
 		defer disarm()
 		w := newWorld(t)
 		pr := runPair(t, w, [2]*nattest.NATConfig{prc(), prc()}, &pairScript{w: w, timeouts: testTimeouts()}, func(_ int, o *Options) {
-			o.PortMapper = &fakeMapper{ext: netipAP("198.51.100.200", 30000)}
+			o.Sockets.PortMapper = &fakeMapper{ext: netipAP("198.51.100.200", 30000)}
 		})
 		defer pr.closeAll()
 		wantSuccess(t, pr)

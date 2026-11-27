@@ -8,10 +8,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/djylb/holepunch/internal/goroutines"
+	"github.com/djylb/holepunch/holepunchtest"
 )
 
-func TestMain(m *testing.M) { goroutines.VerifyTestMain(m) }
+func TestMain(m *testing.M) { holepunchtest.VerifyTestMain(m) }
 
 func TestStringList(t *testing.T) {
 	var l StringList

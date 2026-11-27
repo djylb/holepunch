@@ -59,11 +59,11 @@ func runInBackground(run func(context.Context)) (stop func()) {
 
 // waitArmed waits until the code under test armed its timer, and returns
 // how far ahead of now it is due.
-func waitArmed(t *testing.T, clk *timeshim.Fake) time.Duration {
+func waitArmed(t *testing.T, clk *timeshim.Fake, wait time.Duration) time.Duration {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := clk.WaitPending(ctx, 1); err != nil {
+	if err := clk.WaitDeadline(ctx, clk.Now().Add(wait)); err != nil {
 		t.Fatal(err)
 	}
 	next, _ := clk.Next()
@@ -82,24 +82,24 @@ func TestSTUNListRun(t *testing.T) {
 
 	// The first resolution fails: the list stays empty and Run retries
 	// after a minute.
-	if d := waitArmed(t, clk); d != time.Minute || l.Addrs() != nil {
+	if d := waitArmed(t, clk, time.Minute); d != time.Minute || l.Addrs() != nil {
 		t.Fatalf("retry in %v, addrs %v", d, l.Addrs())
 	}
 	fl.set("198.51.100.1", "2001:db8::1")
 	clk.Advance(time.Minute)
 	want := []netip.AddrPort{netip.MustParseAddrPort("198.51.100.1:3478"), netip.MustParseAddrPort("[2001:db8::1]:3478")}
-	if d := waitArmed(t, clk); d != 6*time.Hour || !slices.Equal(l.Addrs(), want) {
+	if d := waitArmed(t, clk, 6*time.Hour); d != 6*time.Hour || !slices.Equal(l.Addrs(), want) {
 		t.Fatalf("refresh in %v, addrs %v", d, l.Addrs())
 	}
 	// A failed resolution keeps the addresses found before.
 	fl.set()
 	clk.Advance(6 * time.Hour)
-	if d := waitArmed(t, clk); d != 6*time.Hour || !slices.Equal(l.Addrs(), want) {
+	if d := waitArmed(t, clk, 6*time.Hour); d != 6*time.Hour || !slices.Equal(l.Addrs(), want) {
 		t.Fatalf("after a failure: refresh in %v, addrs %v", d, l.Addrs())
 	}
 	fl.set("198.51.100.2")
 	clk.Advance(6 * time.Hour)
-	if d := waitArmed(t, clk); d != 6*time.Hour || !slices.Equal(l.Addrs(), []netip.AddrPort{netip.MustParseAddrPort("198.51.100.2:3478")}) {
+	if d := waitArmed(t, clk, 6*time.Hour); d != 6*time.Hour || !slices.Equal(l.Addrs(), []netip.AddrPort{netip.MustParseAddrPort("198.51.100.2:3478")}) {
 		t.Fatalf("after a change: refresh in %v, addrs %v", d, l.Addrs())
 	}
 	stop()
@@ -115,7 +115,7 @@ func TestSTUNListRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	stop2 := runInBackground(l2.Run)
-	if d := waitArmed(t, clk); d != time.Hour || fl2.calls.Load() != 1 {
+	if d := waitArmed(t, clk, time.Hour); d != time.Hour || fl2.calls.Load() != 1 {
 		t.Fatalf("refresh in %v after %d lookups", d, fl2.calls.Load())
 	}
 	stop2()
@@ -159,7 +159,7 @@ func TestServerAddrs(t *testing.T) {
 	fl.set("198.51.100.20", "203.0.113.5")
 	stop := runInBackground(a.Run)
 	defer stop()
-	if d := waitArmed(t, clk); d != 5*time.Minute {
+	if d := waitArmed(t, clk, 5*time.Minute); d != 5*time.Minute {
 		t.Fatalf("refresh in %v", d)
 	}
 	want := []netip.Addr{pub, netip.MustParseAddr("198.51.100.20"), netip.MustParseAddr("203.0.113.5"), netip.MustParseAddr("2001:db8::5")}
@@ -179,7 +179,7 @@ func TestServerAddrs(t *testing.T) {
 	fl.set()
 	ifErr = errors.New("injected interface failure")
 	clk.Advance(5 * time.Minute)
-	waitArmed(t, clk)
+	waitArmed(t, clk, 5*time.Minute)
 	if got := a.Addrs(); !slices.Equal(got, want) {
 		t.Fatalf("after failures %v", got)
 	}

@@ -57,7 +57,7 @@ func (rt *runtime) dispatch(s *udpSock, pkt []byte, from netip.AddrPort, opened 
 	at := rt.clk.Now()
 	pr := fs.prober.Load()
 	if opened == nil {
-		inner, d := peerPayload(pkt, rt.opts.AcceptSTUNEnvelope)
+		inner, d := peerPayload(pkt, rt.opts.Sockets.AcceptSTUNEnvelope)
 		if d != udpwire.OK {
 			if probe.IsSTUN(pkt) {
 				if pr != nil {

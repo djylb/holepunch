@@ -22,7 +22,7 @@ var ErrUnexpectedMessage = errors.New("protocol: unexpected message")
 // material.
 type ValidationError struct {
 	Reason Reason
-	Detail string
+	Detail Detail
 	Msg    string
 }
 
@@ -32,7 +32,7 @@ func (e *ValidationError) Error() string {
 }
 
 func violation(detail, format string, args ...any) error {
-	return &ValidationError{Reason: ReasonProtocolViolation, Detail: detail, Msg: fmt.Sprintf(format, args...)}
+	return &ValidationError{Reason: ReasonProtocolViolation, Detail: Detail(detail), Msg: fmt.Sprintf(format, args...)}
 }
 
 // maxJSONDepth is the deepest object/array nesting a legal message has

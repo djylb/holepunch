@@ -90,7 +90,7 @@ func (n overlayNetwork) InterfaceAddrs() ([]net.Interface, [][]netip.Prefix, err
 
 // TestReportOverlay checks what probe_report says of overlay addresses:
 // included by default, apart from the LAN addresses and never as a
-// sibling socket's address; none with Options.ExcludeOverlay.
+// sibling socket's address; none with SocketOptions.ExcludeOverlay.
 func TestReportOverlay(t *testing.T) {
 	t.Parallel()
 	ts := netip.MustParseAddr("100.101.102.103")
@@ -98,8 +98,8 @@ func TestReportOverlay(t *testing.T) {
 		w := newWorld(t)
 		h := w.host(nil)
 		so := newSoloOn(t, w, h, func(o *Options) {
-			o.Network = overlayNetwork{Host: h, ts4: ts}
-			o.ExcludeOverlay = exclude
+			o.Env.Net = overlayNetwork{Host: h, ts4: ts}
+			o.Sockets.ExcludeOverlay = exclude
 		})
 		so.start(testTimeouts())
 		rep, view := so.report()
@@ -147,7 +147,7 @@ func TestOverlayAdmissionAndKind(t *testing.T) {
 		admit   bool
 	}{{"shared", true, false, true}, {"peer only", false, false, false}, {"excluded here", true, true, false}} {
 		rt := newTestRuntime(t, fakeClock(t), h)
-		rt.opts.ExcludeOverlay = c.exclude
+		rt.opts.Sockets.ExcludeOverlay = c.exclude
 		w := testWorker(t, rt, protocol.ProbeSummary{Peer: view, Pair: protocol.PairFacts{SharedFamilies: []protocol.Family{protocol.FamilyUDP4},
 			SharedOverlay: map[protocol.Family]bool{protocol.FamilyUDP4: c.shared}}})
 		ok, per := w.admit(rt, ovl, protocol.StageDirect)

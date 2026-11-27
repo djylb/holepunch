@@ -13,7 +13,7 @@ import (
 
 	"github.com/djylb/holepunch"
 	"github.com/djylb/holepunch/coord"
-	"github.com/djylb/holepunch/natprobe"
+	"github.com/djylb/holepunch/holepunchtest"
 	"github.com/djylb/holepunch/nattest"
 	"github.com/djylb/holepunch/protocol"
 )
@@ -22,11 +22,8 @@ import (
 // the NAT observer and the coordinator, and two clients behind NATs that
 // punch a direct UDP path and send a datagram over it.
 //
-// A real deployment differs in three places only: the sockets are the
-// operating system's (no Listen and no Network), the control connections
-// are TLS or another authenticated, encrypted stream (no
-// ControlSecurityInsecureForTesting), and the server pairs the two
-// connections by its own matchmaking.
+// Each side gets a dedicated signal. A deployment supplies its authenticated
+// peer IDs and pairing policy when it hands both signals to the host.
 func Example() {
 	n := nattest.NewNetwork(nattest.WithSeed(1))
 	defer func() { _ = n.Close() }()
@@ -36,76 +33,42 @@ func Example() {
 		n.NAT(nattest.SymmetricSeq(1)).Host(),
 	}
 
-	// Server side: natprobe measures the clients' NATs, the coordinator
-	// runs the sessions and tells the clients where natprobe listens.
-	reg := natprobe.NewRegistry(natprobe.RegistryConfig{})
-	probe, err := natprobe.NewServer(natprobe.ServerConfig{
-		Registry: reg,
-		Groups:   []natprobe.ObserverGroup{{Bind: server.Addrs()[0]}},
-		Listen:   server.Listen,
-	})
-	if err != nil {
-		log.Print(err)
-		return
-	}
-	if err := probe.Start(); err != nil {
-		log.Print(err)
-		return
-	}
-	defer func() { _ = probe.Close() }()
-	co, err := coord.New(coord.Config{Registry: reg, DefaultProbe: probe.ProbeSpec()})
-	if err != nil {
-		log.Print(err)
-		return
-	}
-	defer func() { _ = co.Close() }()
-
-	// One session pairs the two clients: each control connection is
-	// attached to it under its role, and each client runs Punch on
-	// its end.
-	sess, err := co.NewSession(coord.SessionOptions{})
-	if err != nil {
-		log.Print(err)
-		return
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	var (
-		wg       sync.WaitGroup
-		ends     [2]net.Conn
-		sessions [2]*holepunch.Session
-		errs     [2]error
-	)
-	defer func() {
-		for _, c := range ends {
-			if c != nil {
-				_ = c.Close()
-			}
-		}
-	}()
+	host, err := coord.NewHost(ctx, coord.HostConfig{Env: holepunch.Env{Net: server}, Policy: holepunchtest.AllowAll()})
+	if err != nil {
+		log.Print(err)
+		return
+	}
+	defer func() { _ = host.Close() }()
+
+	var wg sync.WaitGroup
+	var peers [2]coord.Peer
+	var sessions [2]*holepunch.Session
+	var errs [2]error
 	for i, role := range []protocol.Role{protocol.RoleInitiator, protocol.RoleResponder} {
-		clientEnd, serverEnd := n.Pipe(nattest.PipeConfig{A: hosts[i], B: server})
-		ends[i] = clientEnd
-		err := sess.Attach(role, serverEnd, coord.AttachOptions{Security: protocol.ControlSecurityInsecureForTesting})
-		if err != nil {
-			log.Print(err)
-			return
-		}
+		clientEnd, serverEnd := holepunchtest.SignalPair()
+		peers[i] = coord.Peer{ID: holepunch.PeerID{byte(i + 1)}, Signal: serverEnd}
 		wg.Go(func() {
 			sessions[i], errs[i] = holepunch.Punch(ctx, clientEnd, holepunch.Options{
-				ControlSecurity: protocol.ControlSecurityInsecureForTesting,
-				Network:         hosts[i],
+				Env: holepunch.Env{Net: hosts[i]}, ExpectRole: role,
 			})
 		})
 	}
+	_, pairErr := host.Pair(ctx, peers[0], peers[1], coord.PairOptions{})
 	wg.Wait()
-	if err := errors.Join(errs[:]...); err != nil {
+	defer func() {
+		for _, s := range sessions {
+			if s != nil {
+				_ = s.Close()
+			}
+		}
+	}()
+	if err := errors.Join(pairErr, errs[0], errs[1]); err != nil {
 		log.Print(err)
 		return
 	}
 	initiator, responder := sessions[0], sessions[1]
-	defer func() { _ = initiator.Close() }()
-	defer func() { _ = responder.Close() }()
 	for _, s := range sessions {
 		p := s.Result().Path
 		fmt.Printf("%s: %s path over %s\n", s.Result().Role, p.Kind, p.Family)
@@ -145,12 +108,9 @@ func ExamplePunch() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	// The connection stays the caller's: the library never closes it. Any
-	// application messages before the session (a login, the peer's name) go
-	// here, before Punch.
-	defer func() { _ = conn.Close() }()
-
-	sess, err := holepunch.Punch(ctx, conn, holepunch.Options{})
+	// Finish the application-specific authentication and pairing exchange
+	// before handing the dedicated stream to Punch.
+	sess, err := holepunch.Punch(ctx, holepunch.StreamSignal(conn), holepunch.Options{})
 	if err != nil {
 		var herr *holepunch.Error
 		if !errors.As(err, &herr) {

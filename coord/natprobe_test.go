@@ -211,11 +211,11 @@ func probeNetwork(t *testing.T) (*nattest.Network, *natprobe.Registry, *natprobe
 func TestNatprobeEndToEnd(t *testing.T) {
 	n, reg, srv := probeNetwork(t)
 	tl := &traitsLog{}
-	r := newRig(t, withRegistry(reg), func(c *Config) {
+	r := newRig(t, withRegistry(reg), func(c *engineConfig) {
 		c.TraitsMemory = tl
 		c.DefaultProbe = protocol.ProbeSpec{Observers: srv.Observers(protocol.FamilyUDP4), ExtraReply: true}
 	})
-	p := r.pair(SessionOptions{ClientKeys: [2]string{"vis", "prov"}})
+	p := r.pair(sessionOptions{ClientKeys: [2]string{"vis", "prov"}})
 	if !p.starts[0].Control.Has(protocol.FeatureSandwich) {
 		t.Fatal("sandwich not offered with a registry")
 	}
@@ -314,7 +314,7 @@ func TestNatprobeEndToEnd(t *testing.T) {
 	p.succeed(0, 2)
 	p.succeed(1, 2)
 	res := r.wait(p.s)
-	if res.Outcome != OutcomeSucceeded || res.StrategyKey == "" {
+	if res.Outcome != outcomeSucceeded || res.StrategyKey == "" {
 		t.Fatalf("result %+v", res)
 	}
 	tl.mu.Lock()
@@ -354,7 +354,7 @@ func TestSandwichRegistrationOutlivesReadyWait(t *testing.T) {
 	var reg *natprobe.Registry
 	var regClock *timeshim.Fake
 	const readyDelay = 5700 * time.Millisecond
-	r := newRig(t, func(c *Config) {
+	r := newRig(t, func(c *engineConfig) {
 		regClock = timeshim.NewFake(c.Clock.Now())
 		reg = natprobe.NewRegistry(natprobe.RegistryConfig{Clock: regClock, MaxEntries: 1})
 		c.Registry, c.NoObserver = reg, false
@@ -363,7 +363,7 @@ func TestSandwichRegistrationOutlivesReadyWait(t *testing.T) {
 		// The coordinator's fake clock keeps the round within its probe deadline.
 		c.Planner = roundHookPlanner{beforeRound: sync.OnceFunc(func() { regClock.Advance(readyDelay) })}
 	})
-	s := r.session(SessionOptions{})
+	s := r.session(sessionOptions{})
 	// Registered for bind 15 s + probe 2 s + slack 3 s + 5 s = 25 s.
 	r.clk.Advance(14900 * time.Millisecond)
 	p := &pair{r: r, s: s}
@@ -430,12 +430,12 @@ func TestEarlyVerdictOnMeasuredRandom(t *testing.T) {
 	defer func() { _ = n.Close() }()
 	reg, spec := startNatprobe(t, n)
 	cl := &classifyLog{}
-	r := newRig(t, withRegistry(reg), func(c *Config) {
+	r := newRig(t, withRegistry(reg), func(c *engineConfig) {
 		c.Planner = cl
 		c.TraitsMemory = &traitsLog{}
 		c.DefaultProbe = spec
 	})
-	p := r.pair(SessionOptions{ClientKeys: [2]string{"vis", "prov"}})
+	p := r.pair(sessionOptions{ClientKeys: [2]string{"vis", "prov"}})
 	var reps [2]protocol.ProbeReport
 	for i := range 2 {
 		host := n.NAT(nattest.SymmetricRandom()).Host()
@@ -494,13 +494,13 @@ func TestSeqRndVerdict(t *testing.T) {
 			defer func() { _ = n.Close() }()
 			reg, spec := startNatprobe(t, n)
 			cl := &classifyLog{}
-			r := newRig(t, withRegistry(reg), func(cfg *Config) {
+			r := newRig(t, withRegistry(reg), func(cfg *engineConfig) {
 				cfg.Planner = cl
 				cfg.DefaultProbe = spec
 			})
 			to := protocol.DefaultTimeouts()
 			to.MaxRounds = c.maxRounds
-			p := r.pair(SessionOptions{Timeouts: &to})
+			p := r.pair(sessionOptions{Timeouts: &to})
 			hosts := [2]*nattest.Host{n.NAT(c.seq).Host(), n.NAT(nattest.SymmetricRandom()).Host()}
 			for i := range 2 {
 				rep := newUDPClient(t, hosts[i], p.starts[i]).probeReport(p.starts[i])
@@ -550,8 +550,8 @@ func randomTraits(public netip.AddrPort) protocol.Traits {
 // confident, never reject a session at the summary.
 func TestNoEarlyVerdictWithoutMeasurement(t *testing.T) {
 	cl := &classifyLog{}
-	r := newRig(t, func(c *Config) { c.Planner = cl })
-	p := r.pair(SessionOptions{})
+	r := newRig(t, func(c *engineConfig) { c.Planner = cl })
+	p := r.pair(sessionOptions{})
 	for i := range 2 {
 		p.report(i, fam(i, randomTraits))
 	}
@@ -597,8 +597,8 @@ func TestSTUNConflictsCounted(t *testing.T) {
 	n := nattest.NewNetwork()
 	defer func() { _ = n.Close() }()
 	reg, spec := startNatprobe(t, n)
-	r := newRig(t, withRegistry(reg), func(c *Config) { c.DefaultProbe = spec })
-	p := r.pair(SessionOptions{})
+	r := newRig(t, withRegistry(reg), func(c *engineConfig) { c.DefaultProbe = spec })
+	p := r.pair(sessionOptions{})
 	var reps [2]protocol.ProbeReport
 	for i := range 2 {
 		reps[i] = newUDPClient(t, n.PublicHost(), p.starts[i]).probeReport(p.starts[i])
@@ -630,11 +630,11 @@ func TestTraitsCorrectionSources(t *testing.T) {
 	defer func() { _ = n.Close() }()
 	reg, spec := startNatprobe(t, n)
 	tl := &traitsLog{}
-	r := newRig(t, withRegistry(reg), func(c *Config) {
+	r := newRig(t, withRegistry(reg), func(c *engineConfig) {
 		c.TraitsMemory = tl
 		c.DefaultProbe = spec
 	})
-	p := r.pair(SessionOptions{ClientKeys: [2]string{"vis", "prov"}})
+	p := r.pair(sessionOptions{ClientKeys: [2]string{"vis", "prov"}})
 	for i := range 2 {
 		rep := newUDPClient(t, n.PublicHost(), p.starts[i]).probeReport(p.starts[i])
 		send(t, p.cl[i], &rep)
@@ -644,11 +644,11 @@ func TestTraitsCorrectionSources(t *testing.T) {
 	p.confirm(1, 1)
 	eim := protocol.MapEIM
 	for i, src := range []protocol.TraitsSource{protocol.TraitsSourceSTUN, protocol.TraitsSourceAlt} {
-		res := simclient.Success(p.s.ID(), roleOf(i), p.path(i, 1))
+		res := simclient.Success(p.s.ID(), roleOf(i), scriptedPath(i, 1))
 		res.Traits = []protocol.TraitsUpdate{{Family: protocol.FamilyUDP4, Mapping: &eim, Source: src}}
 		send(t, p.cl[i], res)
 	}
-	if res := r.wait(p.s); res.Outcome != OutcomeSucceeded {
+	if res := r.wait(p.s); res.Outcome != outcomeSucceeded {
 		t.Fatalf("result %+v", res)
 	}
 	tl.mu.Lock()
@@ -668,10 +668,10 @@ func TestTraitsCorrectionSources(t *testing.T) {
 // planner's first endpoint of the responder, with a punch-time sample.
 func TestRemapPushedAfterEcho(t *testing.T) {
 	n, reg, srv := probeNetwork(t)
-	r := newRig(t, withRegistry(reg), func(c *Config) {
+	r := newRig(t, withRegistry(reg), func(c *engineConfig) {
 		c.DefaultProbe = protocol.ProbeSpec{Observers: srv.Observers(protocol.FamilyUDP4), ExtraReply: true}
 	})
-	p := r.pair(SessionOptions{})
+	p := r.pair(sessionOptions{})
 	u4 := protocol.FamilyUDP4
 	var udp [2]*udpClient
 	for i := range 2 {

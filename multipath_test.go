@@ -117,9 +117,9 @@ func TestMultiPathLANAndPublic(t *testing.T) {
 	w := newWorld(t)
 	var tracks [2]*leak.TrackingNetwork
 	pr := runPairHosts(t, w, sameNATHosts(w), sameNATScript(w), func(i int, o *Options) {
-		o.MaxPaths = 2
-		tracks[i] = leak.NewTrackingNetwork(o.Network)
-		o.Network = tracks[i]
+		o.Sockets.MaxPaths = 2
+		tracks[i] = leak.NewTrackingNetwork(o.Env.Net)
+		o.Env.Net = tracks[i]
 	})
 	defer pr.closeAll()
 	wantSuccess(t, pr)
@@ -179,7 +179,7 @@ func TestMultiPathDualStack(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)
 	hosts := [2]*nattest.Host{w.n.PublicHost(), w.n.PublicHost()}
-	pr := runPairHosts(t, w, hosts, dualStackScript(t, w), func(_ int, o *Options) { o.MaxPaths = 3 })
+	pr := runPairHosts(t, w, hosts, dualStackScript(t, w), func(_ int, o *Options) { o.Sockets.MaxPaths = 3 })
 	defer pr.closeAll()
 	wantSuccess(t, pr)
 	wantMirrored(t, pr, 2)
@@ -202,7 +202,7 @@ func TestMaxPathsOne(t *testing.T) {
 	for _, mp := range [][2]int{{0, 0}, {2, 1}, {1, 2}} {
 		w := newWorld(t)
 		ps := sameNATScript(w)
-		pr := runPairHosts(t, w, sameNATHosts(w), ps, func(i int, o *Options) { o.MaxPaths = mp[i] })
+		pr := runPairHosts(t, w, sameNATHosts(w), ps, func(i int, o *Options) { o.Sockets.MaxPaths = mp[i] })
 		wantSuccess(t, pr)
 		wantMirrored(t, pr, 1)
 		for i, r := range pr.res {
@@ -264,16 +264,16 @@ func (c *closeSpy) Close() error {
 	return c.PacketConn.Close()
 }
 
-// Options.MaxPaths outside [0, protocol.MaxPaths] is an argument error.
+// SocketOptions.MaxPaths outside [0, protocol.MaxPaths] is an argument error.
 func TestMaxPathsOption(t *testing.T) {
 	for _, n := range []int{-1, protocol.MaxPaths + 1} {
-		o := Options{ControlSecurity: protocol.ControlSecurityInsecureForTesting, MaxPaths: n}
-		if e := validateOptions(nil, &o); e == nil || e.Detail != "max_paths" {
+		o := Options{Sockets: SocketOptions{MaxPaths: n}}
+		if e := validateOptions(&o); e == nil || e.Detail != "max_paths" {
 			t.Fatalf("MaxPaths %d: %v", n, e)
 		}
 	}
-	o := Options{ControlSecurity: protocol.ControlSecurityInsecureForTesting, MaxPaths: protocol.MaxPaths}
-	if e := validateOptions(nil, &o); e != nil {
+	o := Options{Sockets: SocketOptions{MaxPaths: protocol.MaxPaths}}
+	if e := validateOptions(&o); e != nil {
 		t.Fatal(e)
 	}
 }

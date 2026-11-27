@@ -254,7 +254,7 @@ func slow(s sideTmpl, newPerSec, openPerSec uint16) sideTmpl {
 
 // ladderFor returns the ladder (ids, cheap to expensive) for a pair class.
 // v6_direct reuses the first three easy rounds.
-func ladderFor(pairClass string) []api.VariantID {
+func ladderFor(pairClass protocol.PairClass) []api.VariantID {
 	switch pairClass {
 	case PairEasy:
 		return []api.VariantID{vEasy1, vEasy2, vEasy3, vEasy4, vEasy5}

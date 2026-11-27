@@ -19,12 +19,11 @@ func errClosedForTest() error { return net.ErrClosed }
 // the sockets or the dispatcher needs, as if punch_start had been accepted.
 func newTestRuntime(t testing.TB, clk timeshim.Clock, netw Network) *runtime {
 	t.Helper()
-	return testRuntimeWithOptions(t, Options{Clock: clk, Network: netw})
+	return testRuntimeWithOptions(t, Options{Env: Env{Clock: clk, Net: netw}})
 }
 
 func testRuntimeWithOptions(t testing.TB, opts Options) *runtime {
 	t.Helper()
-	opts.ControlSecurity = protocol.ControlSecurityDeclared
 	rt := newRuntime(context.Background(), opts)
 	st := protocol.PunchStart{
 		SessionID: "unit", Role: protocol.RoleInitiator, Token: protocol.NewToken(),

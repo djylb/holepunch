@@ -9,7 +9,7 @@ import (
 
 // milestones are the progress stages logged at Info; the others are logged
 // at Debug.
-func milestone(stage string) bool {
+func milestone(stage protocol.EventName) bool {
 	switch stage {
 	case stageSummaryReceived, stageGoReceived, stageRoundEnd, stageConfirmed, stageHandoverDone:
 		return true
@@ -17,21 +17,21 @@ func milestone(stage string) bool {
 	return false
 }
 
-// logEnabled reports whether Options.Logger would record level. The
+// logEnabled reports whether Options.Env.Logger would record level. The
 // handler is the caller's code: it runs inside a recover boundary.
 //
 //holepunch:callback
 func (rt *runtime) logEnabled(level slog.Level) (on bool) {
-	if rt.opts.Logger == nil {
+	if rt.opts.Env.Logger == nil {
 		return false
 	}
-	if life.Safe("log", func() { on = rt.opts.Logger.Enabled(rt.callerCtx, level) }) != nil {
+	if life.Safe("log", func() { on = rt.opts.Env.Logger.Enabled(rt.callerCtx, level) }) != nil {
 		rt.cnt.callbackPanics.Add(1)
 	}
 	return on
 }
 
-// log records one message on Options.Logger with the session's id and role
+// log records one message on Options.Env.Logger with the session's id and role
 // once punch_start was read. Nothing it logs carries the token, the route
 // or transport data. The handler runs inline on a library goroutine, inside
 // a recover boundary; a panic in it is counted like a callback's.
@@ -44,7 +44,7 @@ func (rt *runtime) log(level slog.Level, msg string, args ...any) {
 	if sid, _ := rt.ctl.session(); sid != "" {
 		args = append(args, "session_id", sid, "role", string(rt.role))
 	}
-	if life.Safe("log", func() { rt.opts.Logger.Log(rt.callerCtx, level, msg, args...) }) != nil {
+	if life.Safe("log", func() { rt.opts.Env.Logger.Log(rt.callerCtx, level, msg, args...) }) != nil {
 		rt.cnt.callbackPanics.Add(1)
 	}
 }
@@ -53,7 +53,7 @@ func (rt *runtime) log(level slog.Level, msg string, args ...any) {
 // Debug.
 //
 //holepunch:callback
-func (rt *runtime) logPhase(from, to Phase, event string) {
+func (rt *runtime) logPhase(from, to Phase, event protocol.EventName) {
 	rt.log(slog.LevelDebug, "holepunch: phase", "from", string(from), "to", string(to), "event", event)
 }
 

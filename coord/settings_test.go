@@ -7,11 +7,11 @@ import (
 )
 
 // The memory bounds, the write deadlines, bursts and the session deadlines
-// cannot be lifted: a negative value fails New. Negative counts and rates
+// cannot be lifted: a negative value fails newEngine. Negative counts and rates
 // remove their limit, and negative ConfirmLinger and ResultGrace end the
 // session early.
 func TestNegativeSettings(t *testing.T) {
-	bad := map[string]Config{
+	bad := map[string]engineConfig{
 		"MaxSessions":       {Limits: Limits{MaxSessions: -1}},
 		"MaxKeys":           {Limits: Limits{MaxKeys: -1}},
 		"ObserverQueue":     {Limits: Limits{ObserverQueue: -1}},
@@ -31,7 +31,7 @@ func TestNegativeSettings(t *testing.T) {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
-	ok := Config{NoObserver: true,
+	ok := engineConfig{NoObserver: true,
 		Limits: Limits{MaxPending: -1, NewSessions: Rate{PerSec: -1}, MaxPerInitiatorKey: -1, PacketsPerMinute: [2]int{-1, -1}},
 		TTL:    TTLConfig{ConfirmLinger: -1, ResultGrace: -1, BindTimeout: time.Hour}}
 	s, err := newSettings(ok)

@@ -39,14 +39,12 @@ type link struct {
 
 	// Guarded by the session mutex.
 	dead      bool // failed or closed: nothing more is sent or handled
-	insecure  bool
 	frames    bucket
 	assistIn  bucket
 	relayTo   bucket // peer_seen forwarded to this link
 	progress  int
 	ping      pingState
 	attachAt  time.Duration
-	probe     *protocol.ProbeSpec // AttachOptions.Probe, normalized
 	readyFams []protocol.Family
 }
 
@@ -106,8 +104,9 @@ const (
 
 // linkLoss is why a link stopped: the end's code and detail, and the kind.
 type linkLoss struct {
+	panic  *life.PanicError
 	code   protocol.Reason
-	detail string
+	detail protocol.Detail
 	kind   lossKind
 }
 
@@ -119,7 +118,7 @@ var lossStalled = linkLoss{code: protocol.ReasonPeerOffline, detail: detailStall
 // session's own) to a linkLoss.
 func classifyLoss(err error) linkLoss {
 	if pe, ok := errors.AsType[*life.PanicError](err); ok {
-		return linkLoss{code: protocol.ReasonInternal, detail: panicDetail(pe), kind: lossInternal}
+		return linkLoss{code: protocol.ReasonInternal, detail: panicDetail(pe), kind: lossInternal, panic: pe}
 	}
 	if r, d, ok := msgframe.Reason(err); ok {
 		return linkLoss{code: r, detail: d, kind: lossProtocol}
@@ -134,7 +133,7 @@ func classifyLoss(err error) linkLoss {
 // which may be an error of the caller's connection: its methods are user
 // code, so it is examined outside the session mutex and in a recover
 // boundary. An error that panics there is a plain link failure.
-func (s *Session) classifyLink(err error) linkLoss {
+func (s *session) classifyLink(err error) linkLoss {
 	var loss linkLoss
 	if !s.callout("coord.link_error", "", func() { loss = classifyLoss(err) }) {
 		return linkLoss{code: protocol.ReasonPeerOffline, kind: lossLink}
@@ -146,7 +145,7 @@ func (s *Session) classifyLink(err error) linkLoss {
 // full; any other send error means the write side stopped, which the link's
 // Done reports. The error may be the write error of the caller's connection,
 // so this runs outside the session mutex and in a recover boundary.
-func (s *Session) queueFull(err error) bool {
+func (s *session) queueFull(err error) bool {
 	full := false
 	s.callout("coord.send_error", "", func() { full = errors.Is(err, controlwire.ErrQueueFull) })
 	return full

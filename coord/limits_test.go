@@ -12,13 +12,13 @@ import (
 	"github.com/djylb/holepunch/protocol"
 )
 
-// busy creates sessions until NewSession refuses one, and returns the
+// busy creates sessions until createSession refuses one, and returns the
 // sessions it created and the refusal.
-func busy(t *testing.T, r *rig, opts SessionOptions, limit int) ([]*Session, error) {
+func busy(t *testing.T, r *rig, opts sessionOptions, limit int) ([]*session, error) {
 	t.Helper()
-	var made []*Session
+	var made []*session
 	for range limit {
-		s, err := r.c.NewSession(opts)
+		s, err := r.c.createSession(opts)
 		if err != nil {
 			return made, err
 		}
@@ -33,26 +33,26 @@ func TestSessionLimits(t *testing.T) {
 	cases := []struct {
 		name string
 		lim  Limits
-		opts SessionOptions
+		opts sessionOptions
 		want int
 		dim  string
 	}{
-		{"sessions", Limits{MaxSessions: 3, MaxPending: -1}, SessionOptions{}, 3, "sessions"},
-		{"pending", Limits{MaxPending: 2}, SessionOptions{}, 2, "pending"},
-		{"rate", Limits{NewSessions: Rate{PerSec: 1, Burst: 4}}, SessionOptions{}, 4, "rate"},
-		{"initiator rate", Limits{InitiatorKeyRate: Rate{PerSec: 1, Burst: 2}}, SessionOptions{ClientKeys: [2]string{"v", ""}}, 2, "initiator_key_rate"},
-		{"initiator key", Limits{MaxPerInitiatorKey: 3, InitiatorKeyRate: Rate{PerSec: -1}}, SessionOptions{ClientKeys: [2]string{"v", ""}}, 3, "initiator_key"},
-		{"responder key", Limits{MaxPerResponderKey: 2}, SessionOptions{ClientKeys: [2]string{"", "p"}}, 2, "responder_key"},
+		{"sessions", Limits{MaxSessions: 3, MaxPending: -1}, sessionOptions{}, 3, "sessions"},
+		{"pending", Limits{MaxPending: 2}, sessionOptions{}, 2, "pending"},
+		{"rate", Limits{NewSessions: Rate{PerSec: 1, Burst: 4}}, sessionOptions{}, 4, "rate"},
+		{"initiator rate", Limits{InitiatorKeyRate: Rate{PerSec: 1, Burst: 2}}, sessionOptions{ClientKeys: [2]string{"v", ""}}, 2, "initiator_key_rate"},
+		{"initiator key", Limits{MaxPerInitiatorKey: 3, InitiatorKeyRate: Rate{PerSec: -1}}, sessionOptions{ClientKeys: [2]string{"v", ""}}, 3, "initiator_key"},
+		{"responder key", Limits{MaxPerResponderKey: 2}, sessionOptions{ClientKeys: [2]string{"", "p"}}, 2, "responder_key"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			r := newRig(t, func(cfg *Config) { cfg.Limits = c.lim })
+			r := newRig(t, func(cfg *engineConfig) { cfg.Limits = c.lim })
 			made, err := busy(t, r, c.opts, 50)
-			if !errors.Is(err, ErrBusy) || reasonOf(err) != protocol.ReasonServerBusy || len(made) != c.want {
+			if !errors.Is(err, errBusy) || reasonOf(err) != protocol.ReasonServerBusy || len(made) != c.want {
 				t.Fatalf("made %d, err %v", len(made), err)
 			}
-			evs := r.waitEvents(EvRateLimited, 1)
-			if len(evs) != 1 || evs[0].Data.(RateLimitedData).Dimension != c.dim {
+			evs := r.waitEvents(evRateLimited, 1)
+			if len(evs) != 1 || evs[0].Data.(rateLimitedData).Dimension != c.dim {
 				t.Fatalf("events %+v", evs)
 			}
 			if r.c.Stats().RateLimited != 1 {
@@ -62,7 +62,7 @@ func TestSessionLimits(t *testing.T) {
 			made[0].Abort(protocol.ReasonCanceled, "")
 			r.wait(made[0])
 			if c.dim != "rate" && c.dim != "initiator_key_rate" {
-				if _, err := r.c.NewSession(c.opts); err != nil {
+				if _, err := r.c.createSession(c.opts); err != nil {
 					t.Fatalf("after release: %v", err)
 				}
 			}
@@ -73,12 +73,12 @@ func TestSessionLimits(t *testing.T) {
 // TestPendingLeavesOnSecondAttach: a session leaves the created/binding
 // count when both sides attached.
 func TestPendingLeavesOnSecondAttach(t *testing.T) {
-	r := newRig(t, func(c *Config) { c.Limits.MaxPending = 1 })
-	p := r.pair(SessionOptions{})
-	if _, err := r.c.NewSession(SessionOptions{}); err != nil {
+	r := newRig(t, func(c *engineConfig) { c.Limits.MaxPending = 1 })
+	p := r.pair(sessionOptions{})
+	if _, err := r.c.createSession(sessionOptions{}); err != nil {
 		t.Fatalf("pending slot not released: %v", err)
 	}
-	if _, err := r.c.NewSession(SessionOptions{}); !errors.Is(err, ErrBusy) {
+	if _, err := r.c.createSession(sessionOptions{}); !errors.Is(err, errBusy) {
 		t.Fatalf("second pending: %v", err)
 	}
 	p.s.Abort(protocol.ReasonCanceled, "")
@@ -97,7 +97,7 @@ func TestRefusalTakesNoRate(t *testing.T) {
 		t.Fatal(err)
 	}
 	for range 5 {
-		if _, dim, err := l.reserve(now, keys); !errors.Is(err, ErrBusy) || dim != "sessions" {
+		if _, dim, err := l.reserve(now, keys); !errors.Is(err, errBusy) || dim != "sessions" {
 			t.Fatalf("over the session limit: %q %v", dim, err)
 		}
 	}
@@ -110,8 +110,8 @@ func TestRefusalTakesNoRate(t *testing.T) {
 // TestPacketQuota: grants are charged to the client keys; a key without
 // quota left ends the punch with packet_budget_exceeded.
 func TestPacketQuota(t *testing.T) {
-	r := newRig(t, func(c *Config) { c.Limits.PacketsPerMinute = [2]int{64, -1} }) // under 60 left after any grant
-	p := r.pair(SessionOptions{ClientKeys: [2]string{"vis", "prov"}})
+	r := newRig(t, func(c *engineConfig) { c.Limits.PacketsPerMinute = [2]int{64, -1} }) // under 60 left after any grant
+	p := r.pair(sessionOptions{ClientKeys: [2]string{"vis", "prov"}})
 	p.punching()
 	if left := r.c.limiter.packetsLeft(r.clk.Now(), keyInitiator, "vis"); left != 64-grantOf(p) {
 		t.Fatalf("quota left %d after granting %d", left, grantOf(p))
@@ -129,7 +129,7 @@ func TestPacketQuota(t *testing.T) {
 // buckets, then dropped; ActiveByKey counts entries in use.
 func TestKeyTableSweep(t *testing.T) {
 	r := newRig(t)
-	s := r.session(SessionOptions{ClientKeys: [2]string{"a", "b"}})
+	s := r.session(sessionOptions{ClientKeys: [2]string{"a", "b"}})
 	if r.c.Stats().ActiveByKey != 2 {
 		t.Fatalf("active keys %d", r.c.Stats().ActiveByKey)
 	}
@@ -298,27 +298,27 @@ func TestKeyTableEviction(t *testing.T) {
 // a new key is refused with ErrBusy (dimension keys) and counted; one with a
 // held key still gets in, and so does a new key once a session ends.
 func TestKeyTableFull(t *testing.T) {
-	r := newRig(t, func(c *Config) { c.Limits.MaxKeys = 3; c.Limits.MaxPerInitiatorKey = -1 })
-	var live []*Session
+	r := newRig(t, func(c *engineConfig) { c.Limits.MaxKeys = 3; c.Limits.MaxPerInitiatorKey = -1 })
+	var live []*session
 	for _, keys := range [][2]string{{"a", "b"}, {"c", ""}} {
-		live = append(live, r.session(SessionOptions{ClientKeys: keys}))
+		live = append(live, r.session(sessionOptions{ClientKeys: keys}))
 	}
-	_, err := r.c.NewSession(SessionOptions{ClientKeys: [2]string{"x", ""}})
-	if !errors.Is(err, ErrBusy) || reasonOf(err) != protocol.ReasonServerBusy {
+	_, err := r.c.createSession(sessionOptions{ClientKeys: [2]string{"x", ""}})
+	if !errors.Is(err, errBusy) || reasonOf(err) != protocol.ReasonServerBusy {
 		t.Fatalf("new key in a full table: %v", err)
 	}
 	st := r.c.Stats()
 	if st.KeyTableFull != 1 || st.RateLimited != 1 || st.KeyEntries != 3 || st.ActiveByKey != 3 {
 		t.Fatalf("stats %+v", st)
 	}
-	ev := r.waitEvents(EvRateLimited, 1)
-	if d := ev[0].Data.(RateLimitedData); d.Dimension != "keys" {
+	ev := r.waitEvents(evRateLimited, 1)
+	if d := ev[0].Data.(rateLimitedData); d.Dimension != "keys" {
 		t.Fatalf("event %+v", d)
 	}
-	live = append(live, r.session(SessionOptions{ClientKeys: [2]string{"a", ""}}))
+	live = append(live, r.session(sessionOptions{ClientKeys: [2]string{"a", ""}}))
 	live[1].Abort(protocol.ReasonCanceled, "")
 	r.wait(live[1])
-	live = append(live, r.session(SessionOptions{ClientKeys: [2]string{"x", ""}}))
+	live = append(live, r.session(sessionOptions{ClientKeys: [2]string{"x", ""}}))
 	if st := r.c.Stats(); st.KeysEvicted != 1 || st.KeyEntries != 3 {
 		t.Fatalf("stats %+v", st)
 	}
@@ -340,7 +340,7 @@ func TestCandidateTimeoutBackoff(t *testing.T) {
 			t.Errorf("streak %d: %v", c.streak, got)
 		}
 	}
-	for code, want := range map[protocol.Reason]RetryAdvice{
+	for code, want := range map[protocol.Reason]retryAdvice{
 		protocol.ReasonPeerOffline:          {Retryable: true, After: retryDisconnect},
 		protocol.ReasonLocalPortBindFailed:  {Retryable: true, After: 5 * time.Second},
 		protocol.ReasonOneWayUDPOnly:        {Retryable: true, After: 15 * time.Second},
@@ -369,21 +369,21 @@ func TestCandidateTimeoutBackoff(t *testing.T) {
 }
 
 func TestOutcomeOf(t *testing.T) {
-	for code, want := range map[protocol.Reason]Outcome{
-		"":                                 OutcomeSucceeded,
-		protocol.ReasonCandidateTimeout:    OutcomeFailed,
-		protocol.ReasonNotSynchronized:     OutcomeFailed,
-		protocol.ReasonTransportMismatch:   OutcomeFailed,
-		protocol.ReasonControlInterrupted:  OutcomeAborted,
-		protocol.ReasonServerBusy:          OutcomeAborted,
-		protocol.ReasonInternal:            OutcomeAborted,
-		protocol.ReasonHardSymmetricRandom: OutcomeFailed,
+	for code, want := range map[protocol.Reason]outcome{
+		"":                                 outcomeSucceeded,
+		protocol.ReasonCandidateTimeout:    outcomeFailed,
+		protocol.ReasonNotSynchronized:     outcomeFailed,
+		protocol.ReasonTransportMismatch:   outcomeFailed,
+		protocol.ReasonControlInterrupted:  outcomeAborted,
+		protocol.ReasonServerBusy:          outcomeAborted,
+		protocol.ReasonInternal:            outcomeAborted,
+		protocol.ReasonHardSymmetricRandom: outcomeFailed,
 	} {
 		if got := outcomeOf(code); got != want {
 			t.Errorf("%q: %v", code, got)
 		}
 	}
-	for _, o := range []Outcome{OutcomeSucceeded, OutcomeFailed, OutcomeAborted, 0} {
+	for _, o := range []outcome{outcomeSucceeded, outcomeFailed, outcomeAborted, 0} {
 		if o.String() == "" {
 			t.Error("empty name")
 		}

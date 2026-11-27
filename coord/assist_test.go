@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/djylb/holepunch"
 	"github.com/djylb/holepunch/coord/internal/simclient"
 	"github.com/djylb/holepunch/internal/controlwire"
 	"github.com/djylb/holepunch/internal/nat"
@@ -26,7 +27,7 @@ func peerSeen(p *pair, i int, round uint8, remote netip.AddrPort) *protocol.Assi
 // is forwarded once confirming.
 func TestAssistRewrite(t *testing.T) {
 	r := newRig(t)
-	p := r.pair(SessionOptions{})
+	p := r.pair(sessionOptions{})
 	p.punching()
 	a := peerSeen(p, 0, 1, pubR)
 	a.Targets = []netip.AddrPort{mustAP("8.8.8.8:53")}
@@ -54,11 +55,11 @@ func TestAssistRewrite(t *testing.T) {
 	}
 	send(t, p.cl[0], peerSeen(p, 0, 3, pubR)) // a future round
 	// The links are read apart: the confirmation must not overtake them.
-	p.waitCounters(func(c Counters) bool { return c.AssistRejected == 3 })
+	p.waitCounters(func(c sessionCounters) bool { return c.AssistRejected == 3 })
 	p.confirm(1, 1)
-	p.state(StateConfirming)
+	p.state(stateConfirming)
 	send(t, p.cl[0], peerSeen(p, 0, 1, pubR))
-	p.waitCounters(func(c Counters) bool { return c.AssistDropped == 1 })
+	p.waitCounters(func(c sessionCounters) bool { return c.AssistDropped == 1 })
 	p.confirm(0, 1)
 	p.succeed(0, 1)
 	p.succeed(1, 1)
@@ -72,8 +73,8 @@ func TestAssistRewrite(t *testing.T) {
 // dropped and counted, never fatal.
 func TestAssistLimits(t *testing.T) {
 	t.Run("per round", func(t *testing.T) {
-		r := newRig(t, func(c *Config) { c.Limits.AssistPerRound = 2 })
-		p := r.pair(SessionOptions{})
+		r := newRig(t, func(c *engineConfig) { c.Limits.AssistPerRound = 2 })
+		p := r.pair(sessionOptions{})
 		p.punching()
 		for range 4 {
 			send(t, p.cl[0], peerSeen(p, 0, 1, pubR))
@@ -81,23 +82,23 @@ func TestAssistLimits(t *testing.T) {
 		for range 2 {
 			expect[protocol.Assist](t, p.cl[1])
 		}
-		p.waitCounters(func(c Counters) bool { return c.AssistDropped == 2 })
+		p.waitCounters(func(c sessionCounters) bool { return c.AssistDropped == 2 })
 		p.s.Abort(protocol.ReasonCanceled, "")
 		if res := r.wait(p.s); res.Counters.AssistForwarded != 2 || res.Counters.AssistDropped != 2 {
 			t.Fatalf("counters %+v", res.Counters)
 		}
 	})
 	t.Run("rates", func(t *testing.T) {
-		r := newRig(t, func(c *Config) {
+		r := newRig(t, func(c *engineConfig) {
 			c.Limits.AssistIn = Rate{PerSec: 1, Burst: 3}
 			c.Limits.AssistRelay = Rate{PerSec: 1, Burst: 2}
 		})
-		p := r.pair(SessionOptions{})
+		p := r.pair(sessionOptions{})
 		p.punching()
 		for range 5 {
 			send(t, p.cl[0], peerSeen(p, 0, 1, pubR))
 		}
-		p.waitCounters(func(c Counters) bool { return c.AssistForwarded+c.AssistDropped == 5 })
+		p.waitCounters(func(c sessionCounters) bool { return c.AssistForwarded+c.AssistDropped == 5 })
 		p.s.Abort(protocol.ReasonCanceled, "")
 		if res := r.wait(p.s); res.Counters.AssistForwarded != 2 || res.Counters.AssistDropped != 3 {
 			t.Fatalf("counters %+v", res.Counters)
@@ -105,7 +106,7 @@ func TestAssistLimits(t *testing.T) {
 	})
 	t.Run("peer gone", func(t *testing.T) {
 		r := newRig(t)
-		p := r.pair(SessionOptions{})
+		p := r.pair(sessionOptions{})
 		p.punching()
 		_ = p.cl[1].Close()
 		testkit.WaitFor(t, "gone", func() bool {
@@ -114,7 +115,7 @@ func TestAssistLimits(t *testing.T) {
 			return p.s.st.gone[1]
 		})
 		send(t, p.cl[0], peerSeen(p, 0, 1, pubR))
-		p.waitCounters(func(c Counters) bool { return c.AssistDropped == 1 })
+		p.waitCounters(func(c sessionCounters) bool { return c.AssistDropped == 1 })
 		p.s.Abort(protocol.ReasonCanceled, "")
 		if res := r.wait(p.s); res.Counters.AssistDropped != 1 {
 			t.Fatalf("counters %+v", res.Counters)
@@ -122,7 +123,7 @@ func TestAssistLimits(t *testing.T) {
 	})
 	t.Run("evidence", func(t *testing.T) {
 		r := newRig(t)
-		p := r.pair(SessionOptions{})
+		p := r.pair(sessionOptions{})
 		p.punching()
 		send(t, p.cl[1], peerSeen(p, 1, 1, pubI))
 		expect[protocol.Assist](t, p.cl[0])
@@ -140,13 +141,13 @@ func TestAssistLimits(t *testing.T) {
 // TestInject: injected targets pass admission and the per-round limit and
 // go out as peer_targets{source: inject}; only while punching.
 func TestInject(t *testing.T) {
-	r := newRig(t, func(c *Config) { c.Limits.TargetsPerRound = 1 })
-	p := r.pair(SessionOptions{})
+	r := newRig(t, func(c *engineConfig) { c.Limits.TargetsPerRound = 1 })
+	p := r.pair(sessionOptions{})
 	a := protocol.Assist{Family: protocol.FamilyUDP4, Targets: []netip.AddrPort{netip.AddrPortFrom(pubR.Addr(), 7000)}}
 	if err := p.s.Inject(protocol.RoleInitiator, a); !invalidArgument(err) {
 		t.Fatalf("before punching: %v", err)
 	}
-	if err := p.s.Inject("x", a); !errors.Is(err, ErrInvalidRole) {
+	if err := p.s.Inject("x", a); !errors.Is(err, errInvalidRole) {
 		t.Fatalf("bad role: %v", err)
 	}
 	p.punching()
@@ -163,7 +164,7 @@ func TestInject(t *testing.T) {
 	granted := p.s.st.audit.granted[0]
 	p.s.st.audit.granted[0] = int(p.s.budget.MaxPackets)
 	p.s.mu.Unlock()
-	if err := p.s.Inject(protocol.RoleInitiator, a); !errors.Is(err, ErrBusy) || !strings.Contains(err.Error(), "packets") {
+	if err := p.s.Inject(protocol.RoleInitiator, a); !errors.Is(err, errBusy) || !strings.Contains(err.Error(), "packets") {
 		t.Fatalf("without budget: %v", err)
 	}
 	p.s.mu.Lock()
@@ -177,15 +178,15 @@ func TestInject(t *testing.T) {
 		len(got.Targets) != 1 || got.Round != 1 {
 		t.Fatalf("peer_targets %+v", got)
 	}
-	if err := p.s.Inject(protocol.RoleInitiator, a); !errors.Is(err, ErrBusy) {
+	if err := p.s.Inject(protocol.RoleInitiator, a); !errors.Is(err, errBusy) {
 		t.Fatalf("over the round limit: %v", err)
 	}
 	p.s.Abort(protocol.ReasonCanceled, "")
 	res := r.wait(p.s)
-	if err := p.s.Inject(protocol.RoleInitiator, a); !errors.Is(err, ErrSessionDone) {
+	if err := p.s.Inject(protocol.RoleInitiator, a); !errors.Is(err, errSessionDone) {
 		t.Fatalf("after the end: %v", err)
 	}
-	if res.Counters.PeerTargets != 1 || len(r.waitEvents(EvPeerTargets, 1)) != 1 {
+	if res.Counters.PeerTargets != 1 || len(r.waitEvents(evPeerTargets, 1)) != 1 {
 		t.Fatalf("counters %+v", res.Counters)
 	}
 }
@@ -195,7 +196,7 @@ func TestInject(t *testing.T) {
 // caller's invalid argument, not a busy link.
 func TestInjectBounds(t *testing.T) {
 	r := newRig(t)
-	p := r.pair(SessionOptions{})
+	p := r.pair(sessionOptions{})
 	p.punching()
 	p.s.mu.Lock()
 	verifyResponder(&p.s.st.adm)
@@ -240,7 +241,7 @@ func TestSandwichWindow(t *testing.T) {
 // sandwich and a full mailbox are dropped without blocking the sink.
 func TestSandwichEvents(t *testing.T) {
 	r := newRig(t)
-	p := r.pair(SessionOptions{})
+	p := r.pair(sessionOptions{})
 	p.punching()
 	p.s.mu.Lock()
 	p.s.st.rounds.cur.sandwich[1][0] = true // the responder runs the sandwich probe in IPv4
@@ -273,7 +274,7 @@ func TestSandwichEvents(t *testing.T) {
 // — an IPv6 probe never completes an IPv4 half.
 func TestSandwichPerFamily(t *testing.T) {
 	r := newRig(t)
-	p := r.pair(SessionOptions{})
+	p := r.pair(sessionOptions{})
 	p.punching()
 	p.s.mu.Lock()
 	p.s.st.rounds.cur.sandwich[1] = [2]bool{true, true}
@@ -348,7 +349,7 @@ func TestLatePortMapOnce(t *testing.T) {
 // between them: no window is pushed and the half stays open for the round.
 func TestSandwichAdjacent(t *testing.T) {
 	r := newRig(t)
-	p := r.pair(SessionOptions{})
+	p := r.pair(sessionOptions{})
 	p.punching()
 	p.s.mu.Lock()
 	p.s.st.rounds.cur.sandwich[1][0] = true
@@ -439,22 +440,22 @@ func verifyResponder(ad *admission) {
 }
 
 func TestFailedAssistPreservesDestinationQuota(t *testing.T) {
-	r := newRig(t, func(c *Config) { c.Limits.DestinationPacketsPerMinute = protocol.PushPackets })
+	r := newRig(t, func(c *engineConfig) { c.Limits.DestinationPacketsPerMinute = protocol.PushPackets })
 	left, right := net.Pipe()
 	defer func() { _ = right.Close() }()
-	conn, err := controlwire.NewConn(left, controlwire.ConnOptions{Side: controlwire.SideServer})
+	conn, err := controlwire.NewConn(holepunch.StreamSignal(left), controlwire.ConnOptions{Side: controlwire.SideServer})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err = conn.Close(); err != nil {
 		t.Fatal(err)
 	}
-	s := r.session(SessionOptions{})
+	s := r.session(sessionOptions{})
 	a := protocol.Assist{Family: protocol.FamilyUDP4, Source: protocol.TargetsInject, Targets: []netip.AddrPort{pubR}}
 	// Simulate a link whose writer has stopped before the session sees its loss.
 	s.mu.Lock()
 	old := s.st.state
-	s.st.state = StatePunching
+	s.st.state = statePunching
 	s.st.rounds.round = 1
 	s.st.links[0] = &link{conn: conn}
 	s.st.adm.verified[1] = map[protocol.Family][]netip.Addr{protocol.FamilyUDP4: {pubR.Addr()}}
@@ -462,10 +463,10 @@ func TestFailedAssistPreservesDestinationQuota(t *testing.T) {
 	s.st.links[0] = nil
 	s.st.state = old
 	s.mu.Unlock()
-	if !errors.Is(err, ErrBusy) || !strings.Contains(err.Error(), "link") {
+	if !errors.Is(err, errBusy) || !strings.Contains(err.Error(), "link") {
 		t.Fatalf("assist error %v", err)
 	}
-	other := r.session(SessionOptions{})
+	other := r.session(sessionOptions{})
 	if !other.c.limiter.grantDestinations(r.clk.Now(), map[netip.Addr]struct{}{pubR.Addr(): {}}, protocol.PushPackets) {
 		t.Fatal("failed enqueue consumed the next session's grant")
 	}

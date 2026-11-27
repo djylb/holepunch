@@ -24,7 +24,7 @@ func Attribute(ev api.Evidence) protocol.Reason {
 // AttributeDetail returns the Reason and the detail string (the one-way
 // direction, icmp_unreachable, ...). Evidence is indexed by role
 // (0 = initiator, 1 = responder).
-func AttributeDetail(ev api.Evidence) (protocol.Reason, string) {
+func AttributeDetail(ev api.Evidence) (protocol.Reason, protocol.Detail) {
 	// Both sides report a blocked UDP path (local write failures).
 	if ev.Fatal[0] == protocol.ReasonUDPBlocked && ev.Fatal[1] == protocol.ReasonUDPBlocked {
 		return protocol.ReasonUDPBlocked, ""

@@ -91,7 +91,7 @@ func TestClassifyLoss(t *testing.T) {
 	cases := []struct {
 		err    error
 		code   protocol.Reason
-		detail string
+		detail protocol.Detail
 		kind   lossKind
 	}{
 		{pe, protocol.ReasonInternal, "panic:x: boom", lossInternal},
@@ -100,7 +100,8 @@ func TestClassifyLoss(t *testing.T) {
 		{io.EOF, protocol.ReasonPeerOffline, "", lossLink},
 	}
 	for _, c := range cases {
-		if got := classifyLoss(c.err); got != (linkLoss{code: c.code, detail: c.detail, kind: c.kind}) {
+		panicCause, _ := errors.AsType[*life.PanicError](c.err)
+		if got := classifyLoss(c.err); got != (linkLoss{code: c.code, detail: c.detail, kind: c.kind, panic: panicCause}) {
 			t.Errorf("%v: %+v", c.err, got)
 		}
 	}
@@ -113,9 +114,9 @@ func TestClassifyLoss(t *testing.T) {
 // defect of its own and ends the session with internal.
 func TestEncodeFailureIsInternal(t *testing.T) {
 	r := newRig(t)
-	p := r.pair(SessionOptions{})
+	p := r.pair(sessionOptions{})
 	p.s.mu.Lock()
-	fx := p.s.sendMarkedLocked(0, protocol.Ping{Seq: 0}, &p.s.st.links[0].markPing[0], nil)
+	fx := p.s.sendMarkedLocked(0, protocol.Ping{Seq: 0}, &p.s.st.links[0].markPing[0], nil, time.Time{})
 	p.s.mu.Unlock()
 	if fx.term == nil || fx.term.code != protocol.ReasonInternal {
 		t.Fatalf("effects %+v", fx)
@@ -128,28 +129,28 @@ func TestEncodeFailureIsInternal(t *testing.T) {
 // the session with internal and an event carrying the stack.
 func TestSessionGoroutinePanic(t *testing.T) {
 	r := newRig(t)
-	s := r.session(SessionOptions{})
+	s := r.session(sessionOptions{})
 	if _, ok := s.Result(); ok {
 		t.Fatal("result before the end")
 	}
 	s.group.Go("coord.test", func(context.Context) { panic("boom") })
 	res := r.wait(s)
-	if res.Reason != protocol.ReasonInternal || !strings.HasPrefix(res.Detail, "panic:coord.test") {
+	if res.Reason != protocol.ReasonInternal || !strings.HasPrefix(string(res.Detail), "panic:coord.test") {
 		t.Fatalf("result %+v", res)
 	}
-	evs := r.waitEvents(EvInternalError, 1)
-	if info, ok := evs[0].Data.(PanicInfo); !ok || len(info.Stack) == 0 {
+	evs := r.waitEvents(evInternalError, 1)
+	if info, ok := evs[0].Data.(panicInfo); !ok || len(info.Stack) == 0 {
 		t.Fatalf("event %+v", evs[0])
 	}
 }
 
 func TestEventKindNames(t *testing.T) {
-	for k := EvCreated; k <= EvClosed; k++ {
+	for k := evCreated; k <= evClosed; k++ {
 		if k.String() == "unknown" {
 			t.Fatalf("%d unnamed", k)
 		}
 	}
-	if EventKind(0).String() != "unknown" || EventKind(99).String() != "unknown" {
+	if eventKind(0).String() != "unknown" || eventKind(99).String() != "unknown" {
 		t.Fatal("unknown kinds")
 	}
 }
@@ -203,11 +204,11 @@ func TestPickTransport(t *testing.T) {
 func TestStatsHistograms(t *testing.T) {
 	var c counters
 	created := time.Unix(100, 0)
-	c.record(&Result{Outcome: OutcomeSucceeded, RTT: [2]time.Duration{30 * time.Millisecond, 2 * time.Second},
-		Winner: &WinnerInfo{Round: 2}, MemoryHit: true, Confirmed: [2]bool{true, false},
-		Timing: Timing{Created: created, FirstConfirm: created.Add(1500 * time.Millisecond)},
-		Rounds: []RoundRecord{{Class: plan.RoundNoContact}, {Class: plan.RoundConfirmed}}})
-	c.record(&Result{Outcome: OutcomeFailed, Reason: protocol.ReasonCandidateTimeout})
+	c.record(&sessionResult{Outcome: outcomeSucceeded, RTT: [2]time.Duration{30 * time.Millisecond, 2 * time.Second},
+		Winner: &winnerInfo{Round: 2}, MemoryHit: true, Confirmed: [2]bool{true, false},
+		Timing: timing{Created: created, FirstConfirm: created.Add(1500 * time.Millisecond)},
+		Rounds: []roundRecord{{Class: plan.RoundNoContact}, {Class: plan.RoundConfirmed}}})
+	c.record(&sessionResult{Outcome: outcomeFailed, Reason: protocol.ReasonCandidateTimeout})
 	s := c.snapshot()
 	if s.SessionsTotal != 2 || s.ByOutcome != [3]int64{1, 1, 0} || s.ByReason[protocol.ReasonCandidateTimeout] != 1 ||
 		s.HalfConfirmed != 1 || s.ConfirmAtRound[2] != 1 || s.ConfirmAtRound[0] != 1 || s.RTTHistogramMs[1] != 1 ||

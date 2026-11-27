@@ -1,0 +1,568 @@
+package coord
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"net"
+	"net/netip"
+	"reflect"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/djylb/holepunch"
+	"github.com/djylb/holepunch/coord/internal/simclient"
+	"github.com/djylb/holepunch/holepunchtest"
+	"github.com/djylb/holepunch/natprobe"
+	"github.com/djylb/holepunch/nattest"
+	"github.com/djylb/holepunch/protocol"
+	"github.com/djylb/timeshim"
+)
+
+// Wire operations are observable even if the caller has already closed the
+// other end. A rejected admission must disclose neither a frame nor a key.
+type recordedSignal struct {
+	holepunch.Signal
+	writes atomic.Int32
+	reads  atomic.Int32
+	closes atomic.Int32
+}
+
+func (s *recordedSignal) Send(ctx context.Context, b []byte) error {
+	s.writes.Add(1)
+	return s.Signal.Send(ctx, b)
+}
+
+func (s *recordedSignal) Recv(ctx context.Context) ([]byte, error) {
+	s.reads.Add(1)
+	return s.Signal.Recv(ctx)
+}
+
+func (s *recordedSignal) Close() error {
+	s.closes.Add(1)
+	return s.Signal.Close()
+}
+
+func peerSignals(t *testing.T, ids [2]holepunch.PeerID) (p [2]Peer, local [2]holepunch.Signal) {
+	t.Helper()
+	for i := range p {
+		a, b := holepunchtest.SignalPair()
+		local[i], p[i] = a, Peer{ID: ids[i], Signal: &recordedSignal{Signal: b}}
+		t.Cleanup(func() { _ = a.Close() })
+	}
+	return p, local
+}
+
+func checkNoDisclosure(t *testing.T, p [2]Peer) {
+	t.Helper()
+	for _, peer := range p {
+		s := peer.Signal.(*recordedSignal)
+		if s.reads.Load() != 0 || s.writes.Load() != 0 || s.closes.Load() != 1 {
+			t.Errorf("signal reads=%d writes=%d closes=%d", s.reads.Load(), s.writes.Load(), s.closes.Load())
+		}
+	}
+}
+
+func testHost(t *testing.T, cfg HostConfig) *Host {
+	t.Helper()
+	h, err := NewHost(ctx(t), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := h.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	return h
+}
+
+func TestPairAuthorization(t *testing.T) {
+	denied := errors.New("policy denied")
+	for _, mode := range []string{"deny", "panic", "empty", "oversize", "closed", "canceled"} {
+		t.Run(mode, func(t *testing.T) {
+			ids := [2]holepunch.PeerID{{0, 0xff, 1}, {0, 0xff, 2}}
+			var calls int
+			policy := holepunch.PolicyFuncs{Pair: func(_ context.Context, left, right holepunch.PeerID) error {
+				calls++
+				if !bytes.Equal(left, ids[0]) || !bytes.Equal(right, ids[1]) {
+					t.Error("policy IDs differ from carrier IDs")
+				}
+				left[0], right[0] = 4, 5
+				if mode == "panic" {
+					panic("policy")
+				}
+				return denied
+			}}
+			host := testHost(t, HostConfig{NoObserver: true, Policy: policy, MaxPeerIDBytes: 3})
+			switch mode {
+			case "empty":
+				ids[1] = nil
+			case "oversize":
+				ids[1] = append(ids[1], 0xff)
+			case "closed":
+				if err := host.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			run, cancel := context.WithCancelCause(ctx(t))
+			defer cancel(nil)
+			if mode == "canceled" {
+				cancel(denied)
+			}
+			peers, _ := peerSignals(t, ids)
+			res, err := host.Pair(run, peers[0], peers[1], PairOptions{})
+			if !reflect.DeepEqual(res, PairResult{}) {
+				t.Errorf("premature result: %+v", res)
+			}
+			switch mode {
+			case "deny", "panic":
+				if calls != 1 || !errors.Is(err, holepunch.ErrDenied) {
+					t.Fatalf("calls %d, err %v", calls, err)
+				}
+				if ids[0][0] != 0 || ids[1][0] != 0 {
+					t.Fatal("policy mutated caller's identities")
+				}
+				if mode == "deny" && !errors.Is(err, denied) {
+					t.Fatal(err)
+				}
+				if mode == "panic" {
+					if _, ok := errors.AsType[*holepunch.PanicError](err); !ok {
+						t.Fatal(err)
+					}
+				}
+			case "closed":
+				if calls != 0 || !errors.Is(err, holepunch.ErrClosed) {
+					t.Fatalf("calls %d, err %v", calls, err)
+				}
+			case "canceled":
+				if calls != 0 || !errors.Is(err, denied) {
+					t.Fatalf("calls %d, err %v", calls, err)
+				}
+			default:
+				if calls != 0 || reasonOf(err) != protocol.ReasonInvalidArgument {
+					t.Fatalf("calls %d, err %v", calls, err)
+				}
+			}
+			checkNoDisclosure(t, peers)
+		})
+	}
+}
+
+func TestPairPendingAdmission(t *testing.T) {
+	run, cancel := context.WithCancelCause(ctx(t))
+	defer cancel(nil)
+	entered := make(chan struct{})
+	var calls atomic.Int32
+	host := testHost(t, HostConfig{NoObserver: true, Limits: Limits{MaxPending: 1}, Policy: holepunch.PolicyFuncs{
+		Pair: func(ctx context.Context, _, _ holepunch.PeerID) error {
+			if calls.Add(1) == 1 {
+				close(entered)
+			}
+			<-ctx.Done()
+			return context.Cause(ctx)
+		},
+	}})
+	ids := [2]holepunch.PeerID{{1}, {2}}
+	first, _ := peerSignals(t, ids)
+	done := make(chan error, 1)
+	go func() { _, err := host.Pair(run, first[0], first[1], PairOptions{}); done <- err }()
+	select {
+	case <-entered:
+	case <-run.Done():
+		t.Fatal("policy did not start")
+	}
+	next, _ := peerSignals(t, ids)
+	if _, err := host.Pair(ctx(t), next[0], next[1], PairOptions{}); reasonOf(err) != protocol.ReasonServerBusy || calls.Load() != 1 {
+		t.Fatalf("limit: calls %d, err %v", calls.Load(), err)
+	}
+	checkNoDisclosure(t, next)
+	stop := errors.New("revoke admission")
+	cancel(stop)
+	select {
+	case err := <-done:
+		if !errors.Is(err, stop) {
+			t.Fatal(err)
+		}
+	case <-ctx(t).Done():
+		t.Fatal("admission did not finish")
+	}
+	checkNoDisclosure(t, first)
+}
+
+func TestPairResult(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		reports int
+		modes   [2]protocol.SessionMode
+		want    protocol.SessionMode
+	}{
+		{"both", 2, [2]protocol.SessionMode{protocol.ModeBackground, protocol.ModeBackground}, protocol.ModeBackground},
+		{"one", 1, [2]protocol.SessionMode{protocol.ModeBackground, protocol.ModeInteractive}, protocol.ModeInteractive},
+		{"canceled", 0, [2]protocol.SessionMode{}, protocol.ModeInteractive},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := timeshim.NewFake(time.Unix(1000, 0))
+			cfg := HostConfig{NoObserver: true, Policy: holepunchtest.AllowAll(), Env: holepunch.Env{Clock: clock}}
+			if tc.reports == 1 {
+				cfg.TTL.ConfirmLinger = -1
+			}
+			h := testHost(t, cfg)
+			run, cancel := context.WithCancelCause(ctx(t))
+			defer cancel(nil)
+			peers, locals := peerSignals(t, [2]holepunch.PeerID{{0, 0xff, 1}, {0, 0xff, 2}})
+			type outcome struct {
+				res PairResult
+				err error
+			}
+			done := make(chan outcome, 1)
+			go func() {
+				res, err := h.Pair(run, peers[0], peers[1], PairOptions{Mode: protocol.ModeBackground})
+				done <- outcome{res, err}
+			}()
+			var clients [2]*simclient.Client
+			var starts [2]*protocol.PunchStart
+			for i, sig := range locals {
+				c, err := simclient.New(sig, roleOf(i), simclient.Options{Clock: clock})
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = c.Close() })
+				clients[i] = c
+				starts[i] = expect[protocol.PunchStart](t, c)
+			}
+			if starts[0].SessionID != starts[1].SessionID {
+				t.Fatal("roles got different sessions")
+			}
+			clock.Advance(23 * time.Millisecond)
+			stop := errors.New("admission canceled")
+			if tc.reports == 0 {
+				cancel(stop)
+			} else {
+				for i, c := range clients {
+					rep := simclient.Report(*starts[i], 1, "", fam(i, simclient.OpenTraits))
+					rep.Mode = tc.modes[i]
+					send(t, c, rep)
+				}
+				for i, c := range clients {
+					sum := expect[protocol.ProbeSummary](t, c)
+					send(t, c, simclient.Ready(sum, roleOf(i), 1))
+				}
+				for _, c := range clients {
+					expect[protocol.PunchGo](t, c)
+				}
+				for i := range tc.reports {
+					msg := simclient.Success(starts[i].SessionID, roleOf(i), scriptedPath(i, 1))
+					msg.Stats = protocol.Stats{Sent: uint32(i + 1), Drops: map[string]uint32{protocol.DropReplay: uint32(i + 4)}}
+					send(t, clients[i], msg)
+				}
+			}
+			var out outcome
+			select {
+			case out = <-done:
+			case <-ctx(t).Done():
+				t.Fatal("pair did not finish")
+			}
+			res := out.res
+			if res.Duration != 23*time.Millisecond {
+				t.Fatalf("duration %s", res.Duration)
+			}
+			if tc.reports == 0 {
+				if !errors.Is(out.err, stop) || res.Rounds != 0 || res.Mode != "" || res.PairClass != "" || res.Reported != [2]bool{} {
+					t.Fatalf("early cancel: %+v, %v", res, out.err)
+				}
+				return
+			}
+			if out.err != nil || res.Rounds != 1 || res.PairClass == "" || res.Mode != tc.want {
+				t.Fatalf("%+v, %v", res, out.err)
+			}
+			for i := range res.Reported {
+				if i < tc.reports {
+					want := scriptedPath(i, 1)
+					if !res.Reported[i] || res.Path[i] == nil || res.Path[i].Remote != want.Remote || res.Stats[i].Sent != uint32(i+1) || res.Stats[i].Drops[protocol.DropReplay] != uint32(i+4) {
+						t.Fatalf("role %d: %+v", i, res)
+					}
+				} else if res.Reported[i] || res.Path[i] != nil || !reflect.DeepEqual(res.Stats[i], protocol.Stats{}) {
+					t.Fatalf("missing report %d: %+v", i, res)
+				}
+			}
+		})
+	}
+}
+
+// TestHostBorrowedBase exercises the owner at the actual Host boundary,
+// including rollback after the first extra listener was already opened.
+func TestHostBorrowedBase(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		t.Run(map[bool]string{false: "pair", true: "partial bind"}[fail], func(t *testing.T) {
+			run := ctx(t)
+			n := nattest.NewNetwork()
+			t.Cleanup(func() { _ = n.Close() })
+			pub := n.PublicHost(netip.IPv4Unspecified())
+			base, err := pub.ListenUDP(run, "udp4", netip.AddrPortFrom(netip.IPv4Unspecified(), 43000), "base")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = base.Close() })
+			if fail {
+				held, err := pub.ListenUDP(run, "udp4", netip.AddrPortFrom(netip.IPv4Unspecified(), 43002), "reserved")
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = held.Close() })
+			}
+			before := pub.Stats()
+			cfg := HostConfig{Base: base, Env: holepunch.Env{Net: pub}, Policy: holepunchtest.AllowAll(), PortCount: 3, PublicAddrs: pub.Addrs()}
+			h, err := NewHost(run, cfg)
+			if fail {
+				if err == nil || h != nil {
+					t.Fatalf("partly bound host %v, %v", h, err)
+				}
+			} else {
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = h.Close() })
+				diag := h.Diagnose()
+				if len(diag.Bound) < 3 || len(diag.Announced) < 3 {
+					t.Fatalf("observers: %+v", diag)
+				}
+				for _, a := range diag.Announced {
+					if a.Addr() != pub.Addrs()[0] {
+						t.Fatalf("unreachable announcement: %v", a)
+					}
+				}
+				diag.Bound[0], diag.Announced[0] = netip.AddrPort{}, netip.AddrPort{}
+				if next := h.Diagnose(); !next.Bound[0].IsValid() || !next.Announced[0].IsValid() {
+					t.Fatal("Diagnose exposed mutable address slices")
+				}
+				p, signals := peerSignals(t, [2]holepunch.PeerID{{1}, {2}})
+				done := make(chan error, 1)
+				go func() { _, err := h.Pair(run, p[0], p[1], PairOptions{}); done <- err }()
+				if _, err := signals[0].Recv(run); err != nil {
+					t.Fatal(err)
+				}
+				if err := h.Close(); err != nil {
+					t.Fatal(err)
+				}
+				select {
+				case err := <-done:
+					if !errors.Is(err, holepunch.ErrClosed) {
+						t.Fatal(err)
+					}
+				case <-run.Done():
+					t.Fatal("Pair did not join")
+				}
+			}
+			after := pub.Stats()
+			if after.SocketsOpened-after.SocketsClosed != before.SocketsOpened-before.SocketsClosed {
+				t.Fatalf("live sockets before=%d after=%d", before.SocketsOpened-before.SocketsClosed, after.SocketsOpened-after.SocketsClosed)
+			}
+			sender := n.PublicHost(netip.IPv4Unspecified())
+			pc, err := sender.ListenUDP(run, "udp4", netip.AddrPort{}, "sender")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = pc.Close() }()
+			if _, err := pc.WriteToUDPAddrPort([]byte{7}, netip.AddrPortFrom(pub.Addrs()[0], 43000)); err != nil {
+				t.Fatal(err)
+			}
+			// An expired deadline left by Host.Close would reject this queued
+			// packet. Close the socket only at the test's outer hard deadline.
+			stop := context.AfterFunc(run, func() { _ = base.Close() })
+			defer stop()
+			var b [1]byte
+			if got, _, err := base.ReadFrom(b[:]); err != nil || got != 1 || b[0] != 7 {
+				t.Fatalf("borrowed socket after Host: n=%d data=%v err=%v", got, b, err)
+			}
+		})
+	}
+}
+
+func TestPairPeerQuotaUsesAllIdentityBytes(t *testing.T) {
+	// Disturb the policy's copy, including the distinguishing last byte.
+	// Calls performing admission must continue to use the authenticated ID.
+	policy := holepunch.PolicyFuncs{Pair: func(_ context.Context, a, b holepunch.PeerID) error { clear(a); clear(b); return nil }}
+	h := testHost(t, HostConfig{Policy: policy, NoObserver: true, Limits: Limits{MaxPerInitiatorKey: 1, MaxPerResponderKey: 1}})
+	run := ctx(t)
+	begin := func(tail byte) chan error {
+		t.Helper()
+		p, signals := peerSignals(t, [2]holepunch.PeerID{{0xff, 0, tail}, {0xef, 0, tail}})
+		done := make(chan error, 1)
+		go func() { _, err := h.Pair(run, p[0], p[1], PairOptions{}); done <- err }()
+		if _, err := signals[0].Recv(run); err != nil {
+			t.Fatalf("identity %d refused: %v", tail, err)
+		}
+		return done
+	}
+	first, other := begin(1), begin(2)
+	p, _ := peerSignals(t, [2]holepunch.PeerID{{0xff, 0, 1}, {3}})
+	if _, err := h.Pair(run, p[0], p[1], PairOptions{}); reasonOf(err) != protocol.ReasonServerBusy {
+		t.Fatalf("live peer's quota: %v", err)
+	}
+	checkNoDisclosure(t, p)
+	if err := h.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, done := range []chan error{first, other} {
+		select {
+		case err := <-done:
+			if !errors.Is(err, holepunch.ErrClosed) {
+				t.Fatal(err)
+			}
+		case <-run.Done():
+			t.Fatal("Pair did not exit")
+		}
+	}
+}
+
+func TestHostInvalidArguments(t *testing.T) {
+	var typedNil *holepunch.PolicyFuncs
+	for _, cfg := range []HostConfig{
+		{NoObserver: true},
+		{NoObserver: true, Policy: typedNil},
+		{NoObserver: true, Policy: holepunchtest.AllowAll(), Env: holepunch.Env{Net: (*nattest.Host)(nil)}},
+		{NoObserver: true, Policy: holepunchtest.AllowAll(), Env: holepunch.Env{Clock: (*timeshim.Fake)(nil)}},
+		{NoObserver: true, Policy: holepunchtest.AllowAll(), Targets: TargetsVerifiedOnly},
+		{NoObserver: true, Policy: holepunchtest.AllowAll(), PortCount: 3},
+		{NoObserver: true, Policy: holepunchtest.AllowAll(), MaxPeerIDBytes: -1},
+	} {
+		if h, err := NewHost(ctx(t), cfg); h != nil || reasonOf(err) != protocol.ReasonInvalidArgument {
+			t.Fatalf("invalid host: handle=%v, err=%v", h != nil, err)
+		}
+	}
+	h := testHost(t, HostConfig{NoObserver: true, Policy: holepunchtest.AllowAll()})
+	for _, name := range []string{"duplicate", "nil", "typed nil", "mode", "family", "zero host"} {
+		t.Run(name, func(t *testing.T) {
+			run := ctx(t)
+			p, local := peerSignals(t, [2]holepunch.PeerID{{1}, {2}})
+			a, b := p[0], p[1]
+			options := PairOptions{}
+			host := h
+			switch name {
+			case "duplicate":
+				b.Signal = a.Signal
+			case "nil":
+				b.Signal = nil
+			case "typed nil":
+				b.Signal = (*recordedSignal)(nil)
+			case "mode":
+				options.Mode = "bad"
+			case "family":
+				options.PreferredFamily = "bad"
+			case "zero host":
+				host = &Host{}
+			}
+			if _, err := host.Pair(run, a, b, options); reasonOf(err) != protocol.ReasonInvalidArgument {
+				t.Fatal(err)
+			}
+			first := p[0].Signal.(*recordedSignal)
+			if first.closes.Load() != 1 || first.reads.Load() != 0 || first.writes.Load() != 0 {
+				t.Fatalf("first signal reads=%d writes=%d closes=%d", first.reads.Load(), first.writes.Load(), first.closes.Load())
+			}
+			if name == "duplicate" || name == "nil" || name == "typed nil" {
+				if n := p[1].Signal.(*recordedSignal).closes.Load(); n != 0 {
+					t.Fatalf("closed unrelated signal %d times", n)
+				}
+				_ = p[1].Signal.Close()
+			} else {
+				checkNoDisclosure(t, p)
+			}
+			for _, sig := range local {
+				_ = sig.Close()
+			}
+		})
+	}
+}
+
+func TestPairAdmissionDeadline(t *testing.T) {
+	clock := timeshim.NewFake(time.Unix(1000, 0))
+	entered := make(chan struct{})
+	h := testHost(t, HostConfig{Policy: holepunch.PolicyFuncs{Pair: func(ctx context.Context, _, _ holepunch.PeerID) error {
+		close(entered)
+		<-ctx.Done()
+		return ctx.Err()
+	}}, Env: holepunch.Env{Clock: clock}, TTL: TTLConfig{BindTimeout: 3 * time.Second}, NoObserver: true})
+	run := ctx(t)
+	peers, _ := peerSignals(t, [2]holepunch.PeerID{{1}, {2}})
+	done := make(chan error, 1)
+	go func() { _, err := h.Pair(run, peers[0], peers[1], PairOptions{}); done <- err }()
+	select {
+	case <-entered:
+	case <-run.Done():
+		t.Fatal("policy did not start")
+	}
+	clock.Advance(3 * time.Second)
+	select {
+	case err := <-done:
+		if reasonOf(err) != protocol.ReasonControlTimeout || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatal(err)
+		}
+	case <-run.Done():
+		t.Fatal("policy budget did not interrupt Pair")
+	}
+	checkNoDisclosure(t, peers)
+}
+
+type observerNetwork struct {
+	holepunch.Network
+	ip netip.Addr
+}
+
+func (n *observerNetwork) InterfaceAddrs() ([]net.Interface, [][]netip.Prefix, error) {
+	return []net.Interface{{Name: "uplink", Flags: net.FlagUp}}, [][]netip.Prefix{{netip.PrefixFrom(n.ip, n.ip.BitLen())}}, nil
+}
+
+func TestHostRefreshesWildcardAnnouncement(t *testing.T) {
+	n := nattest.NewNetwork()
+	t.Cleanup(func() { _ = n.Close() })
+	pub := n.PublicHost(netip.IPv4Unspecified(), netip.IPv4Unspecified())
+	ips := pub.Addrs()
+	env := &observerNetwork{Network: pub, ip: ips[0]}
+	host := testHost(t, HostConfig{Policy: holepunchtest.AllowAll(), Env: holepunch.Env{Net: env}, Groups: []natprobe.ObserverGroup{{Bind: netip.IPv4Unspecified()}}})
+	check := func(diag HostDiag, ip netip.Addr) {
+		t.Helper()
+		if len(diag.Announced) != 3 {
+			t.Fatalf("announced %v", diag.Announced)
+		}
+		for _, a := range diag.Announced {
+			if a.Addr() != ip {
+				t.Fatalf("announced %v, want %v", a, ip)
+			}
+		}
+	}
+	before := host.Diagnose()
+	check(before, ips[0])
+	env.ip = ips[1]
+	peers, signals := peerSignals(t, [2]holepunch.PeerID{{1}, {2}})
+	run, cancel := context.WithCancel(ctx(t))
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { _, err := host.Pair(run, peers[0], peers[1], PairOptions{}); done <- err }()
+	client, err := simclient.New(signals[0], protocol.RoleInitiator, simclient.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = client.Close() }()
+	start := expect[protocol.PunchStart](t, client)
+	if len(start.Probe.Observers) != 3 {
+		t.Fatal(start.Probe.Observers)
+	}
+	for _, obs := range start.Probe.Observers {
+		if obs.Addr.Addr() != ips[1] {
+			t.Fatalf("advertised stale route %v", obs.Addr)
+		}
+	}
+	check(before, ips[0])
+	check(host.Diagnose(), ips[1])
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+	case <-ctx(t).Done():
+		t.Fatal("Pair did not cancel")
+	}
+}

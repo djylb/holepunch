@@ -13,17 +13,16 @@ import (
 	"github.com/djylb/holepunch/protocol"
 )
 
-// Error is the failure of Punch. Reason is one of the 26
-// protocol.Reason values; match the error with errors.As and compare Reason.
+// Error describes a protocol or configuration failure. Match it with errors.As and compare Reason.
 type Error struct {
-	PairClass  string // coordinator classification, when available
+	PairClass  protocol.PairClass // coordinator classification, when available
 	Reason     protocol.Reason
-	Phase      Phase
-	Round      int           // the round the session was in; 0 before punching
-	LastEvent  string        // the last recorded event
-	AbortedBy  protocol.Role // "", initiator, responder or server: punch_abort.by
-	Detail     string        // fine-grained cause, at most 256 bytes; the peer's or server's abort detail verbatim
-	RetryAfter time.Duration // punch_abort.retry_after_ms (server_busy and the like)
+	Phase      protocol.Phase
+	Round      int                // the round the session was in; 0 before punching
+	LastEvent  protocol.EventName // the last recorded event
+	AbortedBy  protocol.Role      // "", initiator, responder or server: punch_abort.by
+	Detail     protocol.Detail    // fine-grained cause, at most 256 bytes; the peer's or server's abort detail verbatim
+	RetryAfter time.Duration      // punch_abort.retry_after_ms (server_busy and the like)
 	// Advice is the latest server suggestion from the summary, a later
 	// round, or the terminal abort:
 	// background_viable — stay on the relay and punch again in Background
@@ -35,12 +34,14 @@ type Error struct {
 	Err         error        // the underlying error: I/O, context, decoding or *PanicError
 }
 
-// Error formats the failure as "holepunch: <reason> in <phase>: <detail>"
-// (the detail part only when there is one).
+// Error reports the reason with any recorded phase and detail.
 func (e *Error) Error() string {
-	s := "holepunch: " + string(e.Reason) + " in " + string(e.Phase)
+	s := "holepunch: " + string(e.Reason)
+	if e.Phase != "" {
+		s += " in " + string(e.Phase)
+	}
 	if e.Detail != "" {
-		s += ": " + e.Detail
+		s += ": " + string(e.Detail)
 	}
 	return s
 }
@@ -48,14 +49,12 @@ func (e *Error) Error() string {
 // Unwrap returns the underlying error.
 func (e *Error) Unwrap() error { return e.Err }
 
-// ErrClosed is the Err of a canceled session whose control connection the
-// caller closed while Punch was running: the library never closes that
-// connection, so its closing is the caller's way to stop the session.
-var ErrClosed = errors.New("holepunch: session closed")
+// ErrClosed means the operation ended because its owning handle was closed.
+var ErrClosed = errors.New("holepunch: closed")
 
 // PanicError is a panic the library recovered: reachable through Error.Err
 // (Reason internal, Detail "panic:<goroutine>"), and returned by
-// coord.Coordinator.Close and portmapper.Mapper.Map. Its methods are
+// coord.Host.Close and portmapper.Mapper.Map. Its methods are
 // Error, Where (where it was recovered), Stack (for local logs only; the
 // textual forms never contain it) and Unwrap (the panic value when it was an
 // error). Match it with errors.As.
@@ -65,9 +64,9 @@ type PanicError = life.PanicError
 // final *Error is built from it.
 type failure struct {
 	advice     protocol.Advice
-	pairClass  string
+	pairClass  protocol.PairClass
 	reason     protocol.Reason
-	detail     string
+	detail     protocol.Detail
 	abortedBy  protocol.Role
 	retryAfter time.Duration
 	err        error
@@ -75,14 +74,14 @@ type failure struct {
 
 func (f *failure) Error() string {
 	if f.detail != "" {
-		return string(f.reason) + ": " + f.detail
+		return string(f.reason) + ": " + string(f.detail)
 	}
 	return string(f.reason)
 }
 
 func (f *failure) Unwrap() error { return f.err }
 
-func fail(r protocol.Reason, detail string, err error) *failure {
+func fail(r protocol.Reason, detail protocol.Detail, err error) *failure {
 	return &failure{reason: r, detail: detail, err: err}
 }
 
@@ -100,10 +99,10 @@ func classify(callerCtx context.Context, cause error) *failure {
 		if f := (*failure)(nil); errors.As(cause, &f) && f.reason == protocol.ReasonInternal {
 			return f
 		}
-		return fail(protocol.ReasonInternal, "panic:"+pe.Where(), cause)
+		return fail(protocol.ReasonInternal, protocol.Detail("panic:"+pe.Where()), cause)
 	}
 	if callerCtx.Err() != nil {
-		return fail(protocol.ReasonCanceled, "", context.Cause(callerCtx))
+		return fail(protocol.ReasonCanceled, "", life.Cause(callerCtx))
 	}
 	if f, ok := errors.AsType[*failure](cause); ok {
 		return f
@@ -145,7 +144,7 @@ const tokenMismatchMin = 3
 // token_mismatch, hard_symmetric_random once birthday ran) wrap it. engine's
 // one-way details name the direction from the initiator's side; a client
 // reports its own: peer_hears_us or we_hear_peer.
-func attributePunch(ev punchEvidence) (protocol.Reason, string) {
+func attributePunch(ev punchEvidence) (protocol.Reason, protocol.Detail) {
 	switch {
 	case ev.udpBlocked:
 		return protocol.ReasonUDPBlocked, "send_failed"

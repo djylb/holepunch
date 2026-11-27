@@ -38,12 +38,7 @@ func runOnce(t testing.TB, c *cell, seed int64, abl ablation.Set, dumps bool) (*
 		c.session(&spec, w, sides)
 	}
 	cr := &cellRun{c: c, seed: seed, w: w, sides: sides}
-	r, err := newRun(w, sides, spec)
-	if err != nil {
-		v := w.abandon(err)
-		cr.m.Violations = v
-		return cr, v
-	}
+	r := newRun(w, sides, spec)
 	cr.r = r
 	r.execute()
 	cr.measure()

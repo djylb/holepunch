@@ -16,7 +16,7 @@ func TestAttributeTable(t *testing.T) {
 		name   string
 		ev     api.Evidence
 		reason protocol.Reason
-		detail string
+		detail protocol.Detail
 	}{
 		{"both_blocked", api.Evidence{Fatal: [2]protocol.Reason{protocol.ReasonUDPBlocked, protocol.ReasonUDPBlocked}}, protocol.ReasonUDPBlocked, ""},
 		{"one_way_init_hears", api.Evidence{Hit: [2]bool{true, false}, SeenFrom: [2][]netip.AddrPort{src, nil}}, protocol.ReasonOneWayUDPOnly, "initiator_hears_responder"},

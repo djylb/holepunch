@@ -14,14 +14,14 @@ import (
 // mappings, queued for the next go, and a second one is ignored.
 func TestEagerGo(t *testing.T) {
 	r := newRig(t)
-	p := r.pair(SessionOptions{})
+	p := r.pair(sessionOptions{})
 	sums := p.summaries()
 	for i := range 2 {
 		if g := expect[protocol.PunchGo](t, p.cl[i]); g.Round != 1 {
 			t.Fatalf("go %+v", g)
 		}
 	}
-	if ev := r.waitEvents(EvGo, 1)[0]; !ev.Data.(GoData).Eager {
+	if ev := r.waitEvents(evGo, 1)[0]; !ev.Data.(goData).Eager {
 		t.Fatalf("go event %+v", ev.Data)
 	}
 	ready := simclient.Ready(sums[0], protocol.RoleInitiator, 1)
@@ -37,7 +37,7 @@ func TestEagerGo(t *testing.T) {
 	p.s.mu.Lock()
 	state := p.s.st.state
 	p.s.mu.Unlock()
-	if state != StatePunching {
+	if state != statePunching {
 		t.Fatalf("state %s", state)
 	}
 	p.s.Abort(protocol.ReasonCanceled, "")
@@ -49,7 +49,7 @@ func TestEagerGo(t *testing.T) {
 // for the readies.
 func TestEagerGoWaitsForPortMap(t *testing.T) {
 	r := newRig(t)
-	p := r.pair(SessionOptions{})
+	p := r.pair(sessionOptions{})
 	rep := simclient.Report(*p.starts[0], 5, "quic", fam(0, simclient.OpenTraits))
 	rep.Caps.PortMap = []protocol.PortMapMethod{protocol.PortMapUPnP}
 	send(t, p.cl[0], rep)
@@ -61,7 +61,7 @@ func TestEagerGoWaitsForPortMap(t *testing.T) {
 	p.s.mu.Lock()
 	state := p.s.st.state
 	p.s.mu.Unlock()
-	if state != StateSummarized {
+	if state != stateSummarized {
 		t.Fatalf("state %s before the readies", state)
 	}
 	for i := range 2 {
@@ -70,7 +70,7 @@ func TestEagerGoWaitsForPortMap(t *testing.T) {
 	for i := range 2 {
 		expect[protocol.PunchGo](t, p.cl[i])
 	}
-	if ev := r.waitEvents(EvGo, 1)[0]; ev.Data.(GoData).Eager {
+	if ev := r.waitEvents(evGo, 1)[0]; ev.Data.(goData).Eager {
 		t.Fatal("eager go")
 	}
 	p.s.Abort(protocol.ReasonCanceled, "")

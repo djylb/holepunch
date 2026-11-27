@@ -7,7 +7,7 @@ import (
 )
 
 // Stats is a snapshot of the coordinator's counters.
-type Stats struct {
+type engineStats struct {
 	DestinationLimited            int64 // family plans and assists refused by the per-IP packet quota
 	SessionsActive, SessionsTotal int64
 	ByOutcome                     [3]int64                  // succeeded, failed, aborted
@@ -33,12 +33,11 @@ type Stats struct {
 	STUNConflicts                 int64 // STUN values that contradicted natprobe's records
 	EventsDropped                 int64
 	Panics                        int64
-	RateLimited                   int64 // refused NewSession calls
+	RateLimited                   int64 // refused session creation calls
 	ActiveByKey                   int64 // key entries in use (leak check: 0 when idle)
 	KeyEntries                    int64 // key table entries, idle ones included (≤ Limits.MaxKeys)
 	KeysEvicted                   int64 // idle key entries evicted for a new key in a full table
-	KeyTableFull                  int64 // NewSession calls refused because every key entry was in use
-	Stuck                         int64 // sessions or goroutines Close gave up on
+	KeyTableFull                  int64 // session creation calls refused because every key entry was in use
 }
 
 // counters are the coordinator's atomic counters.
@@ -68,7 +67,6 @@ type counters struct {
 	eventsDropped   atomic.Int64
 	panics          atomic.Int64
 	rateLimited     atomic.Int64
-	stuck           atomic.Int64
 }
 
 func reasonIndex(r protocol.Reason) int {
@@ -90,7 +88,7 @@ func histIndex(v float64, bounds []float64) int {
 }
 
 // record adds a finished session's Result to the counters.
-func (c *counters) record(res *Result) {
+func (c *counters) record(res *sessionResult) {
 	c.sessionsTotal.Add(1)
 	if o := int(res.Outcome) - 1; o >= 0 && o < len(c.byOutcome) {
 		c.byOutcome[o].Add(1)
@@ -98,10 +96,10 @@ func (c *counters) record(res *Result) {
 	if i := reasonIndex(res.Reason); i >= 0 {
 		c.byReason[i].Add(1)
 	}
-	if res.Outcome == OutcomeSucceeded && res.Confirmed[0] != res.Confirmed[1] {
+	if res.Outcome == outcomeSucceeded && res.Confirmed[0] != res.Confirmed[1] {
 		c.halfConfirmed.Add(1)
 	}
-	if res.Outcome == OutcomeSucceeded {
+	if res.Outcome == outcomeSucceeded {
 		reports := 0
 		quiet := false
 		for _, f := range res.Clients {
@@ -154,8 +152,8 @@ func (c *counters) record(res *Result) {
 }
 
 // snapshot copies the counters.
-func (c *counters) snapshot() Stats {
-	s := Stats{
+func (c *counters) snapshot() engineStats {
+	s := engineStats{
 		SessionsTotal:   c.sessionsTotal.Load(),
 		ByReason:        map[protocol.Reason]int64{},
 		HalfConfirmed:   c.halfConfirmed.Load(),
@@ -176,7 +174,6 @@ func (c *counters) snapshot() Stats {
 		EventsDropped:   c.eventsDropped.Load(),
 		Panics:          c.panics.Load(),
 		RateLimited:     c.rateLimited.Load(),
-		Stuck:           c.stuck.Load(),
 	}
 	for i := range c.byOutcome {
 		s.ByOutcome[i] = c.byOutcome[i].Load()

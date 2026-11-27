@@ -324,7 +324,7 @@ func nestedList(path string, n int) string {
 // of server messages (truncated, not refused) are left to decoding.
 func TestDecodeBoundsClientLists(t *testing.T) {
 	for _, l := range clientLists() {
-		detail := strings.ReplaceAll(l.path, "[]", "[0]")
+		detail := Detail(strings.ReplaceAll(l.path, "[]", "[0]"))
 		at := nestedList(l.path, l.max)
 		if err := scanPayload(l.typ, []byte(at)); err != nil {
 			t.Errorf("%s %s at its limit: %v", l.typ, detail, err)
@@ -344,7 +344,7 @@ func TestDecodeBoundsClientLists(t *testing.T) {
 		name    string
 		typ     MessageType
 		payload string
-		detail  string // "" = the scan lets it through
+		detail  Detail // "" = the scan lets it through
 	}{
 		{"case_folded", MsgPunchResult, `{"WARN":[1,2,3,4,5,6,7,8,9]}`, "warn"},
 		{"escaped", MsgPunchResult, `{"w\u0061rn":[1,2,3,4,5,6,7,8,9]}`, "warn"},

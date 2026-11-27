@@ -25,14 +25,14 @@ import (
 // StrategyKey identifies a pair of NAT exits across sessions: an HMAC of the
 // two canonical sides' IP prefixes and NAT class bits, so it carries no
 // plaintext address.
-type StrategyKey [16]byte
+type strategyKey [16]byte
 
 // String returns the key in hex.
-func (k StrategyKey) String() string { return hex.EncodeToString(k[:]) }
+func (k strategyKey) String() string { return hex.EncodeToString(k[:]) }
 
 // StrategySide is one canonical side of a StrategyKey: the verified public IP
 // prefix (IPv4 /32, IPv6 /64) and the class bits of its traits.
-type StrategySide struct {
+type strategySide struct {
 	IPPrefix  netip.Prefix
 	ClassBits uint32
 }
@@ -41,9 +41,9 @@ type StrategySide struct {
 // HMAC-SHA256(salt, A.IPPrefix ‖ A.ClassBits ‖ B.IPPrefix ‖ B.ClassBits)[:16].
 // A is the Planner's rule side, so the same pair of exits maps to the same key
 // whichever client initiates.
-func DeriveStrategyKey(salt []byte, a, b StrategySide) StrategyKey {
+func deriveStrategyKey(salt []byte, a, b strategySide) strategyKey {
 	mac := hmac.New(sha256.New, salt)
-	for _, s := range [2]StrategySide{a, b} {
+	for _, s := range [2]strategySide{a, b} {
 		ip := s.IPPrefix.Addr().AsSlice()
 		var buf [1 + 16 + 1 + 4]byte
 		buf[0] = byte(len(ip))
@@ -52,25 +52,25 @@ func DeriveStrategyKey(salt []byte, a, b StrategySide) StrategyKey {
 		binary.BigEndian.PutUint32(buf[n+1:], s.ClassBits)
 		mac.Write(buf[:n+5])
 	}
-	var k StrategyKey
+	var k strategyKey
 	copy(k[:], mac.Sum(nil))
 	return k
 }
 
 // MemoryResult is the outcome of one round reported to a StrategyMemory.
-type MemoryResult uint8
+type memoryResult uint8
 
 // Memory results.
 const (
 	// MemSuccess means the round's variant was confirmed (UDP handshake done).
-	MemSuccess MemoryResult = iota + 1
+	memSuccess memoryResult = iota + 1
 	// MemFailure means the round ended unconfirmed with NoContact, OneWay or
 	// Blocked.
-	MemFailure
+	memFailure
 	// MemNeutral means no evidence either way (ConfirmLost, NoReport, aborted).
-	MemNeutral
+	memNeutral
 	// MemHalfConfirmed means only one role confirmed the path.
-	MemHalfConfirmed
+	memHalfConfirmed
 )
 
 // StrategyMemory remembers which variants worked for a pair of exits.
@@ -90,52 +90,52 @@ const (
 // The key has no transport dimension: the variants open the NATs for UDP,
 // whatever upper-layer transport then runs over the path, so a success
 // under one transport mode is evidence for every other. A transport that
-// fails on a confirmed path (Coordinator.Memory) counts against the
+// fails on a confirmed path (coordinator.Memory) counts against the
 // variant for the pair as a whole, a weak signal against the gain of a
 // success.
-type StrategyMemory interface {
+type strategyMemory interface {
 	// Recommend returns the ladder reordered by preference, a permutation
 	// of ladder; anything else keeps the ladder's order. The built-in
 	// memory also lowers the first entry by RotatePenalty, which rotates
 	// repeatedly failing variants away.
-	Recommend(key StrategyKey, ladder []plan.VariantID) []plan.VariantID
+	Recommend(key strategyKey, ladder []plan.VariantID) []plan.VariantID
 	// Score is what the memory knows of variant v for key: positive when v
 	// connected the pair before, negative when it failed and its failures
 	// outweigh its successes, 0 for nothing either way. Only the sign is
 	// read. It must not count as a use of the key.
-	Score(key StrategyKey, v plan.VariantID) int
+	Score(key strategyKey, v plan.VariantID) int
 	// Report records the outcome of one round.
-	Report(key StrategyKey, v plan.VariantID, r MemoryResult)
+	Report(key strategyKey, v plan.VariantID, r memoryResult)
 }
 
 // NoMemory remembers nothing. It is both a StrategyMemory and a
-// natprobe.TraitsMemory, so Config.Memory = NoMemory{} and
-// Config.TraitsMemory = NoMemory{} turn the two memories off.
-type NoMemory struct{}
+// natprobe.TraitsMemory, so engineConfig.Memory = NoMemory{} and
+// engineConfig.TraitsMemory = NoMemory{} turn the two memories off.
+type noMemory struct{}
 
 // Recommend returns a copy of ladder.
-func (NoMemory) Recommend(_ StrategyKey, ladder []plan.VariantID) []plan.VariantID {
+func (noMemory) Recommend(_ strategyKey, ladder []plan.VariantID) []plan.VariantID {
 	return slices.Clone(ladder)
 }
 
 // Score returns 0.
-func (NoMemory) Score(StrategyKey, plan.VariantID) int { return 0 }
+func (noMemory) Score(strategyKey, plan.VariantID) int { return 0 }
 
 // Report does nothing.
-func (NoMemory) Report(StrategyKey, plan.VariantID, MemoryResult) {}
+func (noMemory) Report(strategyKey, plan.VariantID, memoryResult) {}
 
 // Apply returns current unchanged.
-func (NoMemory) Apply(_ natprobe.TraitsKey, current protocol.Traits) protocol.Traits { return current }
+func (noMemory) Apply(_ natprobe.TraitsKey, current protocol.Traits) protocol.Traits { return current }
 
 // Observe does nothing.
-func (NoMemory) Observe(natprobe.TraitsKey, protocol.Traits, bool) {}
+func (noMemory) Observe(natprobe.TraitsKey, protocol.Traits, bool) {}
 
 // Recall remembers nothing.
-func (NoMemory) Recall(natprobe.TraitsKey) (protocol.Traits, bool) { return protocol.Traits{}, false }
+func (noMemory) Recall(natprobe.TraitsKey) (protocol.Traits, bool) { return protocol.Traits{}, false }
 
 // StrategyMemoryConfig configures NewStrategyMemory. Zero fields take the
 // defaults; negative gains and penalties count as zero.
-type StrategyMemoryConfig struct {
+type strategyMemoryConfig struct {
 	TTL            time.Duration // 72 h, clamped to [1 h, 30 d]
 	MaxEntries     int           // 65536, evicted least recently used per shard
 	Shards         int           // 16
@@ -178,7 +178,7 @@ const memExportMagic = "HPSM"
 //
 // reached through a type assertion; the coordinator's housekeeping calls
 // Sweep every 10 s.
-func NewStrategyMemory(cfg StrategyMemoryConfig) StrategyMemory {
+func newStrategyMemory(cfg strategyMemoryConfig) strategyMemory {
 	m := &memory{cfg: cfg}
 	if m.cfg.TTL == 0 {
 		m.cfg.TTL = memDefTTL
@@ -222,7 +222,7 @@ func NewStrategyMemory(cfg StrategyMemoryConfig) StrategyMemory {
 	per := (m.cfg.MaxEntries + m.cfg.Shards - 1) / m.cfg.Shards
 	m.shards = make([]memShard, m.cfg.Shards)
 	for i := range m.shards {
-		m.shards[i].m = make(map[StrategyKey]*memEntry)
+		m.shards[i].m = make(map[strategyKey]*memEntry)
 		m.shards[i].cap = per
 	}
 	return m
@@ -230,20 +230,20 @@ func NewStrategyMemory(cfg StrategyMemoryConfig) StrategyMemory {
 
 // memory is the built-in StrategyMemory.
 type memory struct {
-	cfg    StrategyMemoryConfig
+	cfg    strategyMemoryConfig
 	salt   []byte
 	shards []memShard
 }
 
 type memShard struct {
 	mu         sync.Mutex
-	m          map[StrategyKey]*memEntry
+	m          map[strategyKey]*memEntry
 	head, tail *memEntry // head: most recently used
 	cap        int
 }
 
 type memEntry struct {
-	key        StrategyKey
+	key        strategyKey
 	scores     [memMaxVariants]int8 // indexed by VariantID
 	lastUsed   int64                // unix seconds
 	window     int64                // minute of the report counter
@@ -253,7 +253,7 @@ type memEntry struct {
 
 // shard picks k's shard from its first eight bytes: one byte would leave
 // every shard past the 256th empty, and the memory short of MaxEntries.
-func (m *memory) shard(k StrategyKey) *memShard {
+func (m *memory) shard(k strategyKey) *memShard {
 	return &m.shards[binary.BigEndian.Uint64(k[:8])%uint64(len(m.shards))]
 }
 
@@ -264,7 +264,7 @@ func (m *memory) expired(e *memEntry, now int64) bool {
 // Recommend implements StrategyMemory: the ladder ordered by score, highest
 // first, ties in ladder order; an unknown key keeps the ladder order. The
 // first entry loses RotatePenalty.
-func (m *memory) Recommend(key StrategyKey, ladder []plan.VariantID) []plan.VariantID {
+func (m *memory) Recommend(key strategyKey, ladder []plan.VariantID) []plan.VariantID {
 	out := slices.Clone(ladder)
 	if len(out) == 0 {
 		return out
@@ -281,14 +281,14 @@ func (m *memory) Recommend(key StrategyKey, ladder []plan.VariantID) []plan.Vari
 
 // Report implements StrategyMemory, at most ReportsPerMin times per key and
 // minute.
-func (m *memory) Report(key StrategyKey, v plan.VariantID, r MemoryResult) {
+func (m *memory) Report(key strategyKey, v plan.VariantID, r memoryResult) {
 	var gain int8
 	switch r {
-	case MemSuccess:
+	case memSuccess:
 		gain = m.cfg.SuccessGain
-	case MemFailure:
+	case memFailure:
 		gain = -m.cfg.FailurePenalty
-	case MemHalfConfirmed:
+	case memHalfConfirmed:
 		gain = m.cfg.SuccessGain / 2
 	default: // Neutral and unknown outcomes carry no scoring evidence.
 		return
@@ -310,7 +310,7 @@ func (m *memory) Report(key StrategyKey, v plan.VariantID, r MemoryResult) {
 
 // Score implements StrategyMemory: v's current score for key, read without
 // touching the entry.
-func (m *memory) Score(key StrategyKey, v plan.VariantID) int {
+func (m *memory) Score(key strategyKey, v plan.VariantID) int {
 	now := m.cfg.Clock.Now().Unix()
 	sh := m.shard(key)
 	sh.mu.Lock()
@@ -404,7 +404,7 @@ func (m *memory) Import(r io.Reader) error {
 	}
 	n := binary.BigEndian.Uint32(hdr[len(memExportMagic)+1:])
 	type rec struct {
-		key    StrategyKey
+		key    strategyKey
 		scores [memMaxVariants]int8
 		last   int64
 	}
@@ -447,7 +447,7 @@ func (m *memory) Import(r io.Reader) error {
 // becomes now, at the front of the list. Without use the entry is only read
 // and a missing key yields an empty entry that is not stored. The list stays
 // ordered by last use, which Sweep relies on.
-func (sh *memShard) lookup(m *memory, key StrategyKey, now int64, use bool) *memEntry {
+func (sh *memShard) lookup(m *memory, key strategyKey, now int64, use bool) *memEntry {
 	e := sh.m[key]
 	if e != nil && m.expired(e, now) {
 		sh.remove(e)

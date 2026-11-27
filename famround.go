@@ -227,7 +227,7 @@ func (fr *familyRound) execute(_ context.Context) {
 // nomination picks the extra paths. Spraying stops
 // as always, and Confirm stops everything.
 func (fr *familyRound) keepAfterContact(it sendItem) bool {
-	return fr.rt.opts.MaxPaths > 1 && it.stage == txDirect && it.slot == 0 && it.sock == fr.w.primary
+	return fr.rt.opts.Sockets.MaxPaths > 1 && it.stage == txDirect && it.slot == 0 && it.sock == fr.w.primary
 }
 
 // Failure spikes that halt a background round: this many paced

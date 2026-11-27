@@ -21,6 +21,7 @@ import (
 	"github.com/djylb/holepunch/internal/udpwire"
 	"github.com/djylb/holepunch/protocol"
 	"github.com/djylb/holepunch/udpsock"
+	"github.com/djylb/timeshim"
 )
 
 // Socket limits.
@@ -316,10 +317,11 @@ type poolDeps struct {
 	pin    pinSpec
 }
 
-// pinSpec is the pinned port of the primary sockets: Options.LocalPort (0:
+// pinSpec is the pinned port of the primary sockets: Options.Sockets.LocalPort (0:
 // none), the session's SharedPorts (nil: none) and the session codec its
 // members classify with.
 type pinSpec struct {
+	clock              timeshim.Clock
 	shared             *SharedPorts
 	codec              *udpwire.Codec
 	port               uint16
@@ -404,7 +406,7 @@ func (p *socketPool) open(ctx context.Context, fam protocol.Family, laddr netip.
 }
 
 // openPrimary binds the primary socket of family fam on addr: at the
-// pinned port (Options.LocalPort) when there is one, through the shared
+// pinned port (Options.Sockets.LocalPort) when there is one, through the shared
 // ports when the session has them.
 func (p *socketPool) openPrimary(ctx context.Context, fam protocol.Family, addr netip.Addr) (*udpSock, error) {
 	laddr := netip.AddrPortFrom(addr, p.pin.port)
@@ -413,8 +415,8 @@ func (p *socketPool) openPrimary(ctx context.Context, fam protocol.Family, addr 
 	}
 	return p.openWith(ctx, fam, PurposeProbe, nat.IndexPrimary, primaryRecvBuffer, func() (net.PacketConn, error) {
 		conn, err := p.listenPinned(ctx, fam, laddr)
-		if err != nil && udpsock.IsPortUnavailable(err) {
-			err = fmt.Errorf("%w: %w", ErrLocalPortUnavailable, err)
+		if err != nil && udpsock.IsPortInUse(err) {
+			err = fmt.Errorf("%w: %w", ErrLocalPortInUse, err)
 		}
 		return conn, err
 	})
@@ -430,7 +432,7 @@ func (p *socketPool) listenPinned(ctx context.Context, fam protocol.Family, ladd
 	if err := faultinject.Point(fiProbeBind); err != nil {
 		return nil, err
 	}
-	c, err := p.pin.shared.join(ctx, p.netw, famNetwork(fam), laddr, sharedDecoder(p.pin.codec), p.pin.acceptSTUNEnvelope)
+	c, err := p.pin.shared.join(ctx, Env{Net: p.netw, Clock: p.pin.clock}, famNetwork(fam), laddr, sharedDecoder(p.pin.codec), p.pin.acceptSTUNEnvelope)
 	if err != nil {
 		if _, ok := errors.AsType[*PanicError](err); ok {
 			p.panics.Add(1)
@@ -482,16 +484,30 @@ func (p *socketPool) listen(ctx context.Context, fam protocol.Family, laddr neti
 	if err := faultinject.Point(fiProbeBind); err != nil {
 		return nil, err
 	}
+	conn, err := listenPacket(ctx, p.netw, famNetwork(fam), laddr, purpose)
+	if _, ok := errors.AsType[*PanicError](err); ok {
+		p.panics.Add(1)
+	}
+	return conn, err
+}
+
+// listenPacket takes ownership of any socket the network returns, including
+// a partial bind result. Only a successful, non-nil socket escapes.
+func listenPacket(ctx context.Context, nw Network, family string, addr netip.AddrPort, purpose string) (net.PacketConn, error) {
 	var conn net.PacketConn
 	var err error
 	pe := life.Safe("network.listenpacket", func() {
-		conn, err = p.netw.ListenPacket(ctx, famNetwork(fam), laddr, purpose)
+		conn, err = nw.ListenPacket(ctx, family, addr, purpose)
 	})
 	if pe != nil {
-		p.panics.Add(1)
 		return nil, pe
 	}
 	if err != nil {
+		if !life.IsNil(conn) {
+			var closeErr error
+			pe := life.Safe("socket.close", func() { closeErr = conn.Close() })
+			err = errors.Join(err, closeErr, pe)
+		}
 		return nil, err
 	}
 	if life.IsNil(conn) {

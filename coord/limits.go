@@ -1,8 +1,9 @@
 package coord
 
 import (
-	"crypto/sha256"
-	"fmt"
+	"github.com/djylb/holepunch"
+	"github.com/djylb/holepunch/protocol"
+
 	"hash/maphash"
 	"net/netip"
 	"sync"
@@ -88,12 +89,12 @@ const (
 // contend, and one consistent view of the key table is what bounds it.
 //
 // The key table holds at most Limits.MaxKeys entries of a fixed size (the
-// key is stored as a digest), so its memory is bounded whatever the callers'
+// key length is bounded on admission), so its memory is bounded whatever the callers'
 // keys. An entry no session holds is idle; the housekeeping drops it after 2
 // minutes once its buckets are full, so that "create and close at once"
 // cannot reset the new-session rate. A new key in a full table evicts the
-// entry idle the longest; when every entry is held, NewSession is refused
-// with ErrBusy (dimension "keys").
+// entry idle the longest; when every entry is held, session creation is refused
+// with server_busy (dimension "keys").
 type limiter struct {
 	dest               map[uint64]*bucket
 	seed               maphash.Seed
@@ -108,19 +109,17 @@ type limiter struct {
 	keys    map[limitKey]*keyEntry
 	idle    keyList // the entries no session holds, longest idle first
 	evicted int64   // idle entries evicted for a new key
-	full    int64   // NewSession calls refused: every entry held
+	full    int64   // session creation calls refused: every entry held
 }
 
-// limitKey names a key's entry: its role and the first 16 bytes of the
-// key's SHA-256, so that an entry's size does not depend on the key.
+// limitKey distinguishes every byte of the bounded authenticated identity.
 type limitKey struct {
 	role int
-	sum  [16]byte
+	id   string
 }
 
 func keyOf(role int, key string) limitKey {
-	sum := sha256.Sum256([]byte(key))
-	return limitKey{role: role, sum: [16]byte(sum[:16])}
+	return limitKey{role: role, id: key}
 }
 
 type keyEntry struct {
@@ -182,19 +181,35 @@ func newLimiter(lim Limits, now time.Time) *limiter {
 		keys: make(map[limitKey]*keyEntry)}
 }
 
-// busyError is the ErrBusy of a refused NewSession.
+// busyError records the admission limit and when its quota becomes available.
 func busyError(dim string, wait time.Duration) error {
-	return fmt.Errorf("%w: %s limit, retry after %v", ErrBusy, dim, wait.Round(time.Millisecond))
+	return &holepunch.Error{Reason: protocol.ReasonServerBusy, Detail: protocol.Detail(dim), RetryAfter: wait, Err: errBusy}
+}
+
+// beginAdmission bounds policy execution before either peer is disclosed.
+func (l *limiter) beginAdmission() (quota, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.lim.MaxPending >= 0 && l.pending >= l.lim.MaxPending {
+		return quota{}, busyError("pending", time.Second)
+	}
+	l.pending++
+	return quota{pending: true}, nil
 }
 
 // reserve admits a new session: per key the initiator concurrency and rate
 // and the responder concurrency (both keys are reserved before the
 // responder is told), then the global count, pending count and rate. It is
 // all or nothing — a refusal takes no rate token either; on refusal it
-// returns the refused dimension and an ErrBusy error.
+// returns the refused dimension and a server_busy error.
 func (l *limiter) reserve(now time.Time, keys [2]string) (q quota, dim string, err error) {
+	return l.reserveSession(now, keys, nil)
+}
+
+func (l *limiter) reserveSession(now time.Time, keys [2]string, permit *quota) (q quota, dim string, err error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	prepaid := permit != nil && permit.pending
 	var held []*keyEntry
 	defer func() {
 		// Whatever stops the reservation, a refusal or a panic, returns the
@@ -238,7 +253,7 @@ func (l *limiter) reserve(now time.Time, keys [2]string) (q quota, dim string, e
 	switch {
 	case l.active >= l.lim.MaxSessions:
 		return refuse("sessions", time.Second)
-	case l.lim.MaxPending >= 0 && l.pending >= l.lim.MaxPending:
+	case !prepaid && l.lim.MaxPending >= 0 && l.pending >= l.lim.MaxPending:
 		return refuse("pending", time.Second)
 	}
 	if ok, wait := l.newRate.take(now, 1); !ok {
@@ -248,7 +263,11 @@ func (l *limiter) reserve(now time.Time, keys [2]string) (q quota, dim string, e
 		keyRate.take(now, 1) // checked above, under the same lock and instant
 	}
 	l.active++
-	l.pending++
+	if prepaid {
+		permit.pending = false
+	} else {
+		l.pending++
+	}
 	return quota{keys: keys, pending: true, held: true}, "", nil
 }
 
@@ -317,7 +336,7 @@ func allowance(n int, period time.Duration, now time.Time) bucket {
 	return bucket{tokens: float64(n), last: now, rate: float64(n) / period.Seconds(), burst: float64(n)}
 }
 
-// leavePending ends q's created/binding phase (the second Attach, or the end
+// leavePending ends q's created/binding phase (the second binding, or the end
 // of the session).
 func (l *limiter) leavePending(q *quota) {
 	if !q.pending {

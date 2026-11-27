@@ -19,16 +19,16 @@ import (
 
 // newMem returns a strategy memory on a fake clock; the memory reads only
 // its Now.
-func newMem(t *testing.T, cfg StrategyMemoryConfig) (*memory, *timeshim.Fake) {
+func newMem(t *testing.T, cfg strategyMemoryConfig) (*memory, *timeshim.Fake) {
 	t.Helper()
 	clk := timeshim.NewFake(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
 	cfg.Clock = clk
-	return NewStrategyMemory(cfg).(*memory), clk
+	return newStrategyMemory(cfg).(*memory), clk
 }
 
 func TestStrategyMemoryScores(t *testing.T) {
-	m, clk := newMem(t, StrategyMemoryConfig{Salt: []byte("salt")})
-	key := StrategyKey{1}
+	m, clk := newMem(t, strategyMemoryConfig{Salt: []byte("salt")})
+	key := strategyKey{1}
 	ladder := []plan.VariantID{3, 4, 5}
 	if got := m.Recommend(key, ladder); !slices.Equal(got, ladder) {
 		t.Fatalf("unknown key: %v", got)
@@ -36,43 +36,43 @@ func TestStrategyMemoryScores(t *testing.T) {
 	if m.Score(key, 3) != -1 { // the first recommendation rotates
 		t.Fatalf("rotation: %d", m.Score(key, 3))
 	}
-	m.Report(key, 5, MemSuccess)
-	m.Report(key, 4, MemFailure)
-	m.Report(key, 4, MemNeutral)
+	m.Report(key, 5, memSuccess)
+	m.Report(key, 4, memFailure)
+	m.Report(key, 4, memNeutral)
 	if got := m.Recommend(key, ladder); !slices.Equal(got, []plan.VariantID{5, 3, 4}) {
 		t.Fatalf("ordered: %v", got)
 	}
 	for range 10 {
 		clk.Advance(time.Minute)
-		m.Report(key, 5, MemSuccess)
+		m.Report(key, 5, memSuccess)
 	}
 	if m.Score(key, 5) != 10 {
 		t.Fatalf("ceiling: %d", m.Score(key, 5))
 	}
 	for range 30 {
 		clk.Advance(time.Minute)
-		m.Report(key, 3, MemFailure)
+		m.Report(key, 3, memFailure)
 	}
 	if m.Score(key, 3) != -10 {
 		t.Fatalf("floor: %d", m.Score(key, 3))
 	}
 	// At most 6 reports per key and minute.
-	k2 := StrategyKey{2}
+	k2 := strategyKey{2}
 	for range 9 {
-		m.Report(k2, 1, MemSuccess)
+		m.Report(k2, 1, memSuccess)
 	}
 	if m.Score(k2, 1) != 10 { // 6 × 2, capped at 10
 		t.Fatalf("rate limit: %d", m.Score(k2, 1))
 	}
-	k3 := StrategyKey{3}
+	k3 := strategyKey{3}
 	for range 9 {
-		m.Report(k3, 1, MemFailure)
+		m.Report(k3, 1, memFailure)
 	}
 	if m.Score(k3, 1) != -6 {
 		t.Fatalf("rate limit: %d", m.Score(k3, 1))
 	}
 	// Variants beyond the score array have no memory.
-	m.Report(key, 40, MemSuccess)
+	m.Report(key, 40, memSuccess)
 	if m.Score(key, 40) != 0 {
 		t.Fatal("variant 40 scored")
 	}
@@ -82,54 +82,54 @@ func TestStrategyMemoryScores(t *testing.T) {
 }
 
 func TestStrategyMemoryTTLAndSweep(t *testing.T) {
-	m, clk := newMem(t, StrategyMemoryConfig{TTL: time.Minute}) // clamped to 1 h
+	m, clk := newMem(t, strategyMemoryConfig{TTL: time.Minute}) // clamped to 1 h
 	for i := range 5 {
-		m.Report(StrategyKey{byte(i)}, 1, MemSuccess)
+		m.Report(strategyKey{byte(i)}, 1, memSuccess)
 	}
 	if m.len() != 5 {
 		t.Fatalf("len %d", m.len())
 	}
 	clk.Advance(30 * time.Minute)
-	m.Report(StrategyKey{0}, 1, MemSuccess) // refreshed
+	m.Report(strategyKey{0}, 1, memSuccess) // refreshed
 	clk.Advance(31 * time.Minute)
-	if m.Score(StrategyKey{1}, 1) != 0 {
+	if m.Score(strategyKey{1}, 1) != 0 {
 		t.Fatal("expired entry still scored")
 	}
 	if n := m.Sweep(clk.Now(), 1024); n != 3 || m.len() != 1 { // key 1 was dropped by the lookup above
 		t.Fatalf("sweep removed %d, len %d", n, m.len())
 	}
-	if m.Score(StrategyKey{0}, 1) != 4 {
-		t.Fatalf("live entry %d", m.Score(StrategyKey{0}, 1))
+	if m.Score(strategyKey{0}, 1) != 4 {
+		t.Fatalf("live entry %d", m.Score(strategyKey{0}, 1))
 	}
 }
 
 func TestStrategyMemoryEviction(t *testing.T) {
-	m, _ := newMem(t, StrategyMemoryConfig{MaxEntries: 4, Shards: 1})
+	m, _ := newMem(t, strategyMemoryConfig{MaxEntries: 4, Shards: 1})
 	for i := range 6 {
-		m.Report(StrategyKey{byte(i)}, 1, MemSuccess)
+		m.Report(strategyKey{byte(i)}, 1, memSuccess)
 	}
-	if m.len() != 4 || m.Score(StrategyKey{0}, 1) != 0 || m.Score(StrategyKey{5}, 1) != 2 {
+	if m.len() != 4 || m.Score(strategyKey{0}, 1) != 0 || m.Score(strategyKey{5}, 1) != 2 {
 		t.Fatalf("len %d", m.len())
 	}
 }
 
 func TestStrategyMemoryExportImport(t *testing.T) {
-	m, clk := newMem(t, StrategyMemoryConfig{Salt: []byte("s")})
+	m, clk := newMem(t, strategyMemoryConfig{Salt: []byte("s")})
 	for i := range 20 {
-		m.Report(StrategyKey{byte(i)}, plan.VariantID(i%5+1), MemSuccess)
+		m.Report(strategyKey{byte(i)}, plan.VariantID(i%5+1), memSuccess)
 		clk.Advance(time.Second)
 	}
 	var buf bytes.Buffer
 	if err := m.Export(&buf); err != nil {
 		t.Fatal(err)
 	}
-	m2, clk2 := newMem(t, StrategyMemoryConfig{Salt: []byte("s")})
+	m2, clk2 := newMem(t, strategyMemoryConfig{Salt: []byte("s")})
 	clk2.Advance(20 * time.Second)
 	if err := m2.Import(bytes.NewReader(buf.Bytes())); err != nil {
 		t.Fatal(err)
 	}
 	for i := range 20 {
-		if m2.Score(StrategyKey{byte(i)}, plan.VariantID(i%5+1)) != 2 {
+		if m2.Score(strategyKey{byte(i)}, plan.VariantID(i%5+1)) != 2 {
 			t.Fatalf("entry %d lost", i)
 		}
 	}
@@ -150,7 +150,7 @@ func TestStrategyMemoryExportImport(t *testing.T) {
 	if err := m.Export(&empty); err != nil || empty.Len() != 9 {
 		t.Fatalf("export of expired entries: %d bytes, %v", empty.Len(), err)
 	}
-	m3, clk3 := newMem(t, StrategyMemoryConfig{})
+	m3, clk3 := newMem(t, strategyMemoryConfig{})
 	clk3.Advance(100 * time.Hour)
 	if err := m3.Import(bytes.NewReader(buf.Bytes())); err != nil || m3.len() != 0 {
 		t.Fatalf("expired import: %d, %v", m3.len(), err)
@@ -158,21 +158,21 @@ func TestStrategyMemoryExportImport(t *testing.T) {
 }
 
 func TestDeriveStrategyKey(t *testing.T) {
-	a := StrategySide{IPPrefix: netip.MustParsePrefix("203.0.113.10/32"), ClassBits: 7}
-	b := StrategySide{IPPrefix: netip.MustParsePrefix("2001:db8::/64"), ClassBits: 9}
-	k := DeriveStrategyKey([]byte("salt"), a, b)
-	if k != DeriveStrategyKey([]byte("salt"), a, b) || k == DeriveStrategyKey([]byte("salt"), b, a) ||
-		k == DeriveStrategyKey([]byte("pepper"), a, b) {
+	a := strategySide{IPPrefix: netip.MustParsePrefix("203.0.113.10/32"), ClassBits: 7}
+	b := strategySide{IPPrefix: netip.MustParsePrefix("2001:db8::/64"), ClassBits: 9}
+	k := deriveStrategyKey([]byte("salt"), a, b)
+	if k != deriveStrategyKey([]byte("salt"), a, b) || k == deriveStrategyKey([]byte("salt"), b, a) ||
+		k == deriveStrategyKey([]byte("pepper"), a, b) {
 		t.Fatal("key derivation")
 	}
 	if len(k.String()) != 32 {
 		t.Fatalf("hex %q", k.String())
 	}
-	var nm NoMemory
+	var nm noMemory
 	if got := nm.Recommend(k, []plan.VariantID{1, 2}); !slices.Equal(got, []plan.VariantID{1, 2}) {
 		t.Fatal("NoMemory order")
 	}
-	nm.Report(k, 1, MemSuccess)
+	nm.Report(k, 1, memSuccess)
 	tr := protocol.Traits{Mapping: protocol.MapEIM}
 	if nm.Apply(natprobe.TraitsKey{}, tr) != tr {
 		t.Fatal("NoMemory Apply")
@@ -184,11 +184,11 @@ func TestDeriveStrategyKey(t *testing.T) {
 // NoContact rounds lose, aborted sessions report nothing, and the same pair
 // of exits gets the same key whichever side initiates.
 func TestMemoryFeedback(t *testing.T) {
-	m, _ := newMem(t, StrategyMemoryConfig{})
-	r := newRig(t, func(c *Config) { c.Memory = m })
-	run := func(swap bool, rounds int, confirm bool) Result {
+	m, _ := newMem(t, strategyMemoryConfig{})
+	r := newRig(t, func(c *engineConfig) { c.Memory = m })
+	run := func(swap bool, rounds int, confirm bool) sessionResult {
 		t.Helper()
-		p := r.pair(SessionOptions{})
+		p := r.pair(sessionOptions{})
 		fams := [2]simclient.Family{fam(0, simclient.OpenTraits), fam(1, simclient.OpenTraits)}
 		if swap {
 			fams[0], fams[1] = fams[1], fams[0]
@@ -216,7 +216,7 @@ func TestMemoryFeedback(t *testing.T) {
 	if key == "" || res.Rounds[0].Class != plan.RoundNoContact || res.Winner.Round != 2 {
 		t.Fatalf("result %+v", res)
 	}
-	var k StrategyKey
+	var k strategyKey
 	kb, _ := hex.DecodeString(key)
 	copy(k[:], kb)
 	if m.Score(k, res.Rounds[1].Variant) != 2 || m.Score(k, res.Rounds[0].Variant) != -2 {
@@ -232,13 +232,13 @@ func TestMemoryFeedback(t *testing.T) {
 }
 
 // panicMemory panics in Recommend: the session goes on without memory.
-type panicMemory struct{ NoMemory }
+type panicMemory struct{ noMemory }
 
-func (panicMemory) Recommend(StrategyKey, []plan.VariantID) []plan.VariantID { panic("memory") }
+func (panicMemory) Recommend(strategyKey, []plan.VariantID) []plan.VariantID { panic("memory") }
 
 func TestMemoryPanicIgnored(t *testing.T) {
-	r := newRig(t, func(c *Config) { c.Memory = panicMemory{} })
-	p := r.pair(SessionOptions{})
+	r := newRig(t, func(c *engineConfig) { c.Memory = panicMemory{} })
+	p := r.pair(sessionOptions{})
 	p.summaries()
 	p.s.Abort(protocol.ReasonCanceled, "")
 	r.wait(p.s)
@@ -247,31 +247,31 @@ func TestMemoryPanicIgnored(t *testing.T) {
 	}
 }
 
-// TestStrategySalt: keys for a custom memory use Config.StrategySalt, so
+// TestStrategySalt: keys for a custom memory use engineConfig.StrategySalt, so
 // coordinators that share the memory and the salt derive the same keys;
-// without it each Coordinator draws its own; the built-in memory keeps its
+// without it each coordinator draws its own; the built-in memory keeps its
 // own salt.
 func TestStrategySalt(t *testing.T) {
 	salt := []byte("one salt for every coordinator")
-	mk := func(cfg Config) *Coordinator {
+	mk := func(cfg engineConfig) *coordinator {
 		cfg.NoObserver = true // relay-only: no registry needed
-		c, err := New(cfg)
+		c, err := newEngine(cfg)
 		if err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = c.Close() })
 		return c
 	}
-	a, b := mk(Config{Memory: NoMemory{}, StrategySalt: salt}), mk(Config{Memory: NoMemory{}, StrategySalt: salt})
+	a, b := mk(engineConfig{Memory: noMemory{}, StrategySalt: salt}), mk(engineConfig{Memory: noMemory{}, StrategySalt: salt})
 	if !bytes.Equal(a.salt, salt) || !bytes.Equal(b.salt, salt) {
 		t.Fatal("the shared salt is not used")
 	}
-	c, d := mk(Config{Memory: NoMemory{}}), mk(Config{Memory: NoMemory{}})
+	c, d := mk(engineConfig{Memory: noMemory{}}), mk(engineConfig{Memory: noMemory{}})
 	if len(c.salt) != memSaltSize || bytes.Equal(c.salt, d.salt) {
 		t.Fatal("no random salt per coordinator")
 	}
 	own := []byte("the memory's own")
-	if e := mk(Config{Memory: NewStrategyMemory(StrategyMemoryConfig{Salt: own}), StrategySalt: salt}); !bytes.Equal(e.salt, own) {
+	if e := mk(engineConfig{Memory: newStrategyMemory(strategyMemoryConfig{Salt: own}), StrategySalt: salt}); !bytes.Equal(e.salt, own) {
 		t.Fatal("the built-in memory's salt was replaced")
 	}
 }
@@ -280,11 +280,11 @@ func TestStrategySalt(t *testing.T) {
 // memory keeps MaxEntries keys.
 func TestStrategyMemoryShards(t *testing.T) {
 	const n = 512
-	m, _ := newMem(t, StrategyMemoryConfig{MaxEntries: n, Shards: n})
+	m, _ := newMem(t, strategyMemoryConfig{MaxEntries: n, Shards: n})
 	for i := range n {
-		var k StrategyKey
+		var k strategyKey
 		binary.BigEndian.PutUint64(k[:8], uint64(i))
-		m.Report(k, 1, MemSuccess)
+		m.Report(k, 1, memSuccess)
 	}
 	if got := m.len(); got != n {
 		t.Fatalf("%d entries kept of %d", got, n)
@@ -295,23 +295,23 @@ func TestStrategyMemoryShards(t *testing.T) {
 // sweep from its old end finds every expired entry. Reading a score is no
 // use; a report over the rate is one.
 func TestStrategyMemorySweepOrder(t *testing.T) {
-	m, clk := newMem(t, StrategyMemoryConfig{TTL: time.Hour, Shards: 1, ReportsPerMin: 1})
-	a, b := StrategyKey{1}, StrategyKey{2}
-	m.Report(a, 1, MemSuccess)
+	m, clk := newMem(t, strategyMemoryConfig{TTL: time.Hour, Shards: 1, ReportsPerMin: 1})
+	a, b := strategyKey{1}, strategyKey{2}
+	m.Report(a, 1, memSuccess)
 	clk.Advance(30 * time.Minute)
-	m.Report(b, 1, MemSuccess)
+	m.Report(b, 1, memSuccess)
 	m.Score(a, 1)
 	clk.Advance(31 * time.Minute)
 	if n := m.Sweep(clk.Now(), 1024); n != 1 || m.len() != 1 || m.Score(b, 1) != 2 {
 		t.Fatalf("score read: sweep removed %d, %d left; want the expired entry gone", n, m.len())
 	}
 
-	m, clk = newMem(t, StrategyMemoryConfig{TTL: time.Hour, Shards: 1, ReportsPerMin: 1})
-	m.Report(a, 1, MemSuccess)
+	m, clk = newMem(t, strategyMemoryConfig{TTL: time.Hour, Shards: 1, ReportsPerMin: 1})
+	m.Report(a, 1, memSuccess)
 	clk.Advance(30 * time.Second)
-	m.Report(b, 1, MemSuccess)
+	m.Report(b, 1, memSuccess)
 	clk.Advance(10 * time.Second)
-	m.Report(a, 1, MemSuccess) // over the rate: no score, but a use
+	m.Report(a, 1, memSuccess) // over the rate: no score, but a use
 	clk.Advance(time.Hour - 5*time.Second)
 	if n := m.Sweep(clk.Now(), 1024); n != 1 || m.len() != 1 || m.Score(a, 1) != 2 {
 		t.Fatalf("report over the rate: sweep removed %d, %d left; want the entry it used kept", n, m.len())
@@ -319,9 +319,9 @@ func TestStrategyMemorySweepOrder(t *testing.T) {
 }
 
 // reversingMemory recommends the ladder reversed, in place.
-type reversingMemory struct{ NoMemory }
+type reversingMemory struct{ noMemory }
 
-func (reversingMemory) Recommend(_ StrategyKey, ladder []plan.VariantID) []plan.VariantID {
+func (reversingMemory) Recommend(_ strategyKey, ladder []plan.VariantID) []plan.VariantID {
 	slices.Reverse(ladder)
 	return ladder
 }
@@ -329,8 +329,8 @@ func (reversingMemory) Recommend(_ StrategyKey, ladder []plan.VariantID) []plan.
 // TestMemoryGetsLadderCopy: a memory that reorders the ladder it is given
 // reorders the session's order, not the classification's ladder.
 func TestMemoryGetsLadderCopy(t *testing.T) {
-	r := newRig(t, func(c *Config) { c.Memory = reversingMemory{} })
-	p := r.pair(SessionOptions{})
+	r := newRig(t, func(c *engineConfig) { c.Memory = reversingMemory{} })
+	p := r.pair(sessionOptions{})
 	p.summaries()
 	p.s.mu.Lock()
 	ladder, order := slices.Clone(p.s.st.plan.cls.Ladder), slices.Clone(p.s.st.plan.order)
@@ -346,17 +346,17 @@ func TestMemoryGetsLadderCopy(t *testing.T) {
 // scriptedMemory is a StrategyMemory other than the built-in one: it
 // recommends the ladder reversed and scores from a fixed table.
 type scriptedMemory struct {
-	NoMemory
+	noMemory
 	scores func(plan.VariantID) int
 }
 
-func (scriptedMemory) Recommend(_ StrategyKey, ladder []plan.VariantID) []plan.VariantID {
+func (scriptedMemory) Recommend(_ strategyKey, ladder []plan.VariantID) []plan.VariantID {
 	out := slices.Clone(ladder)
 	slices.Reverse(out)
 	return out
 }
 
-func (m scriptedMemory) Score(_ StrategyKey, v plan.VariantID) int { return m.scores(v) }
+func (m scriptedMemory) Score(_ strategyKey, v plan.VariantID) int { return m.scores(v) }
 
 // TestCustomMemorySemantics: a memory of the caller's own gets what the
 // built-in one gets through the interface — a proven first variant is a
@@ -393,8 +393,8 @@ func TestCustomMemorySemantics(t *testing.T) {
 		{"failed", func(plan.VariantID) int { return -1 }, false, false, false},
 		{"background only", only(slow), false, false, true},
 	} {
-		r := newRig(t, func(cfg *Config) { cfg.Memory = scriptedMemory{scores: c.scores} })
-		p := r.pair(SessionOptions{})
+		r := newRig(t, func(cfg *engineConfig) { cfg.Memory = scriptedMemory{scores: c.scores} })
+		p := r.pair(sessionOptions{})
 		sums := p.summaries()
 		p.s.mu.Lock()
 		st := p.s.st.plan

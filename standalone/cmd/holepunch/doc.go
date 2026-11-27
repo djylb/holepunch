@@ -5,7 +5,7 @@
 // Usage:
 //
 //	holepunch host    -server ADDR -pin PIN -id ID -target HOST:PORT [-target ...]
-//	holepunch connect -server ADDR -pin PIN -id ID -listen 127.0.0.1:PORT [-target HOST:PORT]
+//	holepunch connect -server ADDR -pin PIN -id ID -listen LISTEN_ADDR [-target HOST:PORT]
 //
 // Both take -auth-token, -ca (instead of -pin), -server-name, -local-ip,
 // -local-interface, -portmap and -debug. The host's first -target is the

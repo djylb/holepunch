@@ -8,11 +8,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/djylb/holepunch/internal/goroutines"
+	"github.com/djylb/holepunch/holepunchtest"
 	"github.com/djylb/holepunch/standalone/internal/tlsid"
 )
 
-func TestMain(m *testing.M) { goroutines.VerifyTestMain(m) }
+func TestMain(m *testing.M) { holepunchtest.VerifyTestMain(m) }
 
 func parse(t *testing.T, args ...string) *Flags {
 	t.Helper()
@@ -33,13 +33,13 @@ func TestConfig(t *testing.T) {
 	local := netip.IPv6Loopback()
 	server := netip.AddrPortFrom(local, 4343).String()
 	f := parse(t, "-server", server, "-pin", pin, "-auth-token", pin, "-local-ip", local.String(), "-local-interface", "en0", "-portmap", "-exclude-overlay", "-accept-background")
-	cfg, cleanup, err := f.Config(nil)
+	cfg, cleanup, err := f.config(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer cleanup()
-	if cfg.Server != server || cfg.AuthToken != pin || cfg.Session.LocalAddr != local ||
-		!cfg.Session.AcceptBackground || cfg.Session.PortMapper == nil || cfg.Session.LocalInterface != "en0" || !cfg.Session.ExcludeOverlay || !cfg.TLS.InsecureSkipVerify || cfg.TLS.VerifyConnection == nil {
+	if cfg.Server != server || cfg.AuthToken != pin || len(cfg.Sockets.LocalAddrs) != 1 || cfg.Sockets.LocalAddrs[0] != local ||
+		cfg.InteractiveOnly || cfg.Sockets.PortMapper == nil || cfg.Sockets.LocalInterface != "en0" || !cfg.Sockets.ExcludeOverlay || !cfg.TLS.InsecureSkipVerify || cfg.TLS.VerifyConnection == nil {
 		t.Fatalf("config %+v", cfg)
 	}
 
@@ -56,18 +56,18 @@ func TestConfig(t *testing.T) {
 		{"-server", "h:1", "-ca", filepath.Join(dir, "missing.pem")},
 		{"-server", "h:1", "-local-ip", "nope"},
 	} {
-		if _, cleanup, err := parse(t, args...).Config(nil); err == nil {
+		if _, cleanup, err := parse(t, args...).config(nil); err == nil {
 			t.Errorf("%v accepted", args)
 		} else {
 			cleanup()
 		}
 	}
-	cfg, cleanup2, err := parse(t, "-server", "h:1").Config(nil)
+	cfg, cleanup2, err := parse(t, "-server", "h:1").config(nil)
 	if err != nil {
 		t.Fatalf("system roots: %v", err)
 	}
 	cleanup2()
-	if cfg.Session.AcceptBackground || cfg.TLS.InsecureSkipVerify || cfg.Session.PortMapper != nil {
+	if !cfg.InteractiveOnly || cfg.TLS.InsecureSkipVerify || cfg.Sockets.PortMapper != nil {
 		t.Fatalf("system roots: %+v", cfg.TLS)
 	}
 }

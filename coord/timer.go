@@ -16,18 +16,18 @@ import (
 // the lock: a reliable frame that does not fit the write queue loses the link
 // (stalled), any other error means the write side already stopped, which the
 // link's Done reports.
-func (s *Session) sendMarkedLocked(r int, m protocol.Message, mark *atomic.Int64, timing *controlwire.WriteTiming) effects {
+func (s *session) sendMarkedLocked(r int, m protocol.Message, mark *atomic.Int64, timing *controlwire.WriteTiming, queued time.Time) effects {
 	f, err := msgframe.Encode(m)
 	if err != nil {
-		return effects{term: &terminal{code: protocol.ReasonInternal, detail: trunc.String("encode: "+err.Error(), protocol.MaxDetail)}}
+		return effects{term: &terminal{code: protocol.ReasonInternal, detail: protocol.Detail(trunc.String("encode: "+err.Error(), protocol.MaxDetail))}}
 	}
 	var fx effects
-	fx.sendErr[r] = s.st.links[r].conn.SendMarked(f, s.epoch, mark, timing)
+	fx.sendErr[r] = s.st.links[r].conn.SendMarked(f, s.epoch, mark, timing, queued)
 	return fx
 }
 
 // sendPingLocked writes the next ping of link r (at most 8 per link).
-func (s *Session) sendPingLocked(r int) effects {
+func (s *session) sendPingLocked(r int) effects {
 	l := s.st.links[r]
 	if l.ping.sent >= pingsPerLink {
 		return effects{}
@@ -35,11 +35,11 @@ func (s *Session) sendPingLocked(r int) effects {
 	l.ping.sent++
 	s.st.ctr.PingsSent++
 	seq := l.ping.sent
-	return s.sendMarkedLocked(r, protocol.Ping{Seq: seq}, &l.markPing[seq], nil)
+	return s.sendMarkedLocked(r, protocol.Ping{Seq: seq}, &l.markPing[seq], nil, time.Time{})
 }
 
 // cancelPingsLocked ends the pings of a waiting phase on both links.
-func (s *Session) cancelPingsLocked(phase int) {
+func (s *session) cancelPingsLocked(phase int) {
 	for _, l := range s.st.links {
 		if l != nil && l.ping.phase == phase {
 			l.ping.cancel()
@@ -49,9 +49,9 @@ func (s *Session) cancelPingsLocked(phase int) {
 
 // rearmLocked points the session's single timer at its nearest event: the
 // stage deadline, the lifetime cap, a ping, or pending sandwich events.
-func (s *Session) rearmLocked(now time.Duration) {
+func (s *session) rearmLocked(now time.Duration) {
 	st := &s.st
-	if st.state == StateClosed {
+	if st.state == stateClosed {
 		return
 	}
 	next := min(st.deadline, st.expireAt)
@@ -66,7 +66,56 @@ func (s *Session) rearmLocked(now time.Duration) {
 	if st.refresh.pending {
 		next = min(next, st.refresh.until)
 	}
-	s.timer.Reset(max(next-now, 0))
+	s.timerAt = next
+	s.timerDirty = true
+}
+
+// flushTimer applies the latest requested deadline outside the session lock.
+// Concurrent rearming (including a synchronous call into the host from an
+// injected clock) leaves the latest request for the current updater.
+func (s *session) flushTimer() {
+	s.mu.Lock()
+	if s.timerApplying || !s.timerDirty {
+		s.mu.Unlock()
+		return
+	}
+	s.timerApplying = true
+	s.mu.Unlock()
+	released := false
+	defer func() {
+		if !released {
+			s.mu.Lock()
+			s.timerApplying = false
+			s.mu.Unlock()
+		}
+	}()
+	for {
+		s.mu.Lock()
+		if !s.timerDirty {
+			s.timerApplying = false
+			s.mu.Unlock()
+			released = true
+			return
+		}
+		s.timerDirty = false
+		t, at, closed := s.timer, s.timerAt, s.st.state == stateClosed
+		s.mu.Unlock()
+		if closed {
+			if t != nil {
+				t.Stop()
+			}
+			continue
+		}
+		d := max(s.at(at).Sub(s.c.set.clock.Now()), 0)
+		if t != nil {
+			t.Reset(d)
+			continue
+		}
+		t = s.c.set.clock.AfterFunc(d, s.onTimer)
+		s.mu.Lock()
+		s.timer = t
+		s.mu.Unlock()
+	}
 }
 
 // onTimer is the session timer's callback. It never runs user code: it
@@ -75,7 +124,7 @@ func (s *Session) rearmLocked(now time.Duration) {
 // planning. A callback that finds nothing due (it fired early, or the timer
 // was pushed back meanwhile) only re-arms. It runs on the clock's goroutine,
 // so all of its work, the effects included, is inside its recover boundary.
-func (s *Session) onTimer() {
+func (s *session) onTimer() {
 	if !s.acquire() {
 		return
 	}
@@ -88,12 +137,12 @@ func (s *Session) onTimer() {
 	})
 }
 
-func (s *Session) timerLocked(now time.Duration) effects {
+func (s *session) timerLocked(now time.Duration) effects {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	st := &s.st
 	var fx effects
-	if st.state == StateClosed {
+	if st.state == stateClosed {
 		return fx
 	}
 	if len(st.sand.box) > 0 {
@@ -122,7 +171,7 @@ func (s *Session) timerLocked(now time.Duration) effects {
 }
 
 // deadlineLocked is what the stage deadline means in each state.
-func (s *Session) deadlineLocked(now time.Duration) effects {
+func (s *session) deadlineLocked(now time.Duration) effects {
 	st := &s.st
 	var fx effects
 	if st.deferred != nil {
@@ -130,19 +179,19 @@ func (s *Session) deadlineLocked(now time.Duration) effects {
 		return fx
 	}
 	switch st.state {
-	case StateCreated, StateBinding:
+	case stateCreated, stateBinding:
 		fx.end(&terminal{code: protocol.ReasonPeerOffline, detail: detailJoinTimeout, failed: missing(st.links[0] != nil, st.links[1] != nil)})
-	case StateProbing:
+	case stateProbing:
 		if st.plan.planning {
 			fx.end(&terminal{code: protocol.ReasonInternal, detail: detailPlannerTimeout})
 			return fx
 		}
 		fx.end(&terminal{code: protocol.ReasonProbeTimeout, failed: missing(s.plannableLocked(0), s.plannableLocked(1)),
 			notifyFailed: true})
-	case StateSummarized:
+	case stateSummarized:
 		fx.end(&terminal{code: protocol.ReasonNotSynchronized, failed: missing(st.ready[0], st.ready[1]),
 			notifyFailed: true})
-	case StatePunching:
+	case statePunching:
 		switch {
 		case now >= st.rounds.punchDeadline && st.plan.planning:
 			fx.end(&terminal{code: protocol.ReasonInternal, detail: detailPlannerTimeout})
@@ -157,7 +206,7 @@ func (s *Session) deadlineLocked(now time.Duration) effects {
 		case !st.rounds.cur.evaluating:
 			fx.merge(s.endRoundLocked(now))
 		}
-	case StateConfirming:
+	case stateConfirming:
 		fx.end(&terminal{})
 	}
 	return fx

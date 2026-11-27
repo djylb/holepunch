@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -15,6 +14,7 @@ import (
 	"github.com/djylb/holepunch/internal/faultinject"
 	"github.com/djylb/holepunch/internal/goroutines"
 	"github.com/djylb/holepunch/internal/life"
+	"github.com/djylb/holepunch/internal/wiretype"
 	"github.com/djylb/holepunch/nattest"
 	"github.com/djylb/holepunch/protocol"
 )
@@ -31,11 +31,10 @@ type injectCase struct {
 	// progress gives the clients an OnProgress, so that progress.deliver is
 	// hit.
 	progress bool
-	// onClose: the point lies on Coordinator.Close.
+	// onClose: the point lies on Host.Close.
 	onClose bool
-	// late makes the responder join late, so that the coordinator's timer
-	// fires while it waits.
-	late time.Duration
+	// awaitTimer holds the first report so that the session stays in probing.
+	awaitTimer bool
 }
 
 // injectOutcome is what a panic at a point does to a session.
@@ -59,22 +58,16 @@ const (
 	// linkLost: a panic in a control stream's goroutine kills that stream;
 	// the client sees internal or a lost link, its peer the server's notice.
 	linkLost
-	// initiatorInternal: a server panic while the responder has not joined
-	// yet: the initiator fails with internal, the late responder finds the
-	// session gone (its Attach is refused and it sees the link closed).
-	initiatorInternal
-	// noJoin: a panic in Attach leaves the client without a link: it sees
-	// the link closed (control_interrupted), its peer peer_offline at
-	// BindTimeout.
-	noJoin
-	// closeReported: a panic on Coordinator.Close is absorbed by the
+	// bindFailed: a bind failure aborts the whole Pair before any start.
+	bindFailed
+	// closeReported: a panic on Host.Close is absorbed by the
 	// shutdown, which still completes, and Close returns it as a
 	// *life.PanicError.
 	closeReported
 )
 
 func (o injectOutcome) String() string {
-	return [...]string{"absorbed", "client_internal", "client_internal_or_absorbed", "server_internal", "link_lost", "initiator_internal", "no_join", "close_reported"}[o]
+	return [...]string{"absorbed", "client_internal", "client_internal_or_absorbed", "server_internal", "link_lost", "bind_failed", "close_reported"}[o]
 }
 
 // errMapperUnavailable is the answer of the trivial port mapper.
@@ -113,13 +106,12 @@ func injectCases() []injectCase {
 		{point: "progress.deliver", want: absorbed, progress: true},
 		{point: "ctl.read", want: linkLost},
 		{point: "ctl.write", want: linkLost},
-		{point: "coord.attach", want: noJoin},
+		{point: "coord.attach", want: bindFailed},
 		{point: "coord.handle.report", want: serverInternal},
 		{point: "coord.handle.ready", want: serverInternal},
 		{point: "coord.plan", want: serverInternal},
 		{point: "coord.memory", want: absorbed},
-		{point: "coord.timer", want: initiatorInternal, late: 500 * time.Millisecond},
-		{point: "coord.callback", want: absorbed},
+		{point: "coord.timer", want: serverInternal, awaitTimer: true},
 		{point: "coord.finish.notify", want: absorbed},
 		{point: "coord.finish.conns", want: absorbed},
 		{point: "coord.finish.registry", want: absorbed},
@@ -140,7 +132,7 @@ func injectCases() []injectCase {
 // recovered itself (detail panic:<goroutine>, not a notice from the server
 // about its peer).
 func panicked(o *sideResult) bool {
-	return o.herr != nil && o.herr.Reason == protocol.ReasonInternal && o.herr.AbortedBy == "" && strings.HasPrefix(o.herr.Detail, "panic:")
+	return o.herr != nil && o.herr.Reason == protocol.ReasonInternal && o.herr.AbortedBy == "" && strings.HasPrefix(string(o.herr.Detail), "panic:")
 }
 
 // localInternal reports whether a side failed with internal of its own,
@@ -191,20 +183,16 @@ func checkOutcome(want injectOutcome, r *run) error {
 			}
 		}
 		return fmt.Errorf("outcomes %q/%q, want a client with internal or control_interrupted", out[0].reason(), out[1].reason())
-	case initiatorInternal:
-		if out[0].reason() != protocol.ReasonInternal || out[1].reason() != protocol.ReasonControlInterrupted {
-			return fmt.Errorf("outcomes %q/%q, want internal/control_interrupted", out[0].reason(), out[1].reason())
+	case bindFailed:
+		if r.pairErr == nil {
+			return errors.New("binding failed but Pair returned success")
 		}
-	case noJoin:
-		var got []protocol.Reason
-		for _, o := range out {
-			got = append(got, o.reason())
+		for i, o := range out {
+			if o.reason() != protocol.ReasonControlInterrupted || r.taps[i].frames.Load() != 0 {
+				return fmt.Errorf("%s: outcome %q, %d frames, want an interrupted signal before start", roles[i], o.reason(), r.taps[i].frames.Load())
+			}
 		}
-		slices.Sort(got)
-		if !slices.Equal(got, []protocol.Reason{protocol.ReasonControlInterrupted, protocol.ReasonPeerOffline}) {
-			return fmt.Errorf("outcomes %q, want control_interrupted and peer_offline", got)
-		}
-	case closeReported: // the panic shows on Coordinator.Close, which runInject checks
+	case closeReported: // the panic shows on Host.Close, which runInject checks
 	}
 	return nil
 }
@@ -225,14 +213,16 @@ func runInject(t *testing.T, ic injectCase, seed int64) (v []string) {
 			sides[i].pm = noGateway{}
 		}
 	}
-	spec := sessionSpec{late: ic.late}
+	var spec sessionSpec
+	if ic.awaitTimer {
+		spec.prepare = func(r *run) {
+			r.taps[0].holdNext(toServer, wiretype.ProbeReport, nil)
+		}
+	}
 	if ic.progress {
 		spec.onProgress = [2]func(protocol.Progress){func(protocol.Progress) {}, func(protocol.Progress) {}}
 	}
-	r, err := newRun(w, sides, spec)
-	if err != nil {
-		return w.abandon(err)
-	}
+	r := newRun(w, sides, spec)
 	start := time.Now()
 	r.execute()
 	cr := &cellRun{c: &cell{name: "inject/" + ic.point, class: classMust}, seed: seed, w: w, sides: sides, r: r}
@@ -257,16 +247,16 @@ func runInject(t *testing.T, ic injectCase, seed int64) (v []string) {
 		if d := oi.end.Sub(start); d > scaled(injectBound) {
 			add("%s: returned after %v", roles[i], d)
 		}
-		if oi.inflight != 0 || (!oi.rdl.IsZero() || !oi.wdl.IsZero()) && !slices.Contains(oi.diag.Warn, protocol.WarnControlUnreturnable) {
-			add("%s: control conn not returned clean", roles[i])
+		if oi.inflight != 0 || oi.closes != 1 {
+			add("%s: signal after Punch: %d reads in flight, %d closes", roles[i], oi.inflight, oi.closes)
 		}
 	}
 	v = append(v, cr.checkResources()...)
-	err = w.close()
+	err := w.close()
 	if ic.want == closeReported {
 		var reported bool
 		if reported, err = takeClosePanic(err, ic.point); !reported {
-			add("Coordinator.Close did not return the panic at %s", ic.point)
+			add("Host.Close did not return the panic at %s", ic.point)
 		}
 	}
 	if err != nil {

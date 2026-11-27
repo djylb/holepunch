@@ -479,7 +479,7 @@ func (s *runState) nextWake(now time.Duration) time.Duration {
 // server failed (or, next, ICMP answered them), probe_timeout otherwise. A
 // STUN server that failed, stayed silent or answered with ICMP changes
 // nothing.
-func (s *runState) finish(failure protocol.Reason, detail string) Result {
+func (s *runState) finish(failure protocol.Reason, detail protocol.Detail) Result {
 	tr := s.table.Classify()
 	if failure == "" && s.mainAcked() == 0 {
 		switch {

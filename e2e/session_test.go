@@ -10,6 +10,7 @@ import (
 	"github.com/djylb/holepunch"
 	"github.com/djylb/holepunch/coord"
 	"github.com/djylb/holepunch/internal/ablation"
+	"github.com/djylb/holepunch/internal/wiretype"
 	"github.com/djylb/holepunch/nattest"
 	"github.com/djylb/holepunch/protocol"
 	"github.com/djylb/timeshim"
@@ -39,11 +40,9 @@ type sessionSpec struct {
 	lightTaps bool // taps that only count frames (load tests)
 	// background runs the session in Background mode: the coordinator
 	// offers it and both clients accept it.
-	background   bool
-	timeouts     *protocol.Timeouts
-	clientPolicy [2]*protocol.Policy
-	onProgress   [2]func(protocol.Progress)
-	clock        [2]timeshim.Clock
+	background bool
+	onProgress [2]func(protocol.Progress)
+	clock      [2]timeshim.Clock
 	// maxPaths is both clients' Options.MaxPaths; 0 is one path.
 	maxPaths int
 	// prepare runs once the links exist and before anything is attached:
@@ -65,9 +64,8 @@ type sideResult struct {
 	host     nattest.HostStats // snapshot once both clients returned, before any use of the socket
 	filtered uint64
 	scanBans uint64
-	attach   error // coord Attach error
-	inflight int   // reads in flight on the control conn after return
-	rdl, wdl time.Time
+	inflight int // reads still in flight after Punch returns
+	closes   int // Signal owns and closes the stream
 	// handed is the application's view of the winning socket, marked as
 	// handed over the moment Punch returned; markErr is why
 	// it could not be marked. extra are the views of the extra paths'
@@ -97,21 +95,21 @@ func (s *sideResult) dur() time.Duration { return s.end.Sub(s.start) }
 
 // run is one session in progress and, once finished, its outcome.
 type run struct {
-	w     *world
-	sides [2]*side
-	spec  sessionSpec
-	s     *coord.Session
-	taps  [2]*tap
-	pipes [2]*nattest.PipeConn // the clients' ends
-	spies [2]*ctlSpy
-	ctx   [2]context.Context
-	stop  [2]context.CancelFunc
-	delay [2]time.Duration
+	w      *world
+	sides  [2]*side
+	spec   sessionSpec
+	parent context.Context
+	taps   [2]*tap
+	pipes  [2]*nattest.PipeConn // the clients' ends
+	spies  [2]*ctlSpy
+	ctx    [2]context.Context
+	stop   [2]context.CancelFunc
+	delay  [2]time.Duration
 
-	out   [2]sideResult
-	res   coord.Result
-	resOK bool
-	done  bool // the coordinator's session ended within the cap
+	out     [2]sideResult
+	res     coord.PairResult
+	pairErr error
+	done    bool // the coordinator's session ended within the cap
 	// skipWinnerCheck: a fault broke the winning path after the handover, so
 	// the winner cannot carry the check packet.
 	skipWinnerCheck bool
@@ -122,19 +120,10 @@ type run struct {
 // cancel cancels a client's context (the cancel fault).
 func (r *run) cancel(i int) { r.stop[i]() }
 
-// newRun creates the session and its links without attaching anything.
-func newRun(w *world, sides [2]*side, spec sessionSpec) (*run, error) {
-	r := &run{w: w, sides: sides, spec: spec}
+// newRun prepares the dedicated links before the Host accepts the pair.
+func newRun(w *world, sides [2]*side, spec sessionSpec) *run {
 	parent := ablation.With(context.Background(), spec.ablation)
-	so := coord.SessionOptions{Parent: parent, Timeouts: spec.timeouts}
-	if spec.background {
-		so.Mode = protocol.ModeBackground
-	}
-	s, err := w.co.NewSession(so)
-	if err != nil {
-		return nil, fmt.Errorf("new session: %w", err)
-	}
-	r.s = s
+	r := &run{w: w, sides: sides, spec: spec, parent: parent}
 	for i := range 2 {
 		r.delay[i] = spec.ctlDelay[i]
 		if r.delay[i] == 0 {
@@ -146,15 +135,30 @@ func newRun(w *world, sides [2]*side, spec sessionSpec) (*run, error) {
 		r.taps[i].light = spec.lightTaps
 		r.ctx[i], r.stop[i] = context.WithTimeout(parent, sessionCap) //nolint:fatcontext // every side context derives from parent; nothing nests
 	}
-	return r, nil
+	return r
 }
 
-// execute attaches both sides, runs both clients and waits for everything
+// execute pairs the two links, runs both clients and waits for everything
 // to end; it never fails the test itself.
 func (r *run) execute() {
 	if r.spec.prepare != nil {
 		r.spec.prepare(r)
 	}
+	pairCtx, cancelPair := context.WithTimeout(r.parent, sessionCap)
+	defer cancelPair()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		var opt coord.PairOptions
+		if r.spec.background {
+			opt.Mode = protocol.ModeBackground
+		}
+		peers := [2]coord.Peer{}
+		for i := range peers {
+			peers[i] = coord.Peer{ID: r.sides[i].id, Signal: holepunch.StreamSignal(r.taps[i])}
+		}
+		r.res, r.pairErr = r.w.co.Pair(pairCtx, peers[0], peers[1], opt)
+	}()
 	var wg sync.WaitGroup
 	for i := range 2 {
 		wg.Go(func() {
@@ -168,48 +172,63 @@ func (r *run) execute() {
 	for i := range 2 {
 		r.out[i].host = r.sides[i].host.Stats()
 		r.out[i].filtered, r.out[i].scanBans = r.sides[i].natStats()
-		r.out[i].inflight, r.out[i].rdl, r.out[i].wdl = r.spies[i].returned()
+		r.out[i].inflight, r.out[i].closes = r.spies[i].returned()
 	}
 	select {
-	case <-r.s.Done():
+	case <-done:
 		r.done = true
 	case <-time.After(scaled(10 * time.Second)):
-	}
-	r.res, r.resOK = r.s.Result()
-	if r.done {
-		r.w.waitResult(r.s.ID(), scaled(time.Second))
+		cancelPair()
+		<-done
 	}
 	for i := range 2 {
 		r.stop[i]()
 	}
 }
 
-// client attaches one side to the coordinator and runs its Punch.
+func (r *run) reason() protocol.Reason {
+	if he, ok := errors.AsType[*holepunch.Error](r.pairErr); ok {
+		return he.Reason
+	}
+	return ""
+}
+
+// firstGo returns the first observed dispatch to either endpoint.
+func (r *run) firstGo() time.Time {
+	var first time.Time
+	for _, tp := range r.taps {
+		for _, ev := range tp.log() {
+			if ev.Dir == toClient && ev.Type == wiretype.PunchGo {
+				if first.IsZero() || ev.At.Before(first) {
+					first = ev.At
+				}
+				break
+			}
+		}
+	}
+	return first
+}
+
+// client consumes the dedicated stream for one role.
 func (r *run) client(i int) {
 	o := &r.out[i]
 	o.start = time.Now()
-	if err := r.s.Attach(roles[i], r.taps[i], coord.AttachOptions{Security: protocol.ControlSecurityInsecureForTesting}); err != nil {
-		o.attach = err
-		_ = r.taps[i].Close()
-	}
-	// The suite measures hole punching, never a tunnel: overlay addresses
-	// are excluded.
 	opts := holepunch.Options{
-		ThirdPartySTUN:  r.w.stun.IsValid(),
-		ControlSecurity: protocol.ControlSecurityInsecureForTesting, Network: r.sides[i].net, TransportMode: "quic",
-		Policy: r.spec.clientPolicy[i], OnProgress: r.spec.onProgress[i], Clock: r.spec.clock[i], ExcludeOverlay: true,
-		MaxPaths: r.spec.maxPaths,
+		Env: holepunch.Env{Net: r.sides[i].net, Clock: r.spec.clock[i]},
+		Sockets: holepunch.SocketOptions{ThirdPartySTUN: r.w.stun.IsValid(), ExcludeOverlay: true,
+			Limits: r.w.cfg.policy, MaxPaths: r.spec.maxPaths},
+		ExpectRole: roles[i], TransportMode: "quic", OnProgress: r.spec.onProgress[i],
 	}
 	if r.spec.background {
-		opts.AcceptBackground = true
+		opts.Mode = protocol.ModeBackground
 	}
 	if m := r.sides[i].mapper; m != nil {
-		opts.PortMapper = m
+		opts.Sockets.PortMapper = m
 	}
 	if r.sides[i].pm != nil {
-		opts.PortMapper = r.sides[i].pm
+		opts.Sockets.PortMapper = r.sides[i].pm
 	}
-	o.sess, o.err = holepunch.Punch(r.ctx[i], r.spies[i], opts)
+	o.sess, o.err = holepunch.Punch(r.ctx[i], holepunch.StreamSignal(r.spies[i]), opts)
 	o.end = time.Now()
 	if o.err == nil {
 		// From here on every library call on the winning socket counts as a

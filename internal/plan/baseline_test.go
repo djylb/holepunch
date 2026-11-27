@@ -64,10 +64,10 @@ func TestRound1Baseline(t *testing.T) {
 	type pairCase struct {
 		name  string
 		a, b  protocol.PeerView
-		class string
+		class protocol.PairClass
 		mode  protocol.SessionMode
 	}
-	single := func(name, class string, a, b protocol.Traits) pairCase {
+	single := func(name string, class protocol.PairClass, a, b protocol.Traits) pairCase {
 		return pairCase{name: name, a: view(a), b: view(b), class: class}
 	}
 	cases := []pairCase{

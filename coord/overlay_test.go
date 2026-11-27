@@ -18,7 +18,7 @@ func TestSharedOverlay(t *testing.T) {
 	ovl := [2]netip.Addr{netip.MustParseAddr("100.101.0.1"), netip.MustParseAddr("100.101.0.2")}
 	for _, both := range []bool{true, false} {
 		r := newRig(t)
-		p := r.pair(SessionOptions{})
+		p := r.pair(sessionOptions{})
 		for i := range 2 {
 			f := fam(i, simclient.OpenTraits)
 			if i == 0 || both {

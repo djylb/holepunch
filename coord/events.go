@@ -11,31 +11,31 @@ import (
 )
 
 // EventKind is the kind of an Event.
-type EventKind uint8
+type eventKind uint8
 
 // Event kinds.
 const (
-	EvCreated        EventKind = iota + 1
-	EvAttached                 // Role; Data: AttachedData
-	EvReported                 // Role
-	EvPlanned                  // Data: PlannedData
-	EvGo                       // Round; Data: GoData
-	EvRoundEnded               // Round; Data: RoundEndedData
-	EvConfirmed                // Role, Round; Data: protocol.PathInfo
-	EvPeerTargets              // Role (receiver), Round; Data: PeerTargetsData
-	EvProgress                 // Role; Data: ProgressData (only with Config.ObserveProgress)
-	EvRateLimited              // Data: RateLimitedData
-	EvPlanClamped              // Round; Data: PlanClampedData
-	EvTargetRejected           // Round; Data: TargetRejectedData
-	EvInternalError            // Detail: location; Data: PanicInfo
-	EvClosed                   // Result
+	evCreated        eventKind = iota + 1
+	evAttached                 // Role; Data: AttachedData
+	evReported                 // Role
+	evPlanned                  // Data: PlannedData
+	evGo                       // Round; Data: GoData
+	evRoundEnded               // Round; Data: RoundEndedData
+	evConfirmed                // Role, Round; Data: protocol.PathInfo
+	evPeerTargets              // Role (receiver), Round; Data: PeerTargetsData
+	evProgress                 // Role; Data: ProgressData (only with engineConfig.ObserveProgress)
+	evRateLimited              // Data: RateLimitedData
+	evPlanClamped              // Round; Data: PlanClampedData
+	evTargetRejected           // Round; Data: TargetRejectedData
+	evInternalError            // Detail: location; Data: PanicInfo
+	evClosed                   // Result
 )
 
 var evNames = [...]string{"", "created", "attached", "reported", "planned", "go", "round_ended", "confirmed",
 	"peer_targets", "progress", "rate_limited", "plan_clamped", "target_rejected", "internal_error", "closed"}
 
 // String returns the event name.
-func (k EventKind) String() string {
+func (k eventKind) String() string {
 	if int(k) < len(evNames) && k != 0 {
 		return evNames[k]
 	}
@@ -44,28 +44,28 @@ func (k EventKind) String() string {
 
 // Event is an observation of a session. Events of one session are delivered
 // in order; the queue drops events it cannot hold, so an Observer must not
-// rely on seeing every one (the reliable end is Config.OnResult).
-type Event struct {
-	Kind      EventKind
+// rely on seeing every one (the reliable end is engineConfig.OnResult).
+type event struct {
+	Kind      eventKind
 	At        time.Time
 	SessionID string
 	Role      protocol.Role
 	Round     int
 	Reason    protocol.Reason
-	Detail    string
+	Detail    protocol.Detail
 	Labels    map[string]string // independent snapshot
-	Result    *Result           // EvClosed only
+	Result    *sessionResult    // EvClosed only
 	Data      any               // the Kind's data type
 }
 
 // AttachedData is the data of EvAttached.
-type AttachedData struct {
+type attachedData struct {
 	ClientKey string
 }
 
 // PlannedData is the data of EvPlanned.
-type PlannedData struct {
-	PairClass string
+type plannedData struct {
+	PairClass protocol.PairClass
 	Variant   string // round 1
 	Budget    protocol.BudgetClass
 	MemoryHit bool
@@ -74,7 +74,7 @@ type PlannedData struct {
 }
 
 // GoData is the data of EvGo.
-type GoData struct {
+type goData struct {
 	Delay   [2]time.Duration
 	RTT     [2]time.Duration
 	Variant string
@@ -90,65 +90,65 @@ type GoData struct {
 }
 
 // RoundEndedData is the data of EvRoundEnded.
-type RoundEndedData struct {
+type roundEndedData struct {
 	Sent  [2]int
 	Hit   [2]bool
 	Class plan.RoundClass
 }
 
 // PeerTargetsData is the data of EvPeerTargets.
-type PeerTargetsData struct {
+type peerTargetsData struct {
 	Source  protocol.TargetSource
 	Targets []netip.AddrPort
 	Window  *protocol.PortWindow
 }
 
 // ProgressData is the data of EvProgress.
-type ProgressData struct {
-	Stage  string
+type progressData struct {
+	Stage  protocol.EventName
 	Status protocol.ProgressStatus
 	Round  int
 }
 
 // RateLimitedData is the data of EvRateLimited: the refused dimension and
 // the client key it concerned ("" for global limits).
-type RateLimitedData struct {
+type rateLimitedData struct {
 	Dimension string
 	Key       string
 }
 
 // PlanClampedData is the data of EvPlanClamped: a plan field the coordinator
 // changed (budget classes are given by rank).
-type PlanClampedData struct {
+type planClampedData struct {
 	Field    string
 	From, To int64
 }
 
 // TargetRejectedData is the data of EvTargetRejected: the admission rule and
 // the refused address.
-type TargetRejectedData struct {
+type targetRejectedData struct {
 	Rule string
 	Addr netip.AddrPort
 }
 
 // PanicInfo is the data of EvInternalError. The stack is for local logs only;
 // it never reaches a wire frame or a Result.
-type PanicInfo struct {
+type panicInfo struct {
 	Value string
 	Stack []byte
 }
 
-// dispatcher delivers events to Config.Observer from one goroutine.
+// dispatcher delivers events to engineConfig.Observer from one goroutine.
 type dispatcher struct {
-	q       chan Event
-	fn      func(Event)
+	q       chan event
+	fn      func(event)
 	dropped func()
 	panics  func()
 }
 
 // emit queues ev without blocking; a full queue drops it. It may be called
 // with a session lock held.
-func (d *dispatcher) emit(ev Event) {
+func (d *dispatcher) emit(ev event) {
 	if d == nil {
 		return
 	}
@@ -183,8 +183,8 @@ func (d *dispatcher) run(ctx context.Context) {
 	}
 }
 
-func (d *dispatcher) deliver(ev Event) {
-	// Not Coordinator.callout: a panic of the observer is counted, never
+func (d *dispatcher) deliver(ev event) {
+	// Not coordinator.callout: a panic of the observer is counted, never
 	// reported to it as an event.
 	if callout("coord.observer", fiCallback, func() { d.fn(ev) }) != nil {
 		d.panics()

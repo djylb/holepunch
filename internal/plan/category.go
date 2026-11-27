@@ -121,7 +121,7 @@ const (
 
 // PairClass names the ladder for two categories. The two arguments are
 // order-independent. It returns "" when either side has no worker.
-func PairClass(a, b Category) string {
+func PairClass(a, b Category) protocol.PairClass {
 	if a == CatNone || b == CatNone {
 		return PairNoCommon
 	}

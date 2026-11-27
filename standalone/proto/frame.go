@@ -18,7 +18,7 @@ import (
 
 const (
 	// Version is the protocol version carried in every frame header.
-	Version = 2
+	Version = 3
 	// HeaderSize is the size of a frame header: version, type and the
 	// big-endian uint16 payload length.
 	HeaderSize = 4
@@ -264,7 +264,10 @@ func Write(conn net.Conn, m Message, timeout time.Duration) error {
 			return err
 		}
 	}
-	_, werr := conn.Write(frame)
+	n, werr := conn.Write(frame)
+	if werr == nil && n != len(frame) {
+		werr = io.ErrShortWrite
+	}
 	if timeout > 0 {
 		if err := conn.SetWriteDeadline(time.Time{}); err != nil && werr == nil {
 			werr = err

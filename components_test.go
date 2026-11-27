@@ -101,7 +101,7 @@ func TestDiagnosticsCloneIsDeep(t *testing.T) {
 		Families: []FamilyDiagnostics{{Candidates: map[string]int{"a": 1}, Counters: Counters{Drops: map[string]int{"auth": 1}}}},
 		Counters: Counters{TxByStage: map[string]int{"direct": 1}}, Warn: []protocol.Warning{"w"},
 	}
-	c := d.clone()
+	c := d.Clone()
 	c.Plan.Round1.Sides[0].Stages[0].Targets[0] = netip.AddrPort{}
 	c.Rounds[0].Sides[0].Stages[0].Steps[0] = 9
 	c.Families[0].Candidates["a"] = 7
@@ -114,7 +114,7 @@ func TestDiagnosticsCloneIsDeep(t *testing.T) {
 		d.Path.Epoch != 1 || d.Timeline[0].Event != "x" {
 		t.Fatal("clone shares memory")
 	}
-	if (Diagnostics{}).clone().Families != nil {
+	if (Diagnostics{}).Clone().Families != nil {
 		t.Fatal("nil families stay nil")
 	}
 }
@@ -134,7 +134,7 @@ func TestDropMapping(t *testing.T) {
 	}
 }
 
-// Session.Close is idempotent, concurrent, and returns the first error.
+// Session.Close is idempotent and joins cleanup failures for every caller.
 func TestSessionClose(t *testing.T) {
 	_, h := simHost(t)
 	c, err := h.ListenPacket(context.Background(), "udp4", netip.AddrPort{}, "test")
@@ -142,8 +142,12 @@ func TestSessionClose(t *testing.T) {
 		t.Fatal(err)
 	}
 	relErr := errors.New("release failed")
+	secondErr := errors.New("second release failed")
 	n := 0
-	s := &Session{conns: []net.PacketConn{c}, releases: []func() error{func() error { n++; return relErr }}}
+	s := &Session{conns: []net.PacketConn{c}, releases: []func() error{
+		func() error { n++; return relErr },
+		func() error { n++; return secondErr },
+	}}
 	var wg sync.WaitGroup
 	errs := make([]error, 8)
 	for i := range errs {
@@ -151,12 +155,12 @@ func TestSessionClose(t *testing.T) {
 	}
 	wg.Wait()
 	for _, e := range errs {
-		if !errors.Is(e, relErr) {
+		if !errors.Is(e, relErr) || !errors.Is(e, secondErr) {
 			t.Fatalf("Close: %v", e)
 		}
 	}
-	if n != 1 {
-		t.Fatalf("release ran %d times", n)
+	if n != 2 {
+		t.Fatalf("releases ran %d times", n)
 	}
 	p := &Session{conns: []net.PacketConn{c}, releases: []func() error{func() error { panic("x") }}}
 	if err := p.Close(); err == nil {
@@ -486,7 +490,7 @@ func runPunchLoop(t *testing.T, rt *runtime) <-chan error {
 	rt.computeWaits()
 	a, b := net.Pipe()
 	t.Cleanup(func() { _, _ = a.Close(), b.Close() })
-	if err := rt.ctl.open(a); err != nil {
+	if err := rt.ctl.open(StreamSignal(a)); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = rt.ctl.conn.Close() })
@@ -571,49 +575,3 @@ type panicConn struct{ net.PacketConn }
 func (panicConn) LocalAddr() net.Addr                   { panic("local addr") }
 func (panicConn) SetReadBuffer(int) error               { panic("read buffer") }
 func (panicConn) SyscallConn() (syscall.RawConn, error) { panic("syscall conn") }
-
-func TestSessionConfirmTransport(t *testing.T) {
-	_, h := simHost(t)
-	pc, err := h.ListenPacket(context.Background(), "udp4", netip.AddrPort{}, "test")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = pc.Close() }()
-	primary := Path{Conn: pc, Kind: protocol.PathLAN}
-	extra := Path{Conn: pc, Kind: protocol.PathPublic}
-	mk := func() *Session {
-		return &Session{conns: []net.PacketConn{pc}, result: Result{Path: primary, ExtraPaths: []Path{extra}}}
-	}
-	s := mk()
-	if s.Result().Transport != nil || s.ConfirmTransport(Path{SocketIndex: 1}) {
-		t.Fatal("unexpected transport evidence")
-	}
-	var writers sync.WaitGroup
-	var count atomic.Int32
-	for range 16 {
-		writers.Go(func() {
-			if s.ConfirmTransport(extra) {
-				count.Add(1)
-			}
-			if r := s.Result(); r.Transport != nil {
-				r.Transport.PathIndex = -1
-			}
-		})
-	}
-	writers.Wait()
-	got := s.Result().Transport
-	if count.Load() != 1 || got == nil || got.PathIndex != 1 || got.At.IsZero() {
-		t.Fatalf("accepted %d, confirmation %+v", count.Load(), got)
-	}
-	s.Detach()
-	if s.ConfirmTransport(primary) || *s.Result().Transport != *got {
-		t.Fatal("detach changed confirmation")
-	}
-	for _, end := range []func(*Session){func(s *Session) { s.Detach() }, func(s *Session) { _ = s.Close() }} {
-		closed := mk()
-		end(closed)
-		if closed.ConfirmTransport(primary) || closed.Result().Transport != nil {
-			t.Fatal("accepted report after ownership ended")
-		}
-	}
-}

@@ -18,12 +18,17 @@
 //     ticket it carried. The server answers SessionInfo and the stream
 //     becomes the host's control connection.
 //
+// SessionInfo and Transport refer to a broker request identifier. The
+// punch_start exchanged after both streams arrive carries an independent
+// protocol session ID. DialerPeer in SessionInfo is the identity assigned
+// to the dialer by the service after admission.
+//
 // A refused request is answered with Fail, after which the server closes the
 // stream.
 //
 // # Framing
 //
-// A frame is a 4-byte header — the protocol version (2), the message Type and
+// A frame is a 4-byte header — the protocol version (3), the message Type and
 // the payload length as a big-endian uint16 — followed by a JSON payload of at
 // most MaxPayload bytes. Decode reads exactly one frame and nothing more, so
 // the bytes that follow SessionInfo stay on the stream for holepunch.

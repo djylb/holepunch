@@ -14,3 +14,10 @@ func IsPortUnavailable(err error) bool {
 	var e syscall.Errno
 	return errors.As(err, &e) && portUnavailableErrno(e)
 }
+
+// IsPortInUse reports an address-in-use bind error. A permission error alone
+// does not establish that another socket owns the port.
+func IsPortInUse(err error) bool {
+	var e syscall.Errno
+	return errors.As(err, &e) && portInUseErrno(e)
+}

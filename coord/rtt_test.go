@@ -73,7 +73,7 @@ func TestGoAlignmentAsymmetric(t *testing.T) {
 	r := newRig(t)
 	// Pongs would add samples of their own: only the reports' samples count
 	// here.
-	p := &pair{r: r, s: r.session(SessionOptions{})}
+	p := &pair{r: r, s: r.session(sessionOptions{})}
 	for i := range 2 {
 		p.cl[i] = r.attach(p.s, roleOf(i), simclient.Options{NoPong: true})
 		p.starts[i] = expect[protocol.PunchStart](t, p.cl[i])
@@ -135,9 +135,8 @@ func TestPingSchedule(t *testing.T) {
 			testkit.WaitFor(t, "ping", func() bool { return p.cl[0].Pings() == want })
 		}
 	}
-	if r.clk.Pending() != 2 { // the housekeeping timer and the session's single timer
-		t.Fatalf("%d timers pending", r.clk.Pending())
-	}
+	// Frame writes also arm a deadline until their send completes.
+	testkit.WaitFor(t, "only housekeeping and session timer remain", func() bool { return r.clk.Pending() == 2 })
 	if p.cl[0].Pings() != 3 {
 		t.Fatalf("%d pings in the report phase", p.cl[0].Pings())
 	}
@@ -166,10 +165,17 @@ func TestPingSchedule(t *testing.T) {
 // pongs are ignored; a skewed client clock is only a warning.
 func TestPongSamples(t *testing.T) {
 	r := newRig(t)
-	s := r.session(SessionOptions{})
+	s := r.session(sessionOptions{})
 	c := r.attach(s, protocol.RoleInitiator, simclient.Options{NoPong: true})
 	expect[protocol.PunchStart](t, c)
-	testkit.WaitFor(t, "ping#1", func() bool { return c.Pings() == 1 })
+	// Reading the frame can precede the writer's return. Advance the
+	// receive clock only after the send timestamp has been recorded.
+	testkit.WaitFor(t, "ping #1 written", func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		_, ok := sentAt(&s.st.links[0].markPing[1])
+		return ok && c.Pings() == 1
+	})
 	r.clk.Advance(80 * time.Millisecond)
 	skewed := r.clk.Now().Add(-time.Hour).UnixMilli()
 	send(t, c, &protocol.Pong{Seq: 1, HoldUs: 30000, ClientUnixMs: skewed})

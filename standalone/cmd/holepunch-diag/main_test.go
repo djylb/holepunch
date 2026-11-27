@@ -7,25 +7,34 @@ import (
 	"testing"
 	"time"
 
-	"github.com/djylb/holepunch/internal/goroutines"
+	"github.com/djylb/holepunch"
+	"github.com/djylb/holepunch/holepunchtest"
 	"github.com/djylb/holepunch/nattest"
+	"github.com/djylb/holepunch/protocol"
 	"github.com/djylb/holepunch/standalone/client"
 	"github.com/djylb/holepunch/standalone/internal/testkit"
 	"github.com/djylb/holepunch/standalone/internal/testworld"
 )
 
-func TestMain(m *testing.M) { goroutines.VerifyTestMain(m) }
+func TestMain(m *testing.M) { holepunchtest.VerifyTestMain(m) }
 
 // TestProbeEcho runs both sides of the diagnostic over a punched session.
 func TestProbeEcho(t *testing.T) {
 	w := testworld.New(t, testworld.Options{})
-	hostC := w.Client(w.NATHost(nattest.PortRestricted()), nil)
+	hostNet := w.NATHost(nattest.PortRestricted())
+	hostC := w.Client(hostNet, nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	handling := make(chan struct{}, 1)
 	echoed := make(chan int, 1)
 	served := make(chan error, 1)
 	go func() {
-		served <- hostC.Serve(ctx, client.Registration{HostID: "echo", TransportMode: mode}, func(ctx context.Context, s *client.Session) {
+		served <- hostC.Serve(ctx, client.Registration{HostID: "echo"}, func(ctx context.Context, ch *client.Channel) {
+			s, err := holepunch.Punch(ctx, ch.Signal, holepunch.Options{Env: holepunch.Env{Net: hostNet}, ExpectRole: protocol.RoleResponder, TransportMode: mode})
+			if err != nil {
+				t.Errorf("host punch: %v", err)
+				return
+			}
+			defer func() { _ = s.Close() }()
 			handling <- struct{}{}
 			echoed <- echo(ctx, s)
 		})
@@ -37,8 +46,13 @@ func TestProbeEcho(t *testing.T) {
 		}
 	}()
 	testkit.WaitFor(t, "the echo host to register", func() bool { return len(w.Broker.Snapshot().Hosts) != 0 })
-	dialC := w.Client(w.NATHost(nattest.SymmetricSeq(1)), nil)
-	s, err := dialC.Open(context.Background(), client.OpenRequest{HostID: "echo", TransportMode: mode})
+	dialNet := w.NATHost(nattest.SymmetricSeq(1))
+	dialC := w.Client(dialNet, nil)
+	ch, err := dialC.Open(ctx, client.OpenRequest{HostID: "echo"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := holepunch.Punch(ctx, ch.Signal, holepunch.Options{Env: holepunch.Env{Net: dialNet}, ExpectRole: protocol.RoleInitiator, TransportMode: mode})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -52,13 +66,13 @@ func TestProbeEcho(t *testing.T) {
 		t.Fatal("echo handler not started")
 	}
 	var out bytes.Buffer
-	report(&out, s)
+	report(&out, ch.Info(), s)
 	if err := ping(context.Background(), &out, s, 3, 10*time.Millisecond); err != nil {
 		t.Fatal(err)
 	}
 	_ = s.Close()
 	text := out.String()
-	for _, want := range []string{"session " + s.ID(), "path", "self  udp4", "peer  udp4", "keepalive", "seq=2 rtt=", "3 sent, 0 lost"} {
+	for _, want := range []string{"session " + s.Result().SessionID, "request=" + ch.Info().SessionID, "path", "self  udp4", "peer  udp4", "keepalive", "seq=2 rtt=", "3 sent, 0 lost"} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("output lacks %q:\n%s", want, text)
 		}

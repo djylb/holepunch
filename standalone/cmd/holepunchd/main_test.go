@@ -6,11 +6,10 @@ import (
 	"testing"
 
 	"github.com/djylb/holepunch/coord"
-	"github.com/djylb/holepunch/internal/goroutines"
-	"github.com/djylb/holepunch/protocol"
+	"github.com/djylb/holepunch/holepunchtest"
 )
 
-func TestMain(m *testing.M) { goroutines.VerifyTestMain(m) }
+func TestMain(m *testing.M) { holepunchtest.VerifyTestMain(m) }
 
 func TestParse(t *testing.T) {
 	o, err := parse([]string{"-probe-ip", "10.0.0.5=203.0.113.5", "-probe-alt-ip", "203.0.113.6", "-auth-token", "t"})
@@ -74,12 +73,8 @@ func TestSTUNFlag(t *testing.T) {
 
 func TestCoordConfig(t *testing.T) {
 	o := options{noExtraReply: true, allowExtreme: true, verifiedOnly: true, maxSessions: 7, debug: true}
-	probe := func(protocol.Role, *coord.SessionOptions) (protocol.ProbeSpec, error) {
-		return protocol.ProbeSpec{V: protocol.ProbeSpecVersion}, nil
-	}
-	cfg := coordConfig(o, nil, probe, nil)
-	if cfg.Probe == nil || cfg.Targets != coord.TargetsVerifiedOnly || !cfg.Budget.AllowExtreme || cfg.Limits.MaxSessions != 7 ||
-		cfg.Observer == nil || cfg.OnResult == nil {
+	cfg := hostConfig(o, nil, nil)
+	if !cfg.NoExtraReply || cfg.Targets != coord.TargetsVerifiedOnly || !cfg.Budget.AllowExtreme || cfg.Limits.MaxSessions != 7 || cfg.Policy == nil {
 		t.Fatalf("%+v", cfg)
 	}
 }
@@ -98,12 +93,3 @@ func TestServerTLS(t *testing.T) {
 }
 
 func discard() *slog.Logger { return slog.New(slog.DiscardHandler) }
-
-func TestEventData(t *testing.T) {
-	if got := eventData(coord.PanicInfo{Value: "boom", Stack: []byte("goroutine 1 [running]")}); got != "panic: boom" {
-		t.Fatalf("%q", got)
-	}
-	if got := eventData(coord.AttachedData{ClientKey: "k"}); got != "{ClientKey:k}" {
-		t.Fatalf("%q", got)
-	}
-}

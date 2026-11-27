@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"github.com/djylb/holepunch"
 	"math/rand/v2"
 	"slices"
 	"time"
@@ -24,24 +25,24 @@ const (
 	seedBytes      = 32
 )
 
-// NewSession creates a session; it needs no connection yet. It pre-generates
+// session creation creates a session; it needs no connection yet. It pre-generates
 // both punch_start messages, registers the probe route with the Registry,
 // reserves both client keys' quotas and arms the bind deadline.
 //
-// Errors: ErrClosed; ErrBusy (session count, pending count, creation rate or
+// Errors: holepunch.ErrClosed; server_busy (session count, pending count, creation rate or
 // a key's limit); natprobe.ErrRouteInUse, ErrConflict or ErrRegistryFull from
 // the Registry; a *protocol.ValidationError with Reason invalid_argument for
 // invalid options.
-func (c *Coordinator) NewSession(opts SessionOptions) (s *Session, err error) {
+func (c *coordinator) createSession(opts sessionOptions) (s *session, err error) {
 	if perr := life.Safe("coord.new_session", func() { s, err = c.newSession(opts) }); perr != nil {
 		return nil, fmt.Errorf("coord: new session: %w", perr)
 	}
 	return s, err
 }
 
-func (c *Coordinator) newSession(opts SessionOptions) (*Session, error) {
+func (c *coordinator) newSession(opts sessionOptions) (*session, error) {
 	if c.isClosed() {
-		return nil, ErrClosed
+		return nil, holepunch.ErrClosed
 	}
 	now := c.set.clock.Now()
 	id, token, wire, rng, err := c.identity(opts)
@@ -80,7 +81,7 @@ func (c *Coordinator) newSession(opts SessionOptions) (*Session, error) {
 		spec.Incremental = c.incrementalFor(*spec)
 	}
 
-	s := &Session{
+	s := &session{
 		c:               c,
 		id:              id,
 		epoch:           now,
@@ -122,11 +123,11 @@ func (c *Coordinator) newSession(opts SessionOptions) (*Session, error) {
 		}
 	}
 
-	q, dim, err := c.limiter.reserve(now, opts.ClientKeys)
+	q, dim, err := c.limiter.reserveSession(now, opts.ClientKeys, opts.admission)
 	if err != nil {
 		c.ctr.rateLimited.Add(1)
-		c.emit(Event{Kind: EvRateLimited, At: now, SessionID: id, Reason: protocol.ReasonServerBusy,
-			Labels: opts.Labels, Data: RateLimitedData{Dimension: dim, Key: limitedKey(dim, opts.ClientKeys)}})
+		c.emit(event{Kind: evRateLimited, At: now, SessionID: id, Reason: protocol.ReasonServerBusy,
+			Labels: opts.Labels, Data: rateLimitedData{Dimension: dim, Key: limitedKey(dim, opts.ClientKeys)}})
 		return nil, err
 	}
 	ok := false
@@ -161,7 +162,7 @@ func (c *Coordinator) newSession(opts SessionOptions) (*Session, error) {
 	}
 
 	s.st = sessionState{
-		state:    StateCreated,
+		state:    stateCreated,
 		deadline: t.bind,
 		expireAt: lifetime(t, to),
 		rng:      rng,
@@ -192,22 +193,42 @@ func (c *Coordinator) newSession(opts SessionOptions) (*Session, error) {
 // mutex, never runs on a session that is not admitted. live turns true on
 // admission; from then on the session owns its reservations and ends through
 // finish.
-func (s *Session) start(now time.Time, live *bool) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (s *session) start(now time.Time, live *bool) error {
 	c := s.c
+	s.mu.Lock()
 	if err := c.admit(s); err != nil {
+		s.mu.Unlock()
 		return err
 	}
 	*live = true
+	s.refs.Add(1) // joins the initial off-lock timer installation on shutdown
 	s.group = life.New(c.sessCtx)
-	s.timer = c.set.clock.AfterFunc(s.ttl.bind, s.onTimer)
-	s.stopWatch = context.AfterFunc(s.group.Context(), s.onGroupDone)
+	s.timerAt = s.ttl.bind
+	s.timerDirty = true
+	c.emit(event{Kind: evCreated, At: now, SessionID: s.id, Labels: s.labels})
+	s.mu.Unlock()
+	defer s.release()
+	s.watchContext(s.group.Context(), s.onGroupDone, &s.stopWatch)
 	if s.parent != nil {
-		s.stopParent = context.AfterFunc(s.parent, s.onParentDone)
+		s.watchContext(s.parent, s.onParentDone, &s.stopParent)
 	}
-	c.emit(Event{Kind: EvCreated, At: now, SessionID: s.id, Labels: s.labels})
+	s.flushTimer()
 	return nil
+}
+
+// watchContext installs a cancellation watch outside the session lock. A
+// parent may execute its own Context or AfterFunc methods synchronously.
+func (s *session) watchContext(ctx context.Context, fn func(), field *func() bool) {
+	stop := context.AfterFunc(ctx, fn)
+	s.mu.Lock()
+	closed := s.st.state == stateClosed
+	if !closed {
+		*field = stop
+	}
+	s.mu.Unlock()
+	if closed {
+		stop()
+	}
 }
 
 // registeredAt is the instant of a natprobe registration on the
@@ -230,7 +251,7 @@ func registeredAt(reg, before, after time.Time) time.Time {
 
 // admit makes s a live, indexed session, unless the coordinator closed or
 // the id is in use.
-func (c *Coordinator) admit(s *Session) error {
+func (c *coordinator) admit(s *session) error {
 	sh := c.shard(s.id)
 	sh.mu.Lock()
 	defer sh.mu.Unlock()
@@ -240,14 +261,14 @@ func (c *Coordinator) admit(s *Session) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
-		return ErrClosed
+		return holepunch.ErrClosed
 	}
 	c.live++
 	sh.m[s.id] = s
 	return nil
 }
 
-func (c *Coordinator) isClosed() bool {
+func (c *coordinator) isClosed() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.closed
@@ -266,8 +287,8 @@ func limitedKey(dim string, keys [2]string) string {
 
 // identity returns the session id, token and wire spec, generated where the
 // options leave them empty, and the session's own random source (round seeds
-// and plan ids), seeded from Config.Rand.
-func (c *Coordinator) identity(opts SessionOptions) (string, protocol.Token, protocol.WireSpec, *rand.Rand, error) {
+// and plan ids), seeded from engineConfig.Rand.
+func (c *coordinator) identity(opts sessionOptions) (string, protocol.Token, protocol.WireSpec, *rand.Rand, error) {
 	var buf [sessionIDBytes + len(protocol.Token{}) + len(protocol.RouteID{}) + seedBytes]byte
 	if err := c.readRand(buf[:]); err != nil {
 		return "", protocol.Token{}, protocol.WireSpec{}, nil, fmt.Errorf("coord: randomness: %w", err)
@@ -311,7 +332,7 @@ func validWire(w protocol.WireSpec) bool {
 // configured one, its budget defaulted and clamped to the operator ceiling
 // (protocol.SessionBudgetLimit: balanced and aggressive birthday tiers need
 // AllowExtreme).
-func (c *Coordinator) sessionPolicy(p *protocol.Policy, background bool) protocol.Policy {
+func (c *coordinator) sessionPolicy(p *protocol.Policy, background bool) protocol.Policy {
 	src := c.cfg.Policy
 	if p != nil {
 		src = p
@@ -336,10 +357,10 @@ func (c *Coordinator) sessionPolicy(p *protocol.Policy, background bool) protoco
 // window, within the 60 s the protocol allows.
 const backgroundHandshakeMs = 60000
 
-// probeSpec returns role's ProbeSpec: the options' spec, Config.Probe or
-// Config.DefaultProbe. singlePort (ablation SinglePortProbe) keeps one
+// probeSpec returns role's ProbeSpec: the options' spec, engineConfig.Probe or
+// engineConfig.DefaultProbe. singlePort (ablation SinglePortProbe) keeps one
 // observer per family and no extra, alt, second socket, sibling or STUN.
-func (c *Coordinator) probeSpec(role protocol.Role, opts *SessionOptions, singlePort bool) (protocol.ProbeSpec, error) {
+func (c *coordinator) probeSpec(role protocol.Role, opts *sessionOptions, singlePort bool) (protocol.ProbeSpec, error) {
 	var spec protocol.ProbeSpec
 	switch over := opts.InitiatorProbe; {
 	case role == protocol.RoleResponder && opts.ResponderProbe != nil:
@@ -369,13 +390,13 @@ func (c *Coordinator) probeSpec(role protocol.Role, opts *SessionOptions, single
 }
 
 // warmFor reports whether a client of key may start warm (not
-// Config.NoWarm): the coordinator merges with natprobe, has a traits memory,
+// engineConfig.NoWarm): the coordinator merges with natprobe, has a traits memory,
 // and the client a key the memory can know it by.
-func (c *Coordinator) warmFor(key string, ab ablation.Set) bool {
+func (c *coordinator) warmFor(key string, ab ablation.Set) bool {
 	return !c.cfg.NoWarm && !c.set.unverified && c.set.traits != nil && key != "" && !ab.NoMemory
 }
 
-func (c *Coordinator) incrementalFor(spec protocol.ProbeSpec) bool {
+func (c *coordinator) incrementalFor(spec protocol.ProbeSpec) bool {
 	var families [2]bool
 	for _, o := range spec.Observers {
 		if !o.Alt {

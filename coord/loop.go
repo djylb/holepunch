@@ -12,7 +12,7 @@ import (
 	"github.com/djylb/holepunch/protocol"
 )
 
-// effects are actions decided under the session mutex. Session.apply
+// effects are actions decided under the session mutex. session.apply
 // runs them after releasing the mutex.
 type effects struct {
 	// sendErr is each link's first failed send; it is examined outside the
@@ -49,7 +49,10 @@ func (fx *effects) merge(o effects) {
 
 // apply carries out fx. It must not be called with the mutex held or from a
 // controlwire goroutine.
-func (s *Session) apply(fx effects) {
+func (s *session) apply(fx effects) {
+	if fx.term == nil {
+		s.flushTimer()
+	}
 	for r, err := range fx.sendErr {
 		if err != nil && s.queueFull(err) {
 			fx.merge(s.stalled(r))
@@ -77,7 +80,7 @@ func (s *Session) apply(fx effects) {
 // run is the session goroutine: it handles both links' frames and failures,
 // and the planning the timer asks for, in one ordered stream, until the
 // session ends.
-func (s *Session) run() {
+func (s *session) run() {
 	defer s.release()
 	for {
 		in, down, ok := s.watch()
@@ -102,10 +105,10 @@ func (s *Session) run() {
 }
 
 // watch returns the channels of the live links.
-func (s *Session) watch() (in [2]chan controlwire.Frame, down [2]<-chan struct{}, ok bool) {
+func (s *session) watch() (in [2]chan controlwire.Frame, down [2]<-chan struct{}, ok bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.st.state == StateClosed {
+	if s.st.state == stateClosed {
 		return in, down, false
 	}
 	for r, l := range s.st.links {
@@ -118,7 +121,7 @@ func (s *Session) watch() (in [2]chan controlwire.Frame, down [2]<-chan struct{}
 
 // frame handles one frame inside a recover boundary: a panic ends the
 // session with internal.
-func (s *Session) frame(r int, f controlwire.Frame) {
+func (s *session) frame(r int, f controlwire.Frame) {
 	if err := life.Safe("coord.frame", func() { s.handleFrame(r, f) }); err != nil {
 		s.finish(internalTerm(err))
 	}
@@ -126,7 +129,7 @@ func (s *Session) frame(r int, f controlwire.Frame) {
 
 // lost handles the end of link r: the frames read before the failure first,
 // then the failure.
-func (s *Session) lost(r int) {
+func (s *session) lost(r int) {
 	s.mu.Lock()
 	l := s.st.links[r]
 	s.mu.Unlock()
@@ -152,7 +155,7 @@ func (s *Session) lost(r int) {
 // stalled loses link r, whose write queue is full, as of the clock's now:
 // a punching session re-arms its timer from it, and the last update may be
 // a round old (the go of a round its predecessor's deadline ended).
-func (s *Session) stalled(r int) effects {
+func (s *session) stalled(r int) effects {
 	now := s.since(s.c.set.clock.Now())
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -160,7 +163,7 @@ func (s *Session) stalled(r int) effects {
 }
 
 // doWork runs the planning the session asked for.
-func (s *Session) doWork() {
+func (s *session) doWork() {
 	s.mu.Lock()
 	w := s.st.work
 	s.st.work = work{}
@@ -187,11 +190,11 @@ func (s *Session) doWork() {
 // deadline unless a confirmation arrives; in confirming an unconfirmed
 // side's loss ends the session as a half-confirmed success. A protocol fault
 // ends the session in every state but confirming.
-func (s *Session) linkLostLocked(r int, loss linkLoss, now time.Duration) effects {
+func (s *session) linkLostLocked(r int, loss linkLoss, now time.Duration) effects {
 	st := &s.st
 	l := st.links[r]
 	var fx effects
-	if l == nil || l.dead || st.state == StateClosed {
+	if l == nil || l.dead || st.state == stateClosed {
 		return fx
 	}
 	l.dead = true
@@ -199,12 +202,12 @@ func (s *Session) linkLostLocked(r int, loss linkLoss, now time.Duration) effect
 	st.updated = now
 	role := roleOf(r)
 	switch st.state {
-	case StateConfirming:
+	case stateConfirming:
 		if !st.confirm.confirmed[r] {
 			fx.end(&terminal{})
 		}
 		return fx
-	case StatePunching:
+	case statePunching:
 		if loss.kind == lossLink {
 			st.gone[r] = true
 			st.plan.void() // a next round being planned must not start
@@ -221,7 +224,7 @@ func (s *Session) linkLostLocked(r int, loss linkLoss, now time.Duration) effect
 			return fx
 		}
 	}
-	t := &terminal{code: loss.code, detail: loss.detail, failed: role}
+	t := &terminal{code: loss.code, detail: loss.detail, failed: role, panic: loss.panic}
 	if loss.kind == lossInternal {
 		t.failed = ""
 	}
@@ -236,7 +239,7 @@ func goneTerm(role protocol.Role) *terminal {
 }
 
 // handleFrame decodes and handles one frame of link r.
-func (s *Session) handleFrame(r int, f controlwire.Frame) {
+func (s *session) handleFrame(r int, f controlwire.Frame) {
 	var fx effects
 	if !s.admitFrame(r, f, &fx) {
 		s.apply(fx)
@@ -250,7 +253,7 @@ func (s *Session) handleFrame(r int, f controlwire.Frame) {
 	}
 	if err != nil {
 		s.mu.Lock()
-		confirming := s.st.state == StateConfirming
+		confirming := s.st.state == stateConfirming
 		s.mu.Unlock()
 		if confirming {
 			// While confirming, a malformed frame ends its link like a read
@@ -281,7 +284,7 @@ func (s *Session) handleFrame(r int, f controlwire.Frame) {
 }
 
 // faultFor is the injected fault of the frame's handling point, if any.
-func (s *Session) faultFor(t wiretype.Type) error {
+func (s *session) faultFor(t wiretype.Type) error {
 	switch t {
 	case wiretype.ProbeReport:
 		return faultinject.Point(fiHandleReport)
@@ -293,7 +296,7 @@ func (s *Session) faultFor(t wiretype.Type) error {
 
 // lostNow treats link r as lost because of err, an error of the session's
 // own (a frame it could not decode, an injected fault).
-func (s *Session) lostNow(r int, err error) {
+func (s *session) lostNow(r int, err error) {
 	loss := classifyLoss(err)
 	var fx effects
 	func() {
@@ -306,12 +309,12 @@ func (s *Session) lostNow(r int, err error) {
 
 // admitFrame applies the per-link limits before decoding: the client frame
 // rate (control_flood) and the progress quota (dropped and counted).
-func (s *Session) admitFrame(r int, f controlwire.Frame, fx *effects) bool {
+func (s *session) admitFrame(r int, f controlwire.Frame, fx *effects) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	st := &s.st
 	l := st.links[r]
-	if l == nil || l.dead || st.state == StateClosed {
+	if l == nil || l.dead || st.state == stateClosed {
 		return false
 	}
 	if ok, _ := l.frames.take(f.At, 1); !ok {
@@ -345,9 +348,9 @@ func normalize(m protocol.Message) {
 }
 
 // messageLocked dispatches a decoded message of link r.
-func (s *Session) messageLocked(r int, m protocol.Message, now time.Duration) effects {
+func (s *session) messageLocked(r int, m protocol.Message, now time.Duration) effects {
 	st := &s.st
-	if st.state == StateClosed || st.links[r] == nil || st.links[r].dead {
+	if st.state == stateClosed || st.links[r] == nil || st.links[r].dead {
 		return effects{}
 	}
 	st.updated = now

@@ -27,7 +27,7 @@ const DefaultHandshakeTimeout = 10 * time.Second
 const closeJoin = 2 * time.Second
 
 // Errors of the client. A request the server refused returns its
-// *proto.Fail; a failed punch returns the *holepunch.Error.
+// *proto.Fail.
 var (
 	ErrClosed       = errors.New("client: closed")
 	ErrServing      = errors.New("client: Serve is already running")
@@ -49,10 +49,6 @@ type Config struct {
 	Dial func(ctx context.Context) (net.Conn, error) //holepunch:callback
 	// AuthToken is the server's shared token, if it requires one.
 	AuthToken string
-	// Session is the template of every session's holepunch.Options; the
-	// TransportMode and TransportData of the OpenRequest or Registration
-	// replace its own.
-	Session holepunch.Options
 	// HandshakeTimeout bounds the TLS handshake plus the server's answer;
 	// 0 means DefaultHandshakeTimeout.
 	HandshakeTimeout time.Duration
@@ -63,15 +59,15 @@ type Config struct {
 // Client is a standalone client. Create it with New; it is safe for
 // concurrent use.
 type Client struct {
-	cfg   Config
-	tls   *tls.Config
-	log   *slog.Logger
-	group *life.Group
+	cfg  Config
+	tls  *tls.Config
+	log  *slog.Logger
+	ctx  context.Context
+	stop context.CancelFunc
 
-	mu       sync.Mutex
-	link     *link                 // the current registration link of Serve
-	sessions map[*Session]struct{} // the Handlers' sessions; nil once closed
-	serving  bool
+	mu     sync.Mutex
+	link   *link // the current registration link of Serve
+	active *life.Group
 
 	closeOnce sync.Once
 	closeErr  error
@@ -101,7 +97,8 @@ func New(cfg Config) (*Client, error) {
 	if tc.ServerName == "" && !tc.InsecureSkipVerify {
 		return nil, errors.New("client: no TLS server name to verify the server with")
 	}
-	c := &Client{cfg: cfg, tls: tc, log: cfg.Logger, group: life.New(context.Background()), sessions: map[*Session]struct{}{}}
+	ctx, stop := context.WithCancel(context.Background())
+	c := &Client{cfg: cfg, tls: tc, log: cfg.Logger, ctx: ctx, stop: stop}
 	if c.log == nil {
 		c.log = slog.New(slog.DiscardHandler)
 	}
@@ -114,20 +111,16 @@ type OpenRequest struct {
 	HostID   string
 	DialerID string // optional, shown to the host
 	Metadata map[string]string
-	// TransportMode and TransportData are this side's transport offer
-	// (holepunch.Options); the host's data arrives in
-	// Result.PeerTransportData.
-	TransportMode string
-	TransportData []byte
 }
 
-// Open opens a session with the host req.HostID and punches it: it returns
-// once holepunch.Punch has, with the punched path. ctx bounds the
-// whole call; the server's answer must come within Config.HandshakeTimeout.
-// Errors: ErrClosed, the server's *proto.Fail, a *holepunch.Error, or a
-// dialing or TLS error.
-func (c *Client) Open(ctx context.Context, req OpenRequest) (*Session, error) {
-	if c.group.Context().Err() != nil {
+// Open authenticates a new stream, exchanges the standalone request and
+// returns its dedicated signal. The caller transfers the signal to Punch
+// or a QUIC endpoint, or closes it if it abandons the request.
+func (c *Client) Open(ctx context.Context, req OpenRequest) (*Channel, error) {
+	if ctx == nil {
+		return nil, fmt.Errorf("%w: nil context", proto.ErrInvalid)
+	}
+	if c.ctx.Err() != nil {
 		return nil, ErrClosed
 	}
 	if !req.Mode.Valid() {
@@ -137,55 +130,38 @@ func (c *Client) Open(ctx context.Context, req OpenRequest) (*Session, error) {
 	if err != nil {
 		return nil, err
 	}
-	return c.attach(ctx, conn, info, protocol.RoleInitiator, req.TransportMode, req.TransportData, nil)
+	if c.ctx.Err() != nil {
+		_ = conn.Close()
+		return nil, ErrClosed
+	}
+	if ctx.Err() != nil {
+		_ = conn.Close()
+		return nil, context.Cause(ctx)
+	}
+	if info.HostID != req.HostID {
+		_ = conn.Close()
+		return nil, fmt.Errorf("%w: unexpected host in session info", proto.ErrUnexpected)
+	}
+	return &Channel{Signal: holepunch.StreamSignal(conn), info: *info}, nil
 }
 
-// Close stops Serve and the sessions it serves: it closes the registration
-// link, cancels the Handlers' context and waits at most 2 s for the
-// Client's goroutines, so that a Handler can still end its session in order
-// (a QUIC close, say). Goroutines still running then — a Handler that
-// ignores its context — are reported as ErrCloseTimeout, and their sessions
-// are closed under them. It is idempotent and safe for concurrent use.
-// Sessions returned by Open are the caller's and stay open.
+// Close stops Serve, cancels its handlers and joins them for up to two
+// seconds. Handlers still running are reported as ErrCloseTimeout.
 func (c *Client) Close() error {
 	c.closeOnce.Do(func() {
 		c.mu.Lock()
-		l := c.link
+		g := c.active
+		c.stop()
 		c.mu.Unlock()
-		if l != nil {
-			_ = l.conn.Close()
-		}
-		c.closeErr = c.group.Close(closeJoin)
-		c.mu.Lock()
-		stuck := c.sessions
-		c.sessions = nil
-		c.mu.Unlock()
-		for s := range stuck {
-			_ = s.Close()
-		}
-		if n := c.group.Leaked(); n > 0 {
-			c.closeErr = fmt.Errorf("%w: %d left", ErrCloseTimeout, n)
+		if g != nil {
+			c.closeErr = closeRegistration(g)
 		}
 	})
 	return c.closeErr
 }
 
-// track records a Handler's session; false means the Client is closed and
-// the session must be closed now.
-func (c *Client) track(s *Session) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.sessions == nil {
-		return false
-	}
-	c.sessions[s] = struct{}{}
-	return true
-}
-
-func (c *Client) untrack(s *Session) {
-	c.mu.Lock()
-	delete(c.sessions, s)
-	c.mu.Unlock()
+func (c *Client) logEvent(level slog.Level, message string, fields ...any) {
+	_ = life.Safe("client.logger", func() { c.log.Log(context.Background(), level, message, fields...) })
 }
 
 // dial opens a TLS stream to the server.
@@ -202,14 +178,20 @@ func (c *Client) dial(ctx context.Context) (net.Conn, error) {
 		return nil, perr
 	}
 	if err != nil {
+		if !life.IsNil(raw) {
+			_ = life.Safe("client.Dial.close", func() { _ = raw.Close() })
+		}
 		return nil, err
 	}
 	if life.IsNil(raw) {
 		return nil, errors.New("client: Dial returned no connection")
 	}
 	tc := tls.Client(raw, c.tls) // tc owns raw from here on
-	if err := tc.HandshakeContext(ctx); err != nil {
-		_ = tc.Close()
+	if pe := life.Safe("client.TLS", func() { err = tc.HandshakeContext(ctx) }); pe != nil {
+		err = pe
+	}
+	if err != nil {
+		_ = life.Safe("client.TLS.close", func() { _ = raw.Close() })
 		return nil, err
 	}
 	return tc, nil
@@ -219,12 +201,14 @@ func (c *Client) dial(ctx context.Context) (net.Conn, error) {
 // On success the stream is the caller's, positioned before punch_start.
 func (c *Client) request(ctx context.Context, m proto.Message) (net.Conn, *proto.SessionInfo, error) {
 	hctx, cancel := context.WithTimeout(ctx, c.cfg.HandshakeTimeout)
+	stop := context.AfterFunc(c.ctx, cancel)
+	defer stop()
 	defer cancel()
 	conn, err := c.dial(hctx)
 	if err != nil {
 		return nil, nil, err
 	}
-	if err := proto.Write(conn, m, c.cfg.HandshakeTimeout); err != nil {
+	if err := writeRequest(hctx, conn, m); err != nil {
 		_ = conn.Close()
 		return nil, nil, err
 	}
@@ -236,19 +220,18 @@ func (c *Client) request(ctx context.Context, m proto.Message) (net.Conn, *proto
 	return conn, info, nil
 }
 
-// attach runs the punch on the stream and closes the stream afterwards:
-// after Punch the server has no further part in the session.
-func (c *Client) attach(ctx context.Context, conn net.Conn, info *proto.SessionInfo, role protocol.Role, mode string, data []byte, report func(proto.Transport) error) (*Session, error) {
-	opts := c.cfg.Session
-	opts.TransportMode, opts.TransportData = mode, data
-	hp, err := holepunch.Punch(ctx, conn, opts)
-	_ = conn.Close()
-	if err != nil {
-		return nil, err
+// writeRequest bounds the standalone prefix by the same context as its
+// handshake. Finish the cancellation callback before transferring the
+// stream to its next owner.
+func writeRequest(ctx context.Context, conn net.Conn, msg proto.Message) error {
+	if err := ctx.Err(); err != nil {
+		return context.Cause(ctx)
 	}
-	if res := hp.Result(); res.SessionID != info.SessionID || res.Role != role {
-		_ = hp.Close()
-		return nil, fmt.Errorf("client: punched session %s as %s, the server announced %s as %s", res.SessionID, res.Role, info.SessionID, role)
+	restore := life.Interrupt(ctx, conn.SetWriteDeadline)
+	err := proto.Write(conn, msg, 0)
+	err = errors.Join(err, restore())
+	if ctx.Err() != nil {
+		return context.Cause(ctx)
 	}
-	return newSession(*info, role, hp, report), nil
+	return err
 }

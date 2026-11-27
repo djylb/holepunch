@@ -14,7 +14,7 @@ import (
 // mode is refused.
 func TestBackgroundOffer(t *testing.T) {
 	r := newRig(t)
-	s := r.session(SessionOptions{Mode: protocol.ModeBackground})
+	s := r.session(sessionOptions{Mode: protocol.ModeBackground})
 	for i := range 2 {
 		st := s.PunchStart(roleOf(i))
 		b := st.Policy.Budget
@@ -23,16 +23,16 @@ func TestBackgroundOffer(t *testing.T) {
 		}
 	}
 	to := protocol.DefaultTimeouts()
-	s = r.session(SessionOptions{Mode: protocol.ModeBackground, Timeouts: &to,
+	s = r.session(sessionOptions{Mode: protocol.ModeBackground, Timeouts: &to,
 		Policy: &protocol.Policy{Budget: protocol.Budget{MaxSockets: 16}}})
 	if st := s.PunchStart(protocol.RoleInitiator); st.Policy.Budget.MaxSockets != 16 || st.Timeouts.HandshakeTimeoutMs != to.HandshakeTimeoutMs ||
 		st.Policy.Budget.MaxDistinctTargets != 2048 {
 		t.Fatalf("explicit policy and timeouts: %+v %+v", st.Policy.Budget, st.Timeouts)
 	}
-	if st := r.session(SessionOptions{}).PunchStart(protocol.RoleInitiator); st.Mode != "" || st.Policy.Budget.MaxSockets != protocol.DefaultBudget().MaxSockets {
+	if st := r.session(sessionOptions{}).PunchStart(protocol.RoleInitiator); st.Mode != "" || st.Policy.Budget.MaxSockets != protocol.DefaultBudget().MaxSockets {
 		t.Fatalf("interactive start: %q %+v", st.Mode, st.Policy.Budget)
 	}
-	if _, err := r.c.NewSession(SessionOptions{Mode: "lazy"}); !invalidArgument(err) {
+	if _, err := r.c.createSession(sessionOptions{Mode: "lazy"}); !invalidArgument(err) {
 		t.Fatalf("unknown mode: %v", err)
 	}
 }
@@ -89,13 +89,13 @@ func TestClassifiedRetry(t *testing.T) {
 	for _, tc := range []struct {
 		reason protocol.Reason
 		hint   protocol.Advice
-		want   RetryAdvice
+		want   retryAdvice
 	}{
-		{protocol.ReasonCandidateTimeout, protocol.AdviceRelayOnly, RetryAdvice{Advice: protocol.AdviceRelayOnly}},
-		{protocol.ReasonHardSymmetricRandom, "", RetryAdvice{Advice: protocol.AdviceRelayOnly}},
-		{protocol.ReasonUDPBlocked, protocol.AdviceBackgroundViable, RetryAdvice{Advice: protocol.AdviceRelayOnly}},
-		{protocol.ReasonHardSymmetricRandom, protocol.AdviceBackgroundViable, RetryAdvice{Advice: protocol.AdviceBackgroundViable, Retryable: true, After: retryOneWay}},
-		{"", protocol.AdviceRelayOnly, RetryAdvice{}},
+		{protocol.ReasonCandidateTimeout, protocol.AdviceRelayOnly, retryAdvice{Advice: protocol.AdviceRelayOnly}},
+		{protocol.ReasonHardSymmetricRandom, "", retryAdvice{Advice: protocol.AdviceRelayOnly}},
+		{protocol.ReasonUDPBlocked, protocol.AdviceBackgroundViable, retryAdvice{Advice: protocol.AdviceRelayOnly}},
+		{protocol.ReasonHardSymmetricRandom, protocol.AdviceBackgroundViable, retryAdvice{Advice: protocol.AdviceBackgroundViable, Retryable: true, After: retryOneWay}},
+		{"", protocol.AdviceRelayOnly, retryAdvice{}},
 	} {
 		if got := classifiedRetry(tc.reason, "", 0, tc.hint); got != tc.want {
 			t.Errorf("reason %q advice %q: %+v, want %+v", tc.reason, tc.hint, got, tc.want)

@@ -39,7 +39,7 @@ func TestIdleZeroPolling(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)
 	cc := &countingClock{inner: timeshim.Real}
-	so := newSolo(t, w, func(o *Options) { o.Clock = cc })
+	so := newSolo(t, w, func(o *Options) { o.Env.Clock = cc })
 	to := testTimeouts()
 	to.SummaryWaitMs, to.GoWaitMs = 15000, 15000
 	so.start(to)
@@ -76,40 +76,54 @@ func TestIdleZeroPolling(t *testing.T) {
 	so.wantFailure(so.result(5*time.Second), protocol.ReasonCanceled)
 }
 
-// A callback that blocks past the cleanup's join bound leaves its delivery
-// goroutine behind when Punch returns: from then on it calls
-// OnProgress no more, though events are still queued.
-func TestProgressNotCalledAfterReturn(t *testing.T) {
+// Punch closes the signal on cancellation and joins the callback that is
+// currently delivering progress before returning its final diagnostics.
+func TestPunchJoinsProgress(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)
-	release := make(chan struct{})
-	var unblock sync.Once
-	t.Cleanup(func() { unblock.Do(func() { close(release) }) }) // on a failure too
-	var calls atomic.Int32
-	var returned, late atomic.Bool
+	entered, release, exited := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	var first sync.Once
 	so := newSolo(t, w, func(o *Options) {
 		o.OnProgress = func(protocol.Progress) {
-			if returned.Load() {
-				late.Store(true)
-			}
-			if calls.Add(1) == 1 {
-				<-release // probe_started: the session goes on and queues more
-			}
+			first.Do(func() { close(entered); <-release; close(exited) })
 		}
 	})
 	so.start(testTimeouts())
 	so.report()
-	so.cancel()
-	r := so.result(joinBound + 5*time.Second)
-	returned.Store(true)
-	unblock.Do(func() { close(release) })
-	e := so.wantError(r, protocol.ReasonCanceled)
-	if e.Diagnostics.Counters.LeakedGoroutines == 0 {
-		t.Fatal("the join did not give up on the blocked delivery goroutine")
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("callback never entered")
 	}
-	time.Sleep(progressDrainLimit + 200*time.Millisecond) // a delivery would come at once
-	if late.Load() {
-		t.Fatalf("OnProgress called after Punch returned (%d calls)", calls.Load())
+	so.cancel()
+	// EOF marks the end of signal I/O while the progress worker is blocked.
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	reading := true
+	for reading {
+		select {
+		case _, ok := <-so.link.frames:
+			reading = ok
+		case <-timer.C:
+			t.Fatal("Punch did not close the signal")
+		}
+	}
+	select {
+	case <-so.res:
+		t.Fatal("Punch returned before the callback exited")
+	default:
+	}
+	unblock()
+	e := so.wantError(so.result(5*time.Second), protocol.ReasonCanceled)
+	select {
+	case <-exited:
+	default:
+		t.Fatal("callback still active after Punch")
+	}
+	if e.Diagnostics.Counters.LeakedGoroutines != 0 {
+		t.Fatalf("leaked workers: %d", e.Diagnostics.Counters.LeakedGoroutines)
 	}
 }
 
@@ -119,7 +133,7 @@ func TestBudgetExceeded(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)
 	so := newSolo(t, w, func(o *Options) {
-		o.Policy = &protocol.Policy{Budget: protocol.Budget{MaxPackets: 3}}
+		o.Sockets.Limits = &protocol.Policy{Budget: protocol.Budget{MaxPackets: 3}}
 	})
 	to := testTimeouts()
 	to.GoWaitMs = 500
@@ -213,7 +227,7 @@ func TestSystemNetworkNoFDLeak(t *testing.T) {
 		defer func() { _ = a.Close() }()
 		defer func() { _ = b.Close() }()
 		tn := leak.NewTrackingNetwork(SystemNetwork())
-		res := runClient(context.Background(), a, Options{ControlSecurity: protocol.ControlSecurityDeclared, Network: tn, LocalAddr: lo})
+		res := runClient(context.Background(), a, Options{Env: Env{Net: tn}, Sockets: SocketOptions{LocalAddrs: []netip.Addr{lo}}})
 		l := newSrvLink(t, b)
 		defer l.close()
 		to := testTimeouts()
@@ -244,29 +258,22 @@ func TestSystemNetworkNoFDLeak(t *testing.T) {
 	}
 }
 
-// A TLS control connection passes the default security check.
-func TestTLSControlAccepted(t *testing.T) {
+// A concrete TLS stream must already have completed its handshake.
+func TestPunchRejectsUnhandshakenTLS(t *testing.T) {
 	t.Parallel()
-	w := newWorld(t)
-	h := w.host(nil)
-	c, s := w.pipe(h, 0)
-	defer func() { _ = s.Close() }()
-	ctx, cancel := context.WithCancel(context.Background())
-	res := runClient(ctx, tlsDone{c}, Options{Network: h})
-	time.Sleep(50 * time.Millisecond)
-	cancel()
-	r := <-res
+	a, b := net.Pipe()
+	defer func() { _ = b.Close() }()
+	sig := StreamSignal(tls.Client(a, &tls.Config{MinVersion: tls.VersionTLS13}))
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	_, err := Punch(ctx, sig, Options{})
 	var e *Error
-	if !errors.As(r.err, &e) || e.Reason != protocol.ReasonCanceled {
-		t.Fatalf("got %v", r.err)
+	if !errors.As(err, &e) || e.Reason != protocol.ReasonInvalidArgument {
+		t.Fatalf("Punch: %v", err)
 	}
-}
-
-// tlsDone is a connection that reports a completed TLS handshake.
-type tlsDone struct{ net.Conn }
-
-func (tlsDone) ConnectionState() tls.ConnectionState {
-	return tls.ConnectionState{HandshakeComplete: true}
+	if err := a.SetReadDeadline(time.Now()); err == nil {
+		t.Fatal("unhandshaken stream was not closed")
+	}
 }
 
 // The session deadline and the waits mirroring server deadlines (+2 s); T is
@@ -330,14 +337,14 @@ func TestUnverifiedModeAndClockSkew(t *testing.T) {
 	}
 }
 
-// Options.LocalAddr binds the primary socket on that address.
+// SocketOptions.LocalAddrs binds the primary socket on that address.
 func TestLocalAddrOption(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)
 	var want [2]netip.Addr
 	pr := runPair(t, w, [2]*nattest.NATConfig{prc(), prc()}, &pairScript{w: w, timeouts: testTimeouts()}, func(i int, o *Options) {
-		want[i] = o.Network.(*nattest.Host).Addrs()[0]
-		o.LocalAddr = want[i]
+		want[i] = o.Env.Net.(*nattest.Host).Addrs()[0]
+		o.Sockets.LocalAddrs = []netip.Addr{want[i]}
 	})
 	defer pr.closeAll()
 	wantSuccess(t, pr)

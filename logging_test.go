@@ -31,14 +31,14 @@ func (l *lockedBuffer) String() string {
 	return l.b.String()
 }
 
-// Options.Logger records the milestones of a session and its failure,
+// Env.Logger records the milestones of a session and its failure,
 // never its token or route.
 func TestOptionsLogger(t *testing.T) {
 	w := newWorld(t)
 	var logs [2]lockedBuffer
 	ps := &pairScript{w: w, timeouts: testTimeouts()}
 	pr := runPair(t, w, [2]*nattest.NATConfig{new(nattest.PortRestricted()), new(nattest.PortRestricted())}, ps, func(i int, o *Options) {
-		o.Logger = slog.New(slog.NewTextHandler(&logs[i], &slog.HandlerOptions{Level: slog.LevelDebug}))
+		o.Env.Logger = slog.New(slog.NewTextHandler(&logs[i], &slog.HandlerOptions{Level: slog.LevelDebug}))
 	})
 	defer pr.closeAll()
 	token, _ := ps.sess.token.MarshalText()
@@ -70,16 +70,16 @@ func TestOptionsLogger(t *testing.T) {
 			s.Probe.Observers, s.Probe.ExtraReply = nil, false
 		}
 	}}
-	pr = runPair(t, w, [2]*nattest.NATConfig{nil, nil}, ps, func(i int, o *Options) {
+	pr = runPair(t, w, [2]*nattest.NATConfig{nil, prc()}, ps, func(i int, o *Options) {
 		if i == 0 {
-			o.Logger = slog.New(panicHandler{})
+			o.Env.Logger = slog.New(panicHandler{})
 			return
 		}
-		o.Logger = slog.New(slog.NewTextHandler(&failed, nil))
+		o.Env.Logger = slog.New(slog.NewTextHandler(&failed, nil))
 	})
 	defer pr.closeAll()
 	if pr.res[1].err == nil {
-		t.Fatal("the bad start was accepted")
+		t.Fatal("private client unexpectedly connected without an observer")
 	}
 	if out := failed.String(); !strings.Contains(out, "level=WARN msg=\"holepunch: session failed\" reason=") {
 		t.Fatalf("no failure in\n%s", out)

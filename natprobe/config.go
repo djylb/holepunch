@@ -82,6 +82,10 @@ const (
 
 // ServerConfig configures a Server.
 type ServerConfig struct {
+	// Base lends the first required ordinary group's first listener. Its
+	// owner supplies a bound, deadline-capable socket with no deadline set,
+	// and regains exclusive use after Close. The server never closes it.
+	Base               net.PacketConn
 	Registry           *Registry       // required; shared, not owned
 	Groups             []ObserverGroup // at least one non-alt group (that starts: ObserverGroup.Optional); ≤ 32 addresses (slots) in all, ≤ 16 observers and ≤ 1 alt group per family
 	BasePort           int             // listeners on BasePort..BasePort+PortCount-1; 0 = ports chosen by the kernel
@@ -129,7 +133,7 @@ func normalize(cfg ServerConfig) (ServerConfig, error) {
 	switch {
 	case cfg.PortCount < minPortCount || cfg.PortCount > maxPortCount:
 		return cfg, fmt.Errorf("natprobe: config: PortCount %d not in [%d, %d]", cfg.PortCount, minPortCount, maxPortCount)
-	case cfg.BasePort < 0 || cfg.BasePort+cfg.PortCount-1 > 65535:
+	case cfg.BasePort < 0 || cfg.BasePort > 65536-cfg.PortCount:
 		return cfg, fmt.Errorf("natprobe: config: BasePort %d out of range", cfg.BasePort)
 	case cfg.ExtraSockets < 1 || cfg.ExtraSockets > maxExtraSockets:
 		return cfg, fmt.Errorf("natprobe: config: ExtraSockets %d not in [1, %d]", cfg.ExtraSockets, maxExtraSockets)
@@ -151,12 +155,18 @@ func normalize(cfg ServerConfig) (ServerConfig, error) {
 // and Slots from Advertise; the result is a deep copy, so the caller's
 // slices are never shared.
 func normalizeGroups(in []ObserverGroup, portCount int) ([]ObserverGroup, error) {
+	if len(in) > maxObserverGroups {
+		return nil, fmt.Errorf("natprobe: more than %d observer groups", maxObserverGroups)
+	}
 	groups := slices.Clone(in)
 	var observers, alts [2]int
 	var announced []netip.Addr // every Advertise: an address is one observer group
 	main, ogs := false, 0
 	for i := range groups {
 		g := &groups[i]
+		if g.Slots > maxObserverGroups-ogs || len(g.Advertise) > maxObserverGroups-ogs {
+			return nil, fmt.Errorf("natprobe: more than %d observer addresses", maxObserverGroups)
+		}
 		g.Advertise = slices.Clone(g.Advertise)
 		if !g.Bind.IsValid() || g.Bind.Is4In6() || g.Bind.Zone() != "" || g.Bind.IsMulticast() {
 			return nil, fmt.Errorf("natprobe: config: group %d: bad Bind %v", i, g.Bind)

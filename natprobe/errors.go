@@ -13,7 +13,4 @@ var (
 	// ErrConflict is returned when the session registered the route with
 	// another token.
 	ErrConflict = errors.New("natprobe: session re-registered with different token/route")
-	// ErrCloseTimeout is returned when Close gave up joining the readers
-	// after 2 s.
-	ErrCloseTimeout = errors.New("natprobe: close timeout")
 )

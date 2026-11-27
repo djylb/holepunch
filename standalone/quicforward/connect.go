@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"maps"
 	"net"
 	"sync"
 
@@ -18,216 +19,173 @@ import (
 
 // ConnectConfig configures the dialer side.
 type ConnectConfig struct {
-	// Open names the host; its TransportMode and TransportData are replaced
-	// by Connect's Identity.
+	// Open names the registered destination.
 	Open client.OpenRequest
-	// Listener accepts the local connections to forward; Connect owns it
-	// and closes it when it returns.
+	// Endpoint configures the transport. Connect selects the forwarding ALPN.
+	Endpoint quicpath.EndpointConfig
+	// InteractiveOnly declines background attempts.
+	InteractiveOnly bool
+	// Listener accepts the local connections to forward. Connect owns it.
 	Listener net.Listener
-	// Target is the target asked of the host; "" means the host's default.
+	// Target names the remote TCP target. Empty selects the host's default.
 	Target string
-	// Logger receives the forwarding events; nil discards them.
-	Logger *slog.Logger
 }
 
-// Connect opens a session with the host and forwards every connection
-// accepted on cfg.Listener over a new QUIC stream to cfg.Target, until ctx
-// ends (nil) or the listener fails. The first session is opened before
-// anything is accepted, so that an unreachable host is reported at once;
-// when its QUIC connection is lost, the next local connection opens a new
-// one. The sessions and the listener are closed when Connect returns.
+// Connect maintains a direct connection to the requested host and forwards
+// connections accepted by Listener. A failure on the initial attempt returns
+// immediately. Later transient failures are handled by the path supervisor.
 func Connect(ctx context.Context, c *client.Client, cfg ConnectConfig) error {
 	if life.IsNil(cfg.Listener) {
 		return errors.New("quicforward: ConnectConfig.Listener is required")
 	}
-	if cfg.Logger == nil {
-		cfg.Logger = slog.New(slog.DiscardHandler)
+	if ctx == nil || c == nil {
+		_ = life.Safe("quicforward.listener.close", func() { _ = cfg.Listener.Close() })
+		return errors.New("quicforward: a context and a client are required")
 	}
-	id, err := NewIdentity()
-	if err != nil {
-		_ = cfg.Listener.Close()
-		return err
-	}
-	cfg.Open.TransportMode, cfg.Open.TransportData = Mode, id.TransportData()
-	g := life.New(ctx)
+	run, stop := context.WithCancelCause(ctx)
+	defer stop(nil)
+	g := life.New(run)
 	g.Own("quicforward.listener", cfg.Listener)
-	d := &dialer{c: c, id: id, req: cfg.Open}
-	defer func() {
-		d.close()
-		_ = g.Close(closeJoin)
-	}()
-	g.Go("quicforward.network", func(ctx context.Context) {
-		_ = hostaddr.Watch(ctx, 0, func([]hostaddr.Addr) {
-			d.retry.Reset()
-		})
-	})
-	if _, err := d.get(g.Context()); err != nil {
+	defer func() { _ = g.Close(closeJoin) }()
+	ep, err := newEndpoint(cfg.Endpoint)
+	if err != nil {
 		return err
 	}
-	// The listener's Accept does not watch ctx; this closes it when ctx
-	// ends, and the goroutine is gone once Connect returns.
-	g.Go("quicforward.listener-closer", func(gctx context.Context) {
-		<-gctx.Done()
-		_ = cfg.Listener.Close()
-	})
-	for {
-		lc, err := cfg.Listener.Accept()
+	g.Own("quicforward.endpoint", ep)
+	cfg.Open.Metadata = maps.Clone(cfg.Open.Metadata)
+	open := func(ctx context.Context, a holepunch.AttemptInfo) (holepunch.Signal, error) {
+		req := cfg.Open
+		req.Mode = a.Decided
+		ch, err := c.Open(ctx, req)
 		if err != nil {
-			if g.Context().Err() != nil {
-				return nil
+			return nil, openError(err)
+		}
+		return ch.Signal, nil
+	}
+	path := ep.Maintain(g.Context(), open, quicpath.PathOptions{
+		Peer: holepunch.PeerID(cfg.Open.HostID), ExpectRole: protocol.RoleInitiator,
+		Mode: cfg.Open.Mode, InteractiveOnly: cfg.InteractiveOnly,
+	})
+	g.Go("quicforward.network", func(ctx context.Context) {
+		_ = hostaddr.Watch(ctx, 0, func([]hostaddr.Addr) { path.NetworkChanged() })
+	})
+
+	log := cfg.Endpoint.Env.Logger
+	streams := &streamsInUse{path: path, active: make(map[*quicpath.Direct]int)}
+	var latest *quicpath.Direct
+	for ev := range path.Events() {
+		switch ev.Kind {
+		case quicpath.Up:
+			if latest == nil {
+				g.Go("quicforward.accept", func(context.Context) {
+					stop(streams.accept(g, cfg.Listener, cfg.Target, log))
+				})
+			} else {
+				streams.retire(latest)
 			}
+			latest = ev.Direct
+		case quicpath.Retrying, quicpath.Parked:
+			if latest == nil {
+				return ev.Err
+			}
+			logEvent(log, slog.LevelInfo, "waiting for a forward connection", "attempt", ev.Attempt, "err", ev.Err)
+		}
+	}
+	if ctx.Err() != nil {
+		return nil
+	}
+	return path.Err()
+}
+
+// openError maps permanent broker refusals to the path's terminal causes.
+func openError(err error) error {
+	f, ok := errors.AsType[*proto.Fail](err)
+	if !ok || f.Code.Retryable() {
+		return err
+	}
+	if f.Code == proto.CodeUnauthorized {
+		return errors.Join(holepunch.ErrDenied, err)
+	}
+	return &holepunch.Error{Reason: protocol.ReasonInvalidArgument, Err: err}
+}
+
+// streamsInUse holds ongoing TCP relays on a superseded connection until
+// their last stream finishes. The path is the authority for new streams.
+type streamsInUse struct {
+	path   *quicpath.Path
+	active map[*quicpath.Direct]int
+	mu     sync.Mutex
+}
+
+func (s *streamsInUse) acquire(ctx context.Context) (*quicpath.Direct, error) {
+	for {
+		d, err := s.path.Wait(ctx)
+		if err != nil {
+			return nil, err
+		}
+		s.mu.Lock()
+		if s.path.Current() == d {
+			s.active[d]++
+			s.mu.Unlock()
+			return d, nil
+		}
+		s.mu.Unlock()
+	}
+}
+
+func (s *streamsInUse) retire(d *quicpath.Direct) {
+	s.mu.Lock()
+	idle := s.active[d] == 0
+	s.mu.Unlock()
+	if idle {
+		_ = d.Close()
+	}
+}
+
+func (s *streamsInUse) release(d *quicpath.Direct) {
+	s.mu.Lock()
+	s.active[d]--
+	last := s.active[d] == 0
+	if last {
+		delete(s.active, d)
+	}
+	s.mu.Unlock()
+	if last && s.path.Current() != d {
+		s.retire(d)
+	}
+}
+
+func (s *streamsInUse) accept(g *life.Group, ln net.Listener, target string, log *slog.Logger) error {
+	for {
+		lc, err := ln.Accept()
+		if err != nil {
 			return err
 		}
-		if !g.Go("quicforward.forward", func(gctx context.Context) {
-			if perr := life.Safe("quicforward.forward", func() { d.forward(gctx, g, lc, cfg.Target, cfg.Logger) }); perr != nil {
-				cfg.Logger.Warn("forward panicked", "err", perr)
+		if !g.Go("quicforward.forward", func(ctx context.Context) {
+			if !g.Own("quicforward.local", lc) {
+				return
 			}
+			defer func() {
+				g.Disown(lc)
+				_ = lc.Close()
+			}()
+			d, err := s.acquire(ctx)
+			if err != nil {
+				return
+			}
+			defer s.release(d)
+			sc, unanswered, err := openStream(ctx, d, target)
+			if err != nil {
+				logEvent(log, slog.LevelInfo, "stream failed", "target", target, "err", err)
+				if unanswered && ctx.Err() == nil {
+					d.Reject(err)
+				}
+				return
+			}
+			relay(g, lc, sc)
 		}) {
 			_ = lc.Close()
-			return nil
+			return context.Cause(g.Context())
 		}
 	}
-}
-
-// forwarding is one session the dialer forwards over.
-type forwarding struct {
-	sess *client.Session
-	conn *Conn
-}
-
-func (f *forwarding) alive() bool { return f.conn.alive() }
-
-func (f *forwarding) close() {
-	_ = f.conn.Close()
-	_ = f.sess.Close()
-}
-
-// dialer keeps the current forwarding session, opening a new one when the
-// previous connection is gone. One opening runs at a time; the others wait
-// for it.
-type dialer struct {
-	c   *client.Client
-	id  *Identity
-	req client.OpenRequest
-
-	mu     sync.Mutex
-	cur    *forwarding
-	retry  holepunch.PeerRetry[*Conn]
-	closed bool
-}
-
-// get returns a live forward connection, coalescing replacement attempts.
-func (d *dialer) get(ctx context.Context) (*Conn, error) {
-	return d.retry.Do(ctx, d.req.Mode, d.connect)
-}
-
-func (d *dialer) connect(ctx context.Context, mode protocol.SessionMode) (*Conn, error) {
-	d.mu.Lock()
-	if d.closed {
-		d.mu.Unlock()
-		return nil, net.ErrClosed
-	}
-	stale := d.cur
-	if stale != nil && stale.alive() {
-		d.mu.Unlock()
-		return stale.conn, nil
-	}
-	d.cur = nil
-	d.mu.Unlock()
-	if stale != nil {
-		stale.close()
-	}
-	req := d.req
-	req.Mode = mode
-	f, err := d.open(ctx, req)
-	if err != nil {
-		return nil, retryError(err)
-	}
-	d.mu.Lock()
-	if d.closed {
-		d.mu.Unlock()
-		f.close()
-		return nil, net.ErrClosed
-	}
-	d.cur = f
-	d.mu.Unlock()
-	return f.conn, nil
-}
-
-// retryError preserves the refusal for callers and tells PeerRetry when
-// the credentials or requested transport must change before another punch.
-func retryError(err error) error {
-	if errors.Is(err, ErrTransport) || errors.Is(err, quicpath.ErrPin) || errors.Is(err, quicpath.ErrNoPin) {
-		return errors.Join(err, &holepunch.Error{Reason: protocol.ReasonTransportMismatch})
-	}
-	if refusal, ok := errors.AsType[*proto.Fail](err); ok && !refusal.Code.Retryable() {
-		return errors.Join(err, &holepunch.Error{Reason: protocol.ReasonInvalidArgument})
-	}
-	return err
-}
-
-// open opens a session and dials QUIC on it.
-func (d *dialer) open(ctx context.Context, req client.OpenRequest) (*forwarding, error) {
-	sess, err := d.c.Open(ctx, req)
-	if err != nil {
-		return nil, err
-	}
-	conn, err := Dial(ctx, sess, d.id)
-	if err != nil {
-		_ = sess.Close()
-		return nil, err
-	}
-	return &forwarding{sess: sess, conn: conn}, nil
-}
-
-// drop retires conn if it is still the current connection: a stream that
-// was opened and never answered means the connection is unusable even if
-// QUIC has not noticed yet, and the next get opens a new session.
-func (d *dialer) drop(conn *Conn) {
-	d.mu.Lock()
-	cur := d.cur
-	if cur == nil || cur.conn != conn {
-		d.mu.Unlock()
-		return
-	}
-	d.cur = nil
-	d.mu.Unlock()
-	cur.close()
-}
-
-// close closes the current session; later gets fail.
-func (d *dialer) close() {
-	d.mu.Lock()
-	d.closed = true
-	cur := d.cur
-	d.cur = nil
-	d.mu.Unlock()
-	if cur != nil {
-		cur.close()
-	}
-}
-
-// forward relays one local connection over a new stream.
-func (d *dialer) forward(ctx context.Context, g *life.Group, lc net.Conn, target string, log *slog.Logger) {
-	if !g.Own("quicforward.local", lc) {
-		return
-	}
-	defer func() {
-		g.Disown(lc)
-		_ = lc.Close()
-	}()
-	conn, err := d.get(ctx)
-	if err != nil {
-		log.Info("no forward session", "err", err)
-		return
-	}
-	sc, unanswered, err := conn.openStream(ctx, target)
-	if err != nil {
-		log.Info("stream failed", "target", target, "err", err)
-		if unanswered {
-			d.drop(conn)
-		}
-		return
-	}
-	relay(g, lc, sc)
 }

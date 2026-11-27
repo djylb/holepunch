@@ -244,7 +244,7 @@ func newWorker(rt *runtime, fs *famState, sum *protocol.ProbeSummary) *worker {
 		}
 	}
 	sameLAN := sum.Pair.LikelySameLAN[fs.fam]
-	overlay := sum.Pair.SharedOverlay[fs.fam] && !rt.opts.ExcludeOverlay
+	overlay := sum.Pair.SharedOverlay[fs.fam] && !rt.opts.Sockets.ExcludeOverlay
 	for _, e := range w.peer.Endpoints {
 		ap := netaddr.Canon(e.Addr)
 		w.endpoints[ap] = true

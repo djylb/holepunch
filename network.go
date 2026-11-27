@@ -30,7 +30,7 @@ import (
 //		return c, err
 //	}
 //
-//	opts.Network = tunedNetwork{holepunch.SystemNetwork()}
+//	opts.Env.Net = tunedNetwork{holepunch.SystemNetwork()}
 //
 // On Android inside a VPN app, every socket must be protected so that it
 // bypasses the VPN; protect is the app's VpnService.protect, reached
@@ -78,7 +78,7 @@ type Network interface {
 	// net.FlagLoopback and net.FlagPointToPoint. Overlay addresses
 	// identified by hostaddr.IsOverlay, including addresses in
 	// 100.64.0.0/10, are kept apart from the LAN ones
-	// (Options.ExcludeOverlay). Options.LocalInterface is looked up by name.
+	// (Options.Sockets.ExcludeOverlay). Options.Sockets.LocalInterface is looked up by name.
 	// SystemNetwork's implementation works on
 	// Android 11 and later too (hostaddr.Interfaces), where an interface
 	// may then have no name. On failure the session runs without LAN and

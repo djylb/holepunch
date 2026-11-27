@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"testing/synctest"
@@ -19,6 +20,7 @@ import (
 	"github.com/djylb/holepunch/nattest"
 	"github.com/djylb/holepunch/protocol"
 	"github.com/djylb/holepunch/stun"
+	"github.com/djylb/timeshim"
 )
 
 const testPinnedPort = 41641
@@ -33,7 +35,7 @@ func shareHosts(t *testing.T) (h, peer *nattest.Host) {
 
 func joinT(t *testing.T, sp *SharedPorts, h *nattest.Host, accept packetDecoder) *sharedConn {
 	t.Helper()
-	c, err := sp.join(context.Background(), h, "udp4", netip.AddrPortFrom(netip.Addr{}, testPinnedPort), accept, false)
+	c, err := sp.join(context.Background(), Env{Net: h}, "udp4", netip.AddrPortFrom(netip.Addr{}, testPinnedPort), accept, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -230,7 +232,7 @@ func TestSharedPortsConcurrentJoin(t *testing.T) {
 	for range 16 {
 		wg.Go(func() {
 			for range 8 {
-				c, err := sp.join(context.Background(), h, "udp4", netip.AddrPortFrom(netip.Addr{}, testPinnedPort), nil, false)
+				c, err := sp.join(context.Background(), Env{Net: h}, "udp4", netip.AddrPortFrom(netip.Addr{}, testPinnedPort), nil, false)
 				if err != nil {
 					errs <- err
 					return
@@ -270,7 +272,7 @@ func TestPinnedPortPairs(t *testing.T) {
 	defer func() { _ = hold.Close() }()
 	pin := func(i int, o *Options) {
 		if i == 0 {
-			o.LocalPort, o.SharedPorts = testPinnedPort, &sp
+			o.Sockets.LocalPort, o.SharedPorts = testPinnedPort, &sp
 		}
 	}
 	var runs [2]*pairRun
@@ -344,13 +346,13 @@ func TestPinnedPortBusy(t *testing.T) {
 		ps := &pairScript{w: w, timeouts: testTimeouts()}
 		pr := runPairHosts(t, w, [2]*nattest.Host{h, w.host(nil)}, ps, func(i int, o *Options) {
 			if i == 0 {
-				o.LocalPort, o.SharedPorts = testPinnedPort, sp
+				o.Sockets.LocalPort, o.SharedPorts = testPinnedPort, sp
 			}
 		})
 		pr.closeAll()
 		var he *Error
 		err := pr.res[0].err
-		if !errors.As(err, &he) || he.Reason != protocol.ReasonLocalPortBindFailed || !errors.Is(err, ErrLocalPortUnavailable) || !errors.Is(err, syscall.EADDRINUSE) {
+		if !errors.As(err, &he) || he.Reason != protocol.ReasonLocalPortBindFailed || !errors.Is(err, ErrLocalPortUnavailable) || !errors.Is(err, ErrLocalPortInUse) || errors.Is(err, ErrLocalPathInUse) || !errors.Is(err, syscall.EADDRINUSE) {
 			t.Fatalf("shared=%v: err = %v", sp != nil, err)
 		}
 	}
@@ -363,6 +365,7 @@ type hookNet struct {
 	closing  chan struct{} // closed by a socket's Close, which then waits for release
 	release  chan struct{}
 	readFail chan error // a read takes an error from here
+	closes   atomic.Int32
 }
 
 func newHookNet(h *nattest.Host) *hookNet {
@@ -405,6 +408,7 @@ func (c *hookConn) ReadFrom(p []byte) (int, net.Addr, error) {
 }
 
 func (c *hookConn) Close() error {
+	c.n.closes.Add(1)
 	select {
 	case c.n.closing <- struct{}{}:
 		<-c.n.release
@@ -421,7 +425,7 @@ func TestSharedPortsJoinWhileClosing(t *testing.T) {
 	n := newHookNet(h)
 	var sp SharedPorts
 	laddr := netip.AddrPortFrom(netip.Addr{}, testPinnedPort)
-	a, err := sp.join(context.Background(), n, "udp4", laddr, nil, false)
+	a, err := sp.join(context.Background(), Env{Net: n}, "udp4", laddr, nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -433,7 +437,7 @@ func TestSharedPortsJoinWhileClosing(t *testing.T) {
 	<-n.closing // the socket is being closed, still bound
 	joined := make(chan error, 1)
 	go func() {
-		b, err := sp.join(context.Background(), n, "udp4", laddr, nil, false)
+		b, err := sp.join(context.Background(), Env{Net: n}, "udp4", laddr, nil, false)
 		if err == nil {
 			_ = b.Close()
 		}
@@ -464,7 +468,7 @@ func TestSharedPortsReadError(t *testing.T) {
 			close(n.release)
 			var sp SharedPorts
 			laddr := netip.AddrPortFrom(netip.Addr{}, testPinnedPort)
-			a, err := sp.join(context.Background(), n, "udp4", laddr, nil, false)
+			a, err := sp.join(context.Background(), Env{Net: n}, "udp4", laddr, nil, false)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -474,11 +478,15 @@ func TestSharedPortsReadError(t *testing.T) {
 			if _, _, err := a.ReadFrom(make([]byte, 8)); !errors.Is(err, boom) {
 				t.Fatalf("read err = %v", err)
 			}
-			b, err := sp.join(context.Background(), n, "udp4", laddr, nil, false)
+			b, err := sp.join(context.Background(), Env{Net: n}, "udp4", laddr, nil, false)
 			if err != nil {
 				t.Fatalf("join after the read error: %v", err)
 			}
 			_ = b.Close()
+			_ = a.Close()
+			if got := n.closes.Load(); got != 2 {
+				t.Fatalf("%d physical closes for two sockets", got)
+			}
 		})
 	}
 }
@@ -490,7 +498,7 @@ func TestSharedPortsCanceledJoin(t *testing.T) {
 	var sp SharedPorts
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	c, err := sp.join(ctx, h, "udp4", netip.AddrPortFrom(netip.Addr{}, testPinnedPort), nil, false)
+	c, err := sp.join(ctx, Env{Net: h}, "udp4", netip.AddrPortFrom(netip.Addr{}, testPinnedPort), nil, false)
 	if err == nil {
 		_ = c.Close()
 	}
@@ -522,7 +530,7 @@ func TestSharedHandoffDatagram(t *testing.T) {
 	var sp SharedPorts
 	peer := listenLoopback(t, protocol.FamilyUDP4)
 	ap := peer.LocalAddr().(*net.UDPAddr).AddrPort()
-	c, err := sp.join(t.Context(), SystemNetwork(), "udp4", netip.AddrPortFrom(ap.Addr(), 0), nil, false)
+	c, err := sp.join(t.Context(), Env{Net: SystemNetwork()}, "udp4", netip.AddrPortFrom(ap.Addr(), 0), nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -602,27 +610,26 @@ func TestSharedWriteDeadlineChanges(t *testing.T) {
 }
 
 func TestSharedClassificationFairness(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		sh := &portShare{sp: new(SharedPorts), classify: newBucket(1, 1)}
-		sh.add(tagged("A"), false)
-		b := sh.add(tagged("B"), false)
-		src := netip.AddrPortFrom(netip.IPv4Unspecified(), 1)
-		for range 2 {
-			sh.route(hp("B"), src)
-			time.Sleep(time.Second)
-		}
-		if len(b.q) != 1 {
-			t.Fatal("member starved")
-		}
-		if _, _, err := b.ReadFromUDPAddrPort(make([]byte, 64)); err != nil {
-			t.Fatal(err)
-		}
-		st := sh.sp.Stats()
-		if st.ClassifierAttempts != 2 || st.Authenticated != 1 || st.Datagrams != 2 || st.ClassificationLimited != 1 ||
-			st.AttemptHistogram[1] != 2 || st.AuthenticatedReads != 1 || st.DeliveryTime != time.Second {
-			t.Fatalf("stats %+v", st)
-		}
-	})
+	clk := timeshim.NewFake(time.Unix(10, 0))
+	sh := &portShare{sp: new(SharedPorts), clock: clk, classify: newBucket(1, 1)}
+	sh.add(tagged("A"), false)
+	b := sh.add(tagged("B"), false)
+	src := netip.AddrPortFrom(netip.IPv4Unspecified(), 1)
+	for range 2 {
+		sh.route(hp("B"), src)
+		clk.Advance(time.Second)
+	}
+	if len(b.q) != 1 {
+		t.Fatal("member starved")
+	}
+	if _, _, err := b.ReadFromUDPAddrPort(make([]byte, 64)); err != nil {
+		t.Fatal(err)
+	}
+	st := sh.sp.Stats()
+	if st.ClassifierAttempts != 2 || st.Authenticated != 1 || st.Datagrams != 2 || st.ClassificationLimited != 1 ||
+		st.AttemptHistogram[1] != 2 || st.AuthenticatedReads != 1 || st.DeliveryTime != time.Second {
+		t.Fatalf("stats %+v", st)
+	}
 }
 
 // Two peers behind the same address retain separate ownership by port.
@@ -654,7 +661,7 @@ func TestSharedClassifyExhaustedWriters(t *testing.T) {
 	_, host := simHost(t)
 	rt := newTestRuntime(t, fakeClock(t), host)
 	from := netip.AddrPortFrom(netip.IPv6Loopback(), 1)
-	sh := &portShare{sp: new(SharedPorts), classify: newBucket(1, 1)}
+	sh := &portShare{sp: new(SharedPorts), clock: timeshim.Real, classify: newBucket(1, 1)}
 	for range 4 {
 		c := sh.add(sharedDecoder(rt.codec), false)
 		c.noteWrote(from)
@@ -673,7 +680,7 @@ func TestSharedClassifyExhaustedWriters(t *testing.T) {
 func TestSharedWritersUsePhysicalClassification(t *testing.T) {
 	_, host := simHost(t)
 	rt := newTestRuntime(t, fakeClock(t), host)
-	sh := &portShare{sp: new(SharedPorts), classify: newBucket(1, 10)}
+	sh := &portShare{sp: new(SharedPorts), clock: timeshim.Real, classify: newBucket(1, 10)}
 	a, b := sh.add(sharedDecoder(rt.codec), false), sh.add(sharedDecoder(rt.codec), false)
 	from := netip.AddrPortFrom(netip.IPv6Loopback(), 1)
 	for _, c := range []*sharedConn{a, b} {
@@ -793,7 +800,7 @@ func TestSharedCloseDeadlinePanic(t *testing.T) {
 func TestSharedEnvelopeOptIn(t *testing.T) {
 	_, host := simHost(t)
 	rt := newTestRuntime(t, fakeClock(t), host)
-	sh := &portShare{sp: new(SharedPorts), classify: newBucket(2, 2)}
+	sh := &portShare{sp: new(SharedPorts), clock: timeshim.Real, classify: newBucket(2, 2)}
 	strict := sh.add(tagged("A"), false)
 	legacy := sh.add(tagged("B"), true)
 	if strict == nil || legacy == nil {
@@ -805,5 +812,24 @@ func TestSharedEnvelopeOptIn(t *testing.T) {
 	stats := sh.sp.Stats()
 	if len(strict.q) != 0 || len(legacy.q) != 1 || stats.ClassifierAttempts != 2 || stats.Authenticated != 1 {
 		t.Fatalf("strict %d, compatible %d, stats %+v", len(strict.q), len(legacy.q), stats)
+	}
+}
+
+type deniedBind struct{ Network }
+
+func (deniedBind) ListenPacket(context.Context, string, netip.AddrPort, string) (net.PacketConn, error) {
+	return nil, syscall.EACCES
+}
+
+func TestPinnedPortPermissionDenied(t *testing.T) {
+	t.Parallel()
+	so := newSolo(t, newWorld(t), func(o *Options) {
+		o.Sockets.LocalPort = testPinnedPort
+		o.Env.Net = deniedBind{o.Env.Net}
+	})
+	so.start(testTimeouts())
+	err := so.wantError(so.result(5*time.Second), protocol.ReasonLocalPortBindFailed)
+	if !errors.Is(err, syscall.EACCES) || errors.Is(err, ErrLocalPortUnavailable) {
+		t.Fatalf("permission error was classified as a port conflict: %v", err)
 	}
 }

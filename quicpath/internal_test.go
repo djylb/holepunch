@@ -3,137 +3,100 @@ package quicpath
 import (
 	"context"
 	"crypto/tls"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/quic-go/quic-go"
-
 	"github.com/djylb/holepunch"
-	"github.com/djylb/holepunch/internal/life"
 	"github.com/djylb/holepunch/nattest"
 	"github.com/djylb/holepunch/protocol"
+	"github.com/quic-go/quic-go"
 )
 
-func TestPeerPin(t *testing.T) {
-	id, err := NewIdentity("x")
+func TestDeclaredPin(t *testing.T) {
+	id, err := newIdentity(time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if pin, err := PeerPin(id.TransportData()); err != nil || pin != id.pin {
-		t.Fatalf("%q %v", pin, err)
-	}
-	colons := pinPrefix + strings.ToUpper(id.pin[:2]) + ":" + id.pin[2:]
-	if pin, err := PeerPin([]byte(colons)); err != nil || pin != id.pin {
-		t.Fatalf("%q: %q %v", colons, pin, err)
-	}
-	for _, bad := range []string{"", id.pin, "sha256:", "sha256:zz", "sha256:" + id.pin[:62], "md5:" + id.pin} {
-		if _, err := PeerPin([]byte(bad)); !errors.Is(err, ErrNoPin) {
-			t.Errorf("%q: %v", bad, err)
+	plain := hex.EncodeToString(id.pin[:])
+	for _, b := range [][]byte{id.data(), []byte(pinPrefix + strings.ToUpper(plain[:2]) + ":" + plain[2:])} {
+		if pin, err := peerPin(b); err != nil || pin != id.pin {
+			t.Fatalf("unable to decode declaration: %v", err)
 		}
 	}
-	if _, err := NewIdentity(""); err == nil {
-		t.Fatal("identity without an application protocol")
+	for _, s := range []string{"", plain, pinPrefix, pinPrefix + "zz", pinPrefix + plain[:62], "md5:" + plain} {
+		if _, err := peerPin([]byte(s)); !errors.Is(err, ErrNoPin) {
+			t.Fatal("accepted malformed pin")
+		}
 	}
 }
 
-// TestTLSConfig: each role gets its side's configuration, and a session
-// without the peer's pin or role gets none.
-func TestTLSConfig(t *testing.T) {
-	id, err := NewIdentity("x")
-	if err != nil {
-		t.Fatal(err)
+// Old tickets must never bypass either direction of the certificate check.
+func TestTLSFreshHandshake(t *testing.T) {
+	var endpoint [2]*Endpoint
+	for i := range endpoint {
+		var err error
+		endpoint[i], err = NewEndpoint(EndpointConfig{ALPN: "test"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = endpoint[i].Close() })
 	}
-	peer := id.TransportData()
-	c, err := id.TLSConfig(holepunch.Result{Role: protocol.RoleInitiator, PeerTransportData: peer})
-	if err != nil || !c.InsecureSkipVerify || c.ServerName != "x" || c.VerifyConnection == nil {
-		t.Fatalf("initiator %+v %v", c, err)
+	var conf [2]*tls.Config
+	var calls [2]int
+	for i, role := range []protocol.Role{protocol.RoleInitiator, protocol.RoleResponder} {
+		c, err := endpoint[i].tlsConfig(holepunch.Result{Role: role, TransportMode: transportMode, PeerTransportData: endpoint[1-i].id.data()},
+			PathOptions{VerifyPeer: func(_ holepunch.PeerID, _ [32]byte) error { calls[i]++; return nil }}, func(error) {})
+		if err != nil {
+			t.Fatal(err)
+		}
+		conf[i] = c
 	}
-	s, err := id.TLSConfig(holepunch.Result{Role: protocol.RoleResponder, PeerTransportData: peer})
-	if err != nil || s.ClientAuth != tls.RequireAnyClientCert || !s.SessionTicketsDisabled || s.VerifyConnection == nil {
-		t.Fatalf("responder %+v %v", s, err)
+	if err := conf[1].VerifyConnection(tls.ConnectionState{}); !errors.Is(err, ErrPin) {
+		t.Fatal("missing certificate accepted")
 	}
-	if _, err := id.TLSConfig(holepunch.Result{Role: protocol.RoleInitiator}); !errors.Is(err, ErrNoPin) {
-		t.Fatalf("no pin: %v", err)
-	}
-	if _, err := id.TLSConfig(holepunch.Result{Role: protocol.RoleServer, PeerTransportData: peer}); !errors.Is(err, ErrRole) {
-		t.Fatalf("server role: %v", err)
-	}
-}
-
-// TestIdentityTLS: each side accepts only the pinned peer, and no
-// connection can be resumed: the responder issues no session ticket, so a
-// client with a session cache still makes a full handshake, pin check
-// included, every time.
-func TestIdentityTLS(t *testing.T) {
-	responder, initiator, impostor := mustIdentity(t), mustIdentity(t), mustIdentity(t)
+	conf[0].ClientSessionCache = tls.NewLRUClientSessionCache(4)
 	n := nattest.NewNetwork()
 	defer func() { _ = n.Close() }()
-	type outcome struct {
-		state                tls.ConnectionState
-		clientErr, serverErr error
-	}
-	handshake := func(server, client *tls.Config) outcome {
-		// TLS needs buffered streams: over net.Pipe the client's change
-		// cipher spec and the server's first flight would wait for each
-		// other.
-		a, b := n.Pipe(nattest.PipeConfig{})
-		defer func() { _ = a.Close() }()
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		srvErr := make(chan error, 1)
-		go func() {
-			defer func() { _ = b.Close() }()
-			srv := tls.Server(b, server)
-			err := srv.HandshakeContext(ctx)
-			if err == nil {
-				// A byte after the handshake: the client reads it, and with
-				// it any session ticket the server sent first.
-				_, err = srv.Write([]byte{1})
-			}
-			srvErr <- err
-		}()
-		cl := tls.Client(a, client)
-		err := cl.HandshakeContext(ctx)
-		if err == nil {
-			_ = cl.SetReadDeadline(time.Now().Add(5 * time.Second))
-			_, err = cl.Read(make([]byte, 1))
-		}
-		return outcome{cl.ConnectionState(), err, <-srvErr}
-	}
-
-	server := responder.serverTLS(initiator.pin)
-	cache := tls.NewLRUClientSessionCache(4)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
 	for range 2 {
-		cfg := initiator.clientTLS(responder.pin)
-		cfg.ClientSessionCache = cache
-		o := handshake(server, cfg)
-		if o.clientErr != nil || o.serverErr != nil || o.state.DidResume {
-			t.Fatalf("pinned peers: client %v, server %v, resumed %v", o.clientErr, o.serverErr, o.state.DidResume)
+		a, b := n.Pipe(nattest.PipeConfig{})
+		server := tls.Server(a, conf[1])
+		client := tls.Client(b, conf[0])
+		done := make(chan error, 1)
+		go func() {
+			err := server.HandshakeContext(ctx)
+			if err == nil {
+				_, err = server.Write([]byte{1})
+			}
+			done <- err
+		}()
+		deadline, _ := ctx.Deadline()
+		_ = a.SetDeadline(deadline)
+		_ = b.SetDeadline(deadline)
+		err := client.HandshakeContext(ctx)
+		if err == nil {
+			_, err = client.Read(make([]byte, 1))
+		}
+		_ = b.Close()
+		_ = a.Close()
+		if err = errors.Join(err, <-done); err != nil {
+			t.Fatal(err)
+		}
+		if client.ConnectionState().DidResume || server.ConnectionState().DidResume {
+			t.Fatal("pinned connection resumed")
 		}
 	}
-	if o := handshake(impostor.serverTLS(initiator.pin), initiator.clientTLS(responder.pin)); !errors.Is(o.clientErr, ErrPin) {
-		t.Fatalf("initiator and an impostor responder: %v", o.clientErr)
+	if calls != [2]int{2, 2} {
+		t.Fatalf("verification counts %v", calls)
 	}
-	if o := handshake(server, impostor.clientTLS(responder.pin)); o.serverErr == nil {
-		t.Fatal("responder accepted an impostor initiator")
-	}
-	if err := verifyPin(responder.pin)(tls.ConnectionState{}); !errors.Is(err, ErrPin) {
-		t.Fatal("no certificate accepted")
-	}
-}
-
-func mustIdentity(t *testing.T) *Identity {
-	t.Helper()
-	id, err := NewIdentity("x")
-	if err != nil {
-		t.Fatal(err)
-	}
-	return id
 }
 
 func TestPathConfig(t *testing.T) {
@@ -148,7 +111,7 @@ func TestPathConfig(t *testing.T) {
 	}
 	base := &quic.Config{
 		MaxIdleTimeout: 6 * time.Second, MaxIncomingStreams: 7,
-		GetConfigForClient: func(*quic.ClientInfo) (*quic.Config, error) { return nil, nil }, //nolint:nilnil // a callback value only checked for being replaced
+		GetConfigForClient: func(*quic.ClientInfo) (*quic.Config, error) { return &quic.Config{}, nil },
 	}
 	c = pathConfig(base, advice, 3*time.Second)
 	if c.MaxIdleTimeout != 6*time.Second || c.KeepAlivePeriod != 2*time.Second || c.MaxIncomingStreams != 7 || c.GetConfigForClient != nil {
@@ -159,41 +122,24 @@ func TestPathConfig(t *testing.T) {
 	}
 }
 
-// TestListenConfig: the responder's listener gives each peer address its
-// path's configuration and refuses every other address before the
-// handshake; the caller's GetConfigForClient picks the base.
+// Each confirmed remote receives its path's settings.
 func TestListenConfig(t *testing.T) {
-	var pc net.PacketConn = &net.UDPConn{}
-	lan := holepunch.Path{Conn: pc, Kind: protocol.PathLAN, RemoteAddr: netip.MustParseAddrPort("192.168.1.7:4000"),
-		Keepalive: holepunch.KeepaliveAdvice{Interval: 25 * time.Second, Timeout: 75 * time.Second}}
-	public := holepunch.Path{Conn: pc, Kind: protocol.PathPublic, RemoteAddr: netip.MustParseAddrPort("203.0.113.7:4000"),
-		Keepalive: holepunch.KeepaliveAdvice{Interval: 10 * time.Second, Timeout: 30 * time.Second}}
-	s := &socket{pc: pc}
-	refuse := errors.New("refused by the caller")
-	e := &Endpoint{
-		paths: []holepunch.Path{public, lan}, pathOf: []*socket{s, s}, timeout: time.Second,
-		quic: &quic.Config{GetConfigForClient: func(info *quic.ClientInfo) (*quic.Config, error) {
-			if info.RemoteAddr.(*net.UDPAddr).Port == 1 {
-				return nil, refuse
-			}
-			return &quic.Config{MaxIncomingStreams: 9}, nil
-		}},
-	}
-	get := e.listenConfig(s, public).GetConfigForClient
-	for addr, want := range map[string]time.Duration{"203.0.113.7:4000": 30 * time.Second, "[::ffff:192.168.1.7]:4000": 75 * time.Second} {
-		c, err := get(&quic.ClientInfo{RemoteAddr: net.UDPAddrFromAddrPort(netip.MustParseAddrPort(addr))})
-		if err != nil || c.MaxIdleTimeout != want || c.MaxIncomingStreams != 9 {
-			t.Fatalf("%s: %+v %v", addr, c, err)
+	publicAddr := netip.MustParseAddrPort("203.0.113.7:4000")
+	lanAddr := netip.MustParseAddrPort("192.168.1.7:4000")
+	public := holepunch.Path{RemoteAddr: publicAddr, Keepalive: holepunch.KeepaliveAdvice{Interval: 10 * time.Second, Timeout: 30 * time.Second}}
+	lan := holepunch.Path{RemoteAddr: lanAddr, Keepalive: holepunch.KeepaliveAdvice{Interval: 25 * time.Second, Timeout: 75 * time.Second}}
+	sock := &socket{}
+	owner := &Endpoint{cfg: EndpointConfig{QUIC: &quic.Config{MaxIncomingStreams: 9}}}
+	s := &TransportSet{owner: owner, paths: []holepunch.Path{public, lan}, socks: []*socket{sock}, timeout: time.Second}
+	get := s.listenConfig(sock, public).GetConfigForClient
+	for a, want := range map[netip.AddrPort]time.Duration{publicAddr: 30 * time.Second, lanAddr: 75 * time.Second} {
+		cfg, err := get(&quic.ClientInfo{RemoteAddr: net.UDPAddrFromAddrPort(a)})
+		if err != nil || cfg.MaxIdleTimeout != want || cfg.MaxIncomingStreams != 9 {
+			t.Fatalf("%v: %+v, %v", a, cfg, err)
 		}
 	}
-	for addr, want := range map[string]error{"203.0.113.7:4001": errUnexpectedPeer, "203.0.113.8:4000": errUnexpectedPeer} {
-		if _, err := get(&quic.ClientInfo{RemoteAddr: net.UDPAddrFromAddrPort(netip.MustParseAddrPort(addr))}); !errors.Is(err, want) {
-			t.Fatalf("%s: %v", addr, err)
-		}
-	}
-	e.paths[0].RemoteAddr = netip.MustParseAddrPort("203.0.113.7:1")
-	if _, err := get(&quic.ClientInfo{RemoteAddr: &net.UDPAddr{IP: net.ParseIP("203.0.113.7"), Port: 1}}); !errors.Is(err, refuse) {
-		t.Fatalf("caller's refusal: %v", err)
+	if _, err := get(&quic.ClientInfo{RemoteAddr: net.UDPAddrFromAddrPort(netip.AddrPortFrom(publicAddr.Addr(), publicAddr.Port()+1))}); !errors.Is(err, errUnexpectedPeer) {
+		t.Fatal(err)
 	}
 }
 
@@ -227,10 +173,10 @@ func TestClassify(t *testing.T) {
 		cause error
 		want  error
 	}{
-		{nil, ErrClosed},
+		{nil, holepunch.ErrClosed},
 		{&quic.IdleTimeoutError{}, ErrIdleTimeout},
-		{&quic.ApplicationError{ErrorCode: codeClosed}, ErrClosed},
-		{fmt.Errorf("wrapped: %w", quic.ErrTransportClosed), ErrClosed},
+		{&quic.ApplicationError{ErrorCode: codeClosed}, holepunch.ErrClosed},
+		{fmt.Errorf("wrapped: %w", quic.ErrTransportClosed), holepunch.ErrClosed},
 		{&quic.ApplicationError{ErrorCode: codeClosed, Remote: true}, ErrPeerClosed},
 		{&quic.TransportError{ErrorCode: quic.InternalError, Remote: true}, ErrPeerClosed},
 		{&quic.StatelessResetError{}, ErrPeerClosed},
@@ -241,19 +187,8 @@ func TestClassify(t *testing.T) {
 		}
 	}
 	local := &quic.TransportError{ErrorCode: quic.ProtocolViolation}
-	if err := classify(local); !errors.Is(err, local) || errors.Is(err, ErrClosed) || errors.Is(err, ErrPeerClosed) {
+	if err := classify(local); !errors.Is(err, local) || errors.Is(err, holepunch.ErrClosed) || errors.Is(err, ErrPeerClosed) {
 		t.Fatalf("local transport error: %v", err)
-	}
-}
-
-func TestPause(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	if pause(ctx, time.Hour) {
-		t.Fatal("pause outlived its context")
-	}
-	if !pause(context.Background(), time.Millisecond) {
-		t.Fatal("pause interrupted")
 	}
 }
 
@@ -262,117 +197,97 @@ func TestRemoteRefusalAndHandshakeTimeout(t *testing.T) {
 		t.Error("remote refusal must allow another attempt")
 	}
 	timeout := &quic.HandshakeTimeoutError{}
-	if err := classify(timeout); errors.Is(err, ErrClosed) {
+	if err := classify(timeout); errors.Is(err, holepunch.ErrClosed) {
 		t.Fatalf("handshake timeout reported as local close: %v", err)
 	}
 }
 
-type initializingConn struct {
-	net.PacketConn
-	entered chan struct{}
-	resume  chan struct{}
-	reenter func() error
-}
-
-func (c *initializingConn) SetReadBuffer(int) error {
-	close(c.entered)
-	<-c.resume
-	return c.reenter()
-}
-
-func TestCloseDuringInitialization(t *testing.T) {
-	for _, role := range []protocol.Role{protocol.RoleInitiator, protocol.RoleResponder} {
-		t.Run(string(role), func(t *testing.T) { checkCloseDuringInitialization(t, role) })
+func TestBackupExcludesOnlyExactTuple(t *testing.T) {
+	a := netip.AddrPortFrom(netip.IPv4Unspecified().Next(), 12000)
+	b := netip.AddrPortFrom(a.Addr().Next(), a.Port())
+	s := &TransportSet{paths: []holepunch.Path{{SocketIndex: 0, RemoteAddr: a}, {SocketIndex: 0, RemoteAddr: b}, {SocketIndex: 1, RemoteAddr: a}, {SocketIndex: 0, RemoteAddr: a}}}
+	if got := s.alternatives(&Direct{set: s, index: 0}); !slices.Equal(got, []int{1, 2}) {
+		t.Fatalf("alternative indices %v", got)
 	}
 }
 
-func checkCloseDuringInitialization(t *testing.T, role protocol.Role) {
-	t.Helper()
-	n := nattest.NewNetwork()
-	defer func() { _ = n.Close() }()
-	pc, err := n.PublicHost(netip.IPv4Unspecified()).ListenPacket(context.Background(), "udp4", netip.AddrPort{}, "listener")
+func TestDeclarativeConfig(t *testing.T) {
+	for _, cfg := range []EndpointConfig{
+		{ALPN: strings.Repeat("x", 256)},
+		{QUIC: &quic.Config{Allow0RTT: true}},
+		{QUIC: &quic.Config{TokenStore: quic.NewLRUTokenStore(2, 2)}},
+		{QUIC: &quic.Config{GetConfigForClient: func(*quic.ClientInfo) (*quic.Config, error) { return &quic.Config{}, nil }}},
+	} {
+		e, err := NewEndpoint(cfg)
+		he, ok := errors.AsType[*holepunch.Error](err)
+		if e != nil || !ok || he.Reason != protocol.ReasonInvalidArgument {
+			t.Fatalf("configuration accepted: %v", err)
+		}
+	}
+	versions := []quic.Version{quic.Version1}
+	addr := []netip.Addr{netip.IPv4Unspecified().Next()}
+	cfg := EndpointConfig{Sockets: holepunch.SocketOptions{LocalAddrs: addr}, QUIC: &quic.Config{Versions: versions}}
+	e, err := NewEndpoint(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := &initializingConn{PacketConn: pc, entered: make(chan struct{}), resume: make(chan struct{})}
-	s := &socket{pc: c, changed: make(chan struct{})}
-	e := &Endpoint{sess: &holepunch.Session{}, role: role, paths: []holepunch.Path{{RemoteAddr: netip.AddrPortFrom(netip.IPv4Unspecified().Next(), 1234)}}, socks: []*socket{s}, pathOf: []*socket{s}, tls: mustIdentity(t).serverTLS(""), timeout: time.Second, workers: life.New(t.Context())}
-	closed := make(chan error, 1)
-	c.reenter = func() error { closed <- e.Close(); return nil }
-	ctx := context.Background()
-	accepted := make(chan error, 1)
-	open := e.Accept
-	if role == protocol.RoleInitiator {
-		open = e.Dial
-	}
-	go func() { _, err := open(ctx, 0); accepted <- err }()
-	select {
-	case <-c.entered:
-	case <-time.After(time.Second):
-		close(c.resume)
-		t.Fatal("listener did not start")
-	}
-	select {
-	case err := <-accepted:
-		if !errors.Is(err, context.DeadlineExceeded) {
-			close(c.resume)
-			t.Fatal(err)
-		}
-	case <-time.After(3 * time.Second):
-		close(c.resume)
-		t.Fatal("initializer outlived transport timeout")
-	}
-	close(c.resume)
-	select {
-	case err := <-closed:
-		if err != nil {
-			t.Fatal(err)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("reentrant Close blocked")
-	}
-	if role == protocol.RoleInitiator {
-		e.dialers.Wait()
-	} else {
-		e.initializers.Wait()
-	}
-}
-
-func TestConnPathSnapshot(t *testing.T) {
-	c := &Conn{path: holepunch.Path{PortMapping: &protocol.PortMappingInfo{Lease: 60}}}
-	c.Path().PortMapping.Lease++
-	if c.Path().PortMapping.Lease != 60 {
-		t.Fatal("mutable path escaped")
-	}
-}
-
-type transientBufferFailure struct {
-	net.PacketConn
-	fail bool
-}
-
-func (c *transientBufferFailure) SetReadBuffer(int) error {
-	if c.fail {
-		c.fail = false
-		panic("temporary socket failure")
-	}
-	return nil
-}
-
-func TestListenerRetry(t *testing.T) {
-	n := nattest.NewNetwork()
-	defer func() { _ = n.Close() }()
-	pc, err := n.PublicHost().ListenPacket(t.Context(), "udp4", netip.AddrPort{}, "listener")
-	if err != nil {
-		t.Fatal(err)
-	}
-	s := &socket{pc: &transientBufferFailure{PacketConn: pc, fail: true}}
-	e := &Endpoint{sess: &holepunch.Session{}, socks: []*socket{s}, tls: mustIdentity(t).serverTLS(""), workers: life.New(t.Context())}
 	defer func() { _ = e.Close() }()
-	if _, err = e.listener(t.Context(), s, holepunch.Path{}); err == nil {
-		t.Fatal("expected first socket initialization to fail")
+	addr[0] = netip.Addr{}
+	versions[0] = quic.Version2
+	if !e.cfg.Sockets.LocalAddrs[0].IsValid() || e.cfg.QUIC.Versions[0] != quic.Version1 {
+		t.Fatal("mutable configuration escaped")
 	}
-	if _, err = e.listener(t.Context(), s, holepunch.Path{}); err != nil {
-		t.Fatalf("retry: %v", err)
+}
+
+func TestLatePortConflict(t *testing.T) {
+	const port = 14021
+	e, err := NewEndpoint(EndpointConfig{Sockets: holepunch.SocketOptions{LocalPort: port}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = e.Close() }()
+	for _, cause := range []error{holepunch.ErrLocalPortInUse, holepunch.ErrLocalPathInUse} {
+		selected, gen := e.port(nil)
+		if selected != port {
+			t.Fatalf("selected %d, want %d", selected, port)
+		}
+		if err := e.SetLocalPort(port); err != nil {
+			t.Fatal(err)
+		}
+		e.failed(cause, selected, gen, nil)
+		if selected, _ = e.port(nil); selected != port || e.Diagnose().PortInUse {
+			t.Fatal("an obsolete failure changed the next attempt")
+		}
+	}
+}
+
+func TestTupleConflictScope(t *testing.T) {
+	const port = 25001
+	e, err := NewEndpoint(EndpointConfig{Sockets: holepunch.SocketOptions{LocalPort: port}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = e.Close() }()
+	var a, b uint64
+	check := func(scope *uint64, want uint16) uint64 {
+		t.Helper()
+		got, gen := e.port(scope)
+		if got != want {
+			t.Fatalf("port %d, want %d", got, want)
+		}
+		return gen
+	}
+	gen := check(&a, port)
+	e.failed(holepunch.ErrLocalPathInUse, port, gen, &a)
+	check(&b, port)
+	check(nil, port)
+	check(&a, 0)
+	check(&a, port)
+	e.failed(holepunch.ErrLocalPathInUse, port, gen, nil)
+	check(&a, port)
+	check(nil, 0)
+	check(nil, port)
+	if e.Diagnose().PortInUse {
+		t.Fatal("tuple failure persisted as a fixed-port bind failure")
 	}
 }

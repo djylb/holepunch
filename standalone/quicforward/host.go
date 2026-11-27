@@ -13,6 +13,7 @@ import (
 
 	"github.com/quic-go/quic-go"
 
+	"github.com/djylb/holepunch/protocol"
 	"github.com/djylb/holepunch/quicpath"
 	"github.com/djylb/holepunch/standalone"
 	"github.com/djylb/holepunch/standalone/client"
@@ -43,8 +44,10 @@ type HostConfig struct {
 	// which the dialer takes the unanswered stream for a sign of a dead
 	// connection and opens a new session: keep it well below that.
 	DialTimeout time.Duration
-	// Logger receives the forwarding events; nil discards them.
-	Logger *slog.Logger
+	// Endpoint configures the transport. Serve selects the forwarding ALPN.
+	Endpoint quicpath.EndpointConfig
+	// InteractiveOnly declines background offers from the coordinator.
+	InteractiveOnly bool
 }
 
 // normalize checks the configuration and puts its targets in canonical
@@ -66,9 +69,6 @@ func (cfg HostConfig) normalize() (HostConfig, error) {
 	if cfg.Dial == nil {
 		cfg.Dial = standalone.DialTCP
 	}
-	if cfg.Logger == nil {
-		cfg.Logger = slog.New(slog.DiscardHandler)
-	}
 	return cfg, nil
 }
 
@@ -88,68 +88,61 @@ func (cfg HostConfig) resolve(requested string, policy proto.AccessPolicy) (stri
 	return target, nil
 }
 
-// Serve registers reg.HostID through c and forwards every session dialers
-// open with it (ServeSession), until ctx ends or c is closed (client.Serve).
-// reg's transport offer is replaced by a fresh Identity's.
+// Serve registers reg.HostID and forwards streams on each incoming direct
+// connection. The registration context bounds all of its incoming handlers.
 func Serve(ctx context.Context, c *client.Client, reg client.Registration, cfg HostConfig) error {
+	if ctx == nil || c == nil {
+		return errors.New("quicforward: a context and a client are required")
+	}
 	cfg, err := cfg.normalize()
 	if err != nil {
 		return err
 	}
-	id, err := NewIdentity()
+	ep, err := newEndpoint(cfg.Endpoint)
 	if err != nil {
 		return err
 	}
-	reg.TransportMode, reg.TransportData = Mode, id.TransportData()
-	return c.Serve(ctx, reg, func(ctx context.Context, sess *client.Session) {
-		if err := ServeSession(ctx, sess, id, cfg); err != nil {
-			cfg.Logger.Info("forward session ended", "session", sess.ID(), "err", err)
+	defer func() { _ = ep.Close() }()
+	return c.Serve(ctx, reg, func(ctx context.Context, ch *client.Channel) {
+		if err := serveChannel(ctx, ch, ep, cfg); err != nil {
+			logEvent(cfg.Endpoint.Env.Logger, slog.LevelInfo, "forward request ended", "request", ch.Info().SessionID, "err", err)
 		}
 	})
 }
 
-// ServeSession runs the host side of one session and closes sess before it
-// returns. It accepts the dialer's QUIC connection within the session's
-// TransportTimeout — failing that, the listener, the transport and the
-// socket are closed — reports the outcome to the server, and forwards every
-// stream until the connection ends (nil when the dialer closed it or ctx
-// ended).
-func ServeSession(ctx context.Context, sess *client.Session, id *Identity, cfg HostConfig) error {
-	defer func() { _ = sess.Close() }()
-	cfg, err := cfg.normalize()
+func serveChannel(ctx context.Context, ch *client.Channel, ep *quicpath.Endpoint, cfg HostConfig) error {
+	info := ch.Info()
+	mode := protocol.ModeInteractive
+	if !cfg.InteractiveOnly {
+		mode = protocol.ModeBackground
+	}
+	d, err := ep.Connect(ctx, ch.Signal, quicpath.PathOptions{
+		Peer: info.DialerPeer, ExpectRole: protocol.RoleResponder, Mode: mode, InteractiveOnly: cfg.InteractiveOnly,
+	})
 	if err != nil {
+		reportTransport(cfg.Endpoint.Env.Logger, ch, proto.TransportFailed, "quic_accept_failed")
 		return err
 	}
-	conn, err := Accept(ctx, sess, id)
-	if err != nil {
-		reportTransport(cfg.Logger, sess, proto.TransportFailed, "quic_accept_failed")
-		return err
-	}
-	reportTransport(cfg.Logger, sess, proto.TransportAuthenticated, Mode)
 	g := life.New(ctx)
 	defer func() {
-		_ = conn.Close()
+		_ = d.Close()
 		_ = g.Close(closeJoin)
 	}()
-	policy := sess.Info().Policy
+	reportTransport(cfg.Endpoint.Env.Logger, ch, proto.TransportAuthenticated, "quic")
 	for {
-		st, err := conn.qc.AcceptStream(g.Context())
+		st, err := d.QUIC().AcceptStream(g.Context())
 		if err != nil {
 			if g.Context().Err() != nil {
 				return nil
 			}
-			// Only the connection's end fails AcceptStream; quic-go closes
-			// the streams just before the pipe reports it.
-			<-conn.pipe.Done()
-			if errors.Is(conn.pipe.Err(), quicpath.ErrPeerClosed) {
+			<-d.Done()
+			if errors.Is(d.Err(), quicpath.ErrPeerClosed) {
 				return nil
 			}
-			return err
+			return d.Err()
 		}
 		if !g.Go("quicforward.stream", func(gctx context.Context) {
-			if perr := life.Safe("quicforward.stream", func() { serveStream(gctx, g, conn, st, policy, cfg) }); perr != nil {
-				cfg.Logger.Warn("stream handler panicked", "session", sess.ID(), "err", perr)
-			}
+			serveStream(gctx, g, d, ch, st, info.Policy, cfg)
 		}) {
 			resetStream(st)
 			return nil
@@ -159,15 +152,15 @@ func ServeSession(ctx context.Context, sess *client.Session, id *Identity, cfg H
 
 // reportTransport sends the transport's outcome to the server. A failure
 // is logged only: the report is telemetry, and the QUIC connection stands.
-func reportTransport(log *slog.Logger, sess *client.Session, state proto.TransportState, detail string) {
-	if err := sess.ReportTransport(state, detail); err != nil {
-		log.Debug("transport report failed", "session", sess.ID(), "state", state, "err", err)
+func reportTransport(log *slog.Logger, ch *client.Channel, state proto.TransportState, detail string) {
+	if err := ch.ReportTransport(state, detail); err != nil {
+		logEvent(log, slog.LevelDebug, "transport report failed", "request", ch.Info().SessionID, "state", state, "err", err)
 	}
 }
 
 // serveStream answers one stream: it reads the request, connects the
 // target and relays.
-func serveStream(ctx context.Context, g *life.Group, conn *Conn, st *quic.Stream, policy proto.AccessPolicy, cfg HostConfig) {
+func serveStream(ctx context.Context, g *life.Group, d *quicpath.Direct, ch *client.Channel, st *quic.Stream, policy proto.AccessPolicy, cfg HostConfig) {
 	if err := st.SetDeadline(time.Now().Add(streamSetupTimeout)); err != nil {
 		resetStream(st)
 		return
@@ -179,13 +172,13 @@ func serveStream(ctx context.Context, g *life.Group, conn *Conn, st *quic.Stream
 	}
 	target, err := cfg.resolve(req.Target, policy)
 	if err != nil {
-		cfg.Logger.Info("target refused", "target", req.Target, "err", err)
+		logEvent(cfg.Endpoint.Env.Logger, slog.LevelInfo, "target refused", "target", req.Target, "err", err)
 		refuse(st, refusedNotAllowed)
 		return
 	}
 	tc, err := dialTarget(ctx, cfg, target)
 	if err != nil {
-		cfg.Logger.Info("target dial failed", "target", target, "err", err)
+		logEvent(cfg.Endpoint.Env.Logger, slog.LevelInfo, "target dial failed", "target", target, "err", err)
 		refuse(st, refusedUnreachable)
 		return
 	}
@@ -194,24 +187,24 @@ func serveStream(ctx context.Context, g *life.Group, conn *Conn, st *quic.Stream
 		return
 	}
 	defer g.Disown(tc)
-	if err := conn.answer(st); err != nil {
+	if err := answer(d, st); err != nil {
 		resetStream(st)
 		_ = tc.Close()
 		return
 	}
-	if conn.confirm() {
-		reportTransport(cfg.Logger, conn.sess, proto.TransportConfirmed, Mode)
+	if d.Confirm() {
+		reportTransport(cfg.Endpoint.Env.Logger, ch, proto.TransportConfirmed, "quic")
 	}
-	sc := newStreamConn(st, conn.qc)
+	sc := newStreamConn(st, d.QUIC())
 	defer func() { _ = sc.Close() }() // relay closes both; Close is idempotent
 	relay(g, sc, tc)
 }
 
 // answer completes stream setup. The first exchanges include a fresh
 // challenge so the host can verify delivery of its successful target dial.
-func (c *Conn) answer(st *quic.Stream) error {
+func answer(d *quicpath.Direct, st *quic.Stream) error {
 	ans := streamAnswer{Connected: true}
-	if !c.confirmed.Load() {
+	if _, ok := d.Confirmation(); !ok {
 		ans.Challenge = rand.Text()
 	}
 	if err := writeFrame(st, ans); err != nil {
@@ -250,8 +243,12 @@ func dialTarget(ctx context.Context, cfg HostConfig, target string) (net.Conn, e
 		c   net.Conn
 		err error
 	)
-	if perr := life.Safe("quicforward.Dial", func() { c, err = cfg.Dial(ctx, target) }); perr != nil {
+	if perr := life.Safe("quicforward.target.dial", func() { c, err = cfg.Dial(ctx, target) }); perr != nil {
 		return nil, perr
+	}
+	if err != nil && !life.IsNil(c) {
+		_ = life.Safe("quicforward.target.close", func() { _ = c.Close() })
+		return nil, err
 	}
 	if err == nil && life.IsNil(c) {
 		err = errors.New("quicforward: Dial returned no connection")

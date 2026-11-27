@@ -4,13 +4,17 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"net"
 	"net/netip"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/djylb/holepunch"
 	"github.com/djylb/holepunch/nattest"
+	"github.com/djylb/holepunch/protocol"
+	"github.com/djylb/holepunch/quicpath"
 	"github.com/djylb/holepunch/standalone/client"
 	"github.com/djylb/holepunch/standalone/internal/life"
 	"github.com/djylb/holepunch/standalone/internal/testkit"
@@ -49,7 +53,7 @@ func TestResolve(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Dial == nil || cfg.Logger == nil || cfg.DialTimeout != DefaultDialTimeout {
+	if cfg.Dial == nil || cfg.DialTimeout != DefaultDialTimeout {
 		t.Fatalf("defaults %+v", cfg)
 	}
 	open := proto.AccessPolicy{}
@@ -98,86 +102,151 @@ func FuzzStreamRequest(f *testing.F) {
 	})
 }
 
-// quicPair punches a quicforward session in a World and returns both ends
-// of its QUIC connection; the host end accepts no stream.
-func quicPair(t *testing.T) (host, dial *Conn) {
+type acceptedPeer struct {
+	d   *quicpath.Direct
+	ch  *client.Channel
+	err error
+}
+
+// peers uses a single maintained path and accepts each attempt through a
+// standalone registration. Each accepted direct is available to the test.
+type peers struct {
+	path *quicpath.Path
+	host <-chan acceptedPeer
+	ctx  context.Context
+}
+
+func newPeers(t *testing.T) peers {
 	t.Helper()
 	w := testworld.New(t, testworld.Options{})
-	hostID, err := NewIdentity()
-	if err != nil {
-		t.Fatal(err)
+	endpoint := func(h *nattest.Host) *quicpath.Endpoint {
+		ep, err := newEndpoint(quicpath.EndpointConfig{Env: holepunch.Env{Net: h}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ep.Close() })
+		return ep
 	}
-	dialID, err := NewIdentity()
-	if err != nil {
-		t.Fatal(err)
-	}
-	hostC := w.Client(w.NATHost(nattest.FullCone()), nil)
-	ctx, cancel := context.WithCancel(context.Background())
-	sessions := make(chan *client.Session, 1)
+	hostH, dialH := w.NATHost(nattest.FullCone()), w.NATHost(nattest.FullCone())
+	hostC, dialC := w.Client(hostH, nil), w.Client(dialH, nil)
+	he, de := endpoint(hostH), endpoint(dialH)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	served := make(chan struct{})
+	acc := make(chan acceptedPeer)
 	go func() {
 		defer close(served)
-		_ = hostC.Serve(ctx, client.Registration{HostID: "office", TransportMode: Mode, TransportData: hostID.TransportData()},
-			func(ctx context.Context, s *client.Session) {
-				sessions <- s
-				<-ctx.Done()
+		_ = hostC.Serve(ctx, client.Registration{HostID: "office"},
+			func(ctx context.Context, ch *client.Channel) {
+				d, err := he.Connect(ctx, ch.Signal, quicpath.PathOptions{Peer: ch.Info().DialerPeer, ExpectRole: protocol.RoleResponder})
+				select {
+				case acc <- acceptedPeer{d, ch, err}:
+				case <-ctx.Done():
+				}
 			})
 	}()
-	t.Cleanup(func() {
-		cancel()
-		<-served
-	})
+	t.Cleanup(func() { cancel(); <-served })
 	testkit.WaitFor(t, "the host to register", func() bool { return len(w.Broker.Snapshot().Hosts) != 0 })
-	dialC := w.Client(w.NATHost(nattest.FullCone()), nil)
-	ds, err := dialC.Open(ctx, client.OpenRequest{HostID: "office", TransportMode: Mode, TransportData: dialID.TransportData()})
+	p := de.Maintain(ctx, func(ctx context.Context, a holepunch.AttemptInfo) (holepunch.Signal, error) {
+		ch, err := dialC.Open(ctx, client.OpenRequest{HostID: "office", Mode: a.Decided})
+		if err != nil {
+			return nil, err
+		}
+		return ch.Signal, nil
+	}, quicpath.PathOptions{Peer: []byte("office"), ExpectRole: protocol.RoleInitiator})
+	t.Cleanup(func() { _ = p.Close() })
+	return peers{p, acc, ctx}
+}
+
+func (p peers) next(t *testing.T) (host, dial *quicpath.Direct, ch *client.Channel) {
+	t.Helper()
+	select {
+	case e, ok := <-p.path.Events():
+		if !ok || e.Kind != quicpath.Up {
+			t.Fatalf("expected Up, got %v (%v), path: %v", e.Kind, e.Err, p.path.Err())
+		}
+		dial = e.Direct
+	case <-p.ctx.Done():
+		t.Fatal(p.ctx.Err())
+	}
+	select {
+	case h := <-p.host:
+		if h.err != nil {
+			t.Fatal(h.err)
+		}
+		return h.d, dial, h.ch
+	case <-p.ctx.Done():
+		t.Fatal(p.ctx.Err())
+		return nil, nil, nil
+	}
+}
+
+func TestReplacementDrainsForwardStreams(t *testing.T) {
+	p := newPeers(t)
+	host, first, _ := p.next(t)
+	inUse := &streamsInUse{path: p.path, active: make(map[*quicpath.Direct]int)}
+	acquire := func(want *quicpath.Direct) {
+		t.Helper()
+		d, err := inUse.acquire(p.ctx)
+		if d != want || err != nil {
+			t.Fatalf("acquire %p, %v; want %p", d, err, want)
+		}
+	}
+	acquire(first)
+	acquire(first)
+	stream, err := first.QUIC().OpenStreamSync(p.ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = ds.Close() })
-	var hs *client.Session
+	p.path.NetworkChanged()
+	_, second, _ := p.next(t)
+	inUse.retire(first)
+	acquire(second)
+	inUse.release(first)
+	if _, err := stream.Write([]byte("draining")); err != nil {
+		t.Fatal(err)
+	}
+	if err := stream.Close(); err != nil {
+		t.Fatal(err)
+	}
+	in, err := host.QUIC().AcceptStream(p.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	limit, _ := p.ctx.Deadline()
+	_ = in.SetReadDeadline(limit)
+	body, err := io.ReadAll(io.LimitReader(in, 16))
+	if err != nil || string(body) != "draining" {
+		t.Fatalf("old relay: %q, %v", body, err)
+	}
+	inUse.release(first)
 	select {
-	case hs = <-sessions:
-	case <-time.After(10 * time.Second):
-		t.Fatal("no session on the host")
+	case <-first.Done():
+	case <-p.ctx.Done():
+		t.Fatal("superseded direct still open after its last relay")
 	}
-	type accepted struct {
-		c   *Conn
-		err error
+	inUse.release(second)
+	if p.path.Current() != second || second.Err() != nil {
+		t.Fatal("idle current direct was retired")
 	}
-	acc := make(chan accepted, 1)
-	go func() {
-		c, err := Accept(ctx, hs, hostID)
-		acc <- accepted{c, err}
-	}()
-	dial, err = Dial(ctx, ds, dialID)
-	a := <-acc
-	if err != nil || a.err != nil {
-		t.Fatalf("dial %v, accept %v", err, a.err)
-	}
-	t.Cleanup(func() {
-		_ = dial.Close()
-		_ = a.c.Close()
-	})
-	return a.c, dial
 }
 
 // TestOpenStreamUnanswered: a stream the host never answers marks the
 // connection as dead (unanswered), a stream the host's stream limit does
 // not grant yet does not; and the end of ctx ends the wait for either.
 func TestOpenStreamUnanswered(t *testing.T) {
-	_, dial := quicPair(t)
+	_, dial, _ := newPeers(t).next(t)
 	open := func() (unanswered bool, d time.Duration, err error) {
 		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 		defer cancel()
 		start := time.Now()
-		_, unanswered, err = dial.openStream(ctx, "")
+		_, unanswered, err = openStream(ctx, dial, "")
 		return unanswered, time.Since(start), err
 	}
 	if unanswered, d, err := open(); !unanswered || !errors.Is(err, context.DeadlineExceeded) || d > 5*time.Second {
 		t.Fatalf("no answer: unanswered %v, %v after %v", unanswered, err, d)
 	}
 	for i := 0; ; i++ {
-		if _, err := dial.qc.OpenStream(); err != nil {
+		if _, err := dial.QUIC().OpenStream(); err != nil {
 			break
 		}
 		if i > 1<<16 {
@@ -192,7 +261,7 @@ func TestOpenStreamUnanswered(t *testing.T) {
 // A wrong receipt leaves the next stream responsible for supplying proof.
 // Once the host sees the correct receipt, new streams skip that exchange.
 func TestStreamReceipt(t *testing.T) {
-	host, dial := quicPair(t)
+	host, dial, ch := newPeers(t).next(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	g := life.New(ctx)
@@ -205,13 +274,13 @@ func TestStreamReceipt(t *testing.T) {
 		}
 		done := make(chan error, 1)
 		go func() {
-			st, err := host.qc.AcceptStream(ctx)
+			st, err := host.QUIC().AcceptStream(ctx)
 			if err == nil {
-				serveStream(ctx, g, host, st, proto.AccessPolicy{}, cfg)
+				serveStream(ctx, g, host, ch, st, proto.AccessPolicy{}, cfg)
 			}
 			done <- err
 		}()
-		st, err := dial.qc.OpenStreamSync(ctx)
+		st, err := dial.QUIC().OpenStreamSync(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -247,7 +316,7 @@ func TestStreamReceipt(t *testing.T) {
 		case <-ctx.Done():
 			t.Fatal("stream setup failed to finish")
 		}
-		if (host.sess.Result().Transport != nil) != (i != 0) {
+		if _, ok := host.Confirmation(); ok != (i != 0) {
 			t.Fatalf("unexpected confirmation after stream %d", i)
 		}
 	}

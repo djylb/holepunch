@@ -12,5 +12,9 @@ const (
 )
 
 func portUnavailableErrno(e syscall.Errno) bool {
-	return e == errWSAEADDRINUSE || e == errWSAEACCES || errors.Is(e, syscall.EADDRINUSE) || errors.Is(e, syscall.EACCES)
+	return portInUseErrno(e) || e == errWSAEACCES || errors.Is(e, syscall.EACCES)
+}
+
+func portInUseErrno(e syscall.Errno) bool {
+	return e == errWSAEADDRINUSE || errors.Is(e, syscall.EADDRINUSE)
 }

@@ -5,13 +5,13 @@ import (
 	"fmt"
 	"math"
 	"net/netip"
+	"reflect"
 	"slices"
 	"time"
 
 	"github.com/djylb/holepunch"
 	"github.com/djylb/holepunch/internal/udpwire"
 	"github.com/djylb/holepunch/nattest"
-	"github.com/djylb/holepunch/plan"
 	"github.com/djylb/holepunch/protocol"
 )
 
@@ -37,15 +37,15 @@ type runMetrics struct {
 	FirstContactRound [2]int             `json:"first_contact_round"`
 	SocketsOpened     [2]uint64          `json:"sockets_opened"`
 	Reasons           [2]protocol.Reason `json:"reasons"`
-	// Measured is what natprobe measured of each side, in worlds that
-	// record it (worldConfig.measure).
+	// RoundStatuses preserves each side's final round status in wire order.
+	RoundStatuses [][2]protocol.RoundStatus `json:"round_statuses,omitempty"`
+	// Measured records the traits announced to each side in its summary.
 	Measured       [2]string            `json:"measured,omitzero"`
 	Outcome        string               `json:"outcome"`
 	Code           protocol.Reason      `json:"code,omitempty"`
 	MaxClass       protocol.BudgetClass `json:"max_class"`
 	Family         protocol.Family      `json:"family,omitempty"`
 	CandKind       protocol.CandKind    `json:"cand_kind,omitempty"`
-	RoundClasses   []string             `json:"round_classes,omitempty"`
 	Variants       []string             `json:"variants,omitempty"`
 	Violations     []string             `json:"violations,omitempty"`
 	ConfirmMs      [2]float64           `json:"confirm_ms"`   // Punch call to return
@@ -107,7 +107,7 @@ func (cr *cellRun) measure() {
 		m.FirstContactRound[i] = cr.links[i].firstContactRound()
 		m.ConfirmMs[i] = ms(o.end.Sub(joined))
 		m.FromGoMs[i] = -1
-		if fg := r.res.Timing.FirstGo; !fg.IsZero() {
+		if fg := r.firstGo(); !fg.IsZero() {
 			m.FromGoMs[i] = ms(o.end.Sub(fg))
 		}
 		m.Packets[i] = o.diag.Counters.TxPackets
@@ -125,44 +125,53 @@ func (cr *cellRun) measure() {
 	if cr.sides[0].host == cr.sides[1].host {
 		m.ScanBans = r.out[0].scanBans
 	}
-	if r.resOK {
-		m.Outcome = r.res.Outcome.String()
-		m.Code = r.res.Reason
-		m.HalfConfirmed = m.OK && slices.Contains(r.res.Warn, protocol.WarnPeerResultMissing)
-		m.Rounds = len(r.res.Rounds)
-		for _, rr := range r.res.Rounds {
-			m.RoundClasses = append(m.RoundClasses, roundClassName(rr.Class))
-			m.MaxClass = maxClass(m.MaxClass, rr.Budget)
-		}
-		for i := range 2 {
-			m.CtlFrames += r.res.Counters.FramesIn[i] + r.res.Counters.FramesOut[i]
-		}
-		m.Refreshes = r.res.Counters.Refreshes
-		if r.res.Winner != nil {
-			m.ConfirmRound = r.res.Winner.Round
-			m.Family = r.res.Winner.Family
+	m.Code = r.reason()
+	if r.done {
+		if r.pairErr == nil {
+			m.Outcome = "succeeded"
+		} else {
+			m.Outcome = "failed"
 		}
 	}
+	m.HalfConfirmed = m.OK && r.res.Reported != [2]bool{true, true}
+	m.Rounds = r.res.Rounds
+	for k := 1; k <= m.Rounds; k++ {
+		var status [2]protocol.RoundStatus
+		for i := range 2 {
+			if rr := cr.links[i].roundResult(uint8(k)); rr != nil {
+				status[i] = rr.Status
+			}
+		}
+		m.RoundStatuses = append(m.RoundStatuses, status)
+	}
 	for i := range 2 {
+		m.CtlFrames += uint64(r.taps[i].frames.Load())
+		for _, a := range cr.links[i].assists {
+			if a.Kind == protocol.AssistRefresh {
+				m.Refreshes++
+			}
+		}
+		if r.pairErr == nil && r.res.Path[i] != nil && m.ConfirmRound == 0 {
+			p := r.res.Path[i]
+			m.ConfirmRound = int(p.Round)
+			m.Family, m.CandKind = p.Family, p.CandKind
+		}
 		for _, rp := range r.out[i].diag.Rounds {
 			m.MaxClass = maxClass(m.MaxClass, rp.Budget)
 		}
+		if cr.w.cfg.measure && cr.links[i].summary != nil {
+			m.Measured[i] = describeView(cr.links[i].summary.Self)
+		}
+	}
+	// Pair may finish on round evidence before the endpoint's final report.
+	if p := r.out[0].diag.Path; m.OK && m.ConfirmRound == 0 && p != nil {
+		m.ConfirmRound, m.Family, m.CandKind = int(p.Round), p.Family, p.CandKind
 	}
 	for _, rp := range r.out[0].diag.Rounds {
 		m.Variants = append(m.Variants, rp.Variant)
 	}
 	if !m.MaxClass.Valid() {
 		m.MaxClass = protocol.BudgetLight
-	}
-	if m.OK {
-		if p := cr.links[0].result; p != nil && p.Path != nil {
-			m.CandKind = p.Path.CandKind
-		}
-	}
-	if mp := cr.w.measured; mp != nil {
-		if v, ok := mp.get(); ok {
-			m.Measured = [2]string{describeView(v[0]), describeView(v[1])}
-		}
 	}
 	m.SkewMs, m.FireSkewMs = cr.skew()
 	if cr.c.base == classModel {
@@ -171,24 +180,6 @@ func (cr *cellRun) measure() {
 }
 
 func ms(d time.Duration) float64 { return float64(d) / float64(time.Millisecond) }
-
-func roundClassName(c plan.RoundClass) string {
-	switch c {
-	case plan.RoundNoReport:
-		return "no_report"
-	case plan.RoundConfirmed:
-		return "confirmed"
-	case plan.RoundConfirmLost:
-		return "confirm_lost"
-	case plan.RoundOneWay:
-		return "one_way"
-	case plan.RoundNoContact:
-		return "no_contact"
-	case plan.RoundBlocked:
-		return "blocked"
-	}
-	return fmt.Sprintf("class_%d", c)
-}
 
 // skew returns the first-send skew of round 1: the difference
 // between the instants the two sides sent their first packet to each other,
@@ -338,18 +329,37 @@ func (cr *cellRun) violations() []string {
 	if !r.done {
 		add("the coordinator's session did not end")
 	}
-	if r.resOK {
-		if n := cr.w.resultCalls(r.res.SessionID); n != 1 {
-			add("OnResult called %d times", n)
-		}
+	if m.OK && r.pairErr != nil {
+		add("both endpoints connected but Pair returned %v", r.pairErr)
 	}
 	for i := range 2 {
-		if r.out[i].attach != nil {
-			add("%s: coord attach: %v", roles[i], r.out[i].attach)
+		if summary := cr.links[i].summary; summary != nil {
+			mode := summary.Plan.Mode
+			if mode == "" {
+				mode = protocol.ModeInteractive
+			}
+			if r.res.Mode != mode {
+				add("%s: Pair mode %q, summary negotiated %q", roles[i], r.res.Mode, mode)
+			}
 		}
-		if r.out[i].inflight != 0 || !r.out[i].rdl.IsZero() || !r.out[i].wdl.IsZero() {
-			add("%s: control conn not returned clean: %d reads in flight, read deadline %v, write deadline %v",
-				roles[i], r.out[i].inflight, r.out[i].rdl, r.out[i].wdl)
+		for _, g := range cr.links[i].gos {
+			if int(g.msg.Round) > r.res.Rounds {
+				add("%s: Pair counted %d rounds after dispatching round %d", roles[i], r.res.Rounds, g.msg.Round)
+			}
+		}
+		if r.res.Reported[i] {
+			report := cr.links[i].result
+			if report == nil {
+				add("%s: Pair reports a final result missing from the wire", roles[i])
+			} else if !reflect.DeepEqual(r.res.Path[i], report.Path) || !reflect.DeepEqual(r.res.Stats[i], report.Stats) {
+				add("%s: Pair result differs from the final report", roles[i])
+			}
+		} else if r.res.Path[i] != nil || !reflect.DeepEqual(r.res.Stats[i], protocol.Stats{}) {
+			add("%s: Pair contains data for a missing final report", roles[i])
+		}
+		if r.out[i].inflight != 0 || r.out[i].closes != 1 {
+			add("%s: control owned after Punch, %d reads in flight and %d closes",
+				roles[i], r.out[i].inflight, r.out[i].closes)
 		}
 		if n := r.out[i].diag.Counters.LeakedGoroutines; n != 0 {
 			add("%s: %d leaked goroutines", roles[i], n)
@@ -475,7 +485,7 @@ func (cr *cellRun) checkEarlyFail(add func(string, ...any)) {
 // session budget.
 func (cr *cellRun) checkLadderFail(add func(string, ...any)) {
 	to := cr.w.cfg.timeouts
-	fg := cr.r.res.Timing.FirstGo
+	fg := cr.r.firstGo()
 	if fg.IsZero() {
 		add("no punch_go; the ladder did not run")
 		return
@@ -500,32 +510,26 @@ func (cr *cellRun) checkLadderFail(add func(string, ...any)) {
 // their own quota), back within 3 s of the first go plus the link's
 // one-way delay.
 func (cr *cellRun) checkVerdict(add func(string, ...any)) {
-	measured, ok := cr.w.measured.get()
-	if !ok {
-		add("the session was never classified")
-		return
-	}
-	res := cr.r.res
-	if randomHigh(measured[0]) && randomHigh(measured[1]) {
-		if !res.Timing.FirstGo.IsZero() {
-			add("natprobe measured %q and %q, yet the ladder ran (%d rounds)", cr.m.Measured[0], cr.m.Measured[1], len(res.Rounds))
+	fg := cr.r.firstGo()
+	if fg.IsZero() {
+		if cr.w.cfg.noSecondSocket {
+			add("the host skipped the cheap rounds with only the primary probe socket")
+		}
+		if cr.r.res.Rounds != 0 || cr.r.reason() != protocol.ReasonHardSymmetricRandom {
+			add("early verdict ended with %v after %d rounds", cr.r.pairErr, cr.r.res.Rounds)
 		}
 		cr.checkEarlyFail(add)
 		return
 	}
-	fg := res.Timing.FirstGo
-	if fg.IsZero() {
-		add("ended at summary time, but natprobe measured %q and %q (the summary-time verdict needs High Random on both sides)", cr.m.Measured[0], cr.m.Measured[1])
-		return
+	if cr.links[0].summary != nil && cr.links[1].summary != nil &&
+		randomHigh(cr.links[0].summary.Self) && randomHigh(cr.links[1].summary.Self) {
+		add("summaries report high-confidence random allocations on both sides, yet the ladder ran")
 	}
-	if len(res.Rounds) > verdictRounds {
-		add("%d rounds, want the %d cheap ones", len(res.Rounds), verdictRounds)
+	if cr.r.res.Rounds > verdictRounds {
+		add("%d rounds, want the %d cheap ones", cr.r.res.Rounds, verdictRounds)
 	}
 	for i := range 2 {
-		granted := 0
-		for _, rr := range res.Rounds[:min(len(res.Rounds), verdictRounds)] {
-			granted += rr.Granted[i]
-		}
+		granted := cr.links[i].granted(verdictRounds)
 		if bound := granted + 2*cr.m.PeerTargets[i]; cr.m.Packets[i] > bound {
 			add("%s: %d initiated packets, grants of the first two rounds %d + %d peer targets ×2", roles[i], cr.m.Packets[i], granted, cr.m.PeerTargets[i])
 		}
@@ -556,7 +560,7 @@ func (cr *cellRun) checkModelTime(add func(string, ...any)) {
 		default:
 			add("%s: model failure reason %q (%v)", roles[i], o.reason(), o.err)
 		}
-		if fg := cr.r.res.Timing.FirstGo; !fg.IsZero() {
+		if fg := cr.r.firstGo(); !fg.IsZero() {
 			bound := scaled(time.Duration(to.HandshakeTimeoutMs)*time.Millisecond + time.Second + cr.r.delay[i])
 			if d := o.end.Sub(fg); d > bound {
 				add("%s: returned %v after the first go, bound %v", roles[i], d, bound)
@@ -569,21 +573,15 @@ func (cr *cellRun) checkModelTime(add func(string, ...any)) {
 // grants of its rounds × 1.1 plus two per pushed peer target, and within
 // the session budget.
 func (cr *cellRun) checkModelPackets(add func(string, ...any)) {
-	r := cr.r
 	for i := range 2 {
-		granted := 0
-		if r.resOK {
-			for _, rr := range r.res.Rounds {
-				granted += rr.Granted[i]
-			}
-		}
+		granted := cr.links[i].granted(cr.r.res.Rounds)
 		bound := int(math.Floor(float64(granted)*1.1)) + 2*cr.m.PeerTargets[i]
 		if cr.m.Packets[i] > bound {
 			add("%s: %d initiated packets, grants %d ×1.1 + %d peer targets ×2 = %d", roles[i], cr.m.Packets[i], granted, cr.m.PeerTargets[i], bound)
 		}
 		limit := sessionBudget().MaxPackets
-		if p := cr.w.cfg.policy; p != nil && p.Budget.MaxPackets > 0 {
-			limit = p.Budget.MaxPackets
+		if summary := cr.links[i].summary; summary != nil && summary.Plan.Budget.MaxPackets > 0 {
+			limit = summary.Plan.Budget.MaxPackets
 		}
 		if cr.m.Packets[i] > int(limit) {
 			add("%s: %d initiated packets, session budget %d", roles[i], cr.m.Packets[i], limit)

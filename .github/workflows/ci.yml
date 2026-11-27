@@ -60,15 +60,9 @@ jobs:
           go run github.com/djylb/holepunch/tools/lintcheck ./...
           cd ../quicpath
           go run github.com/djylb/holepunch/tools/lintcheck ./...
-      - name: race detector
-        id: race
-        run: |
-          if go test -race -count=1 -run '^$' ./internal/life >/dev/null 2>&1; then
-            echo "flag=-race" >> "$GITHUB_OUTPUT"
-          else
-            echo "::warning::race detector unavailable on ${{ runner.os }}; running the tests without it"
-            echo "flag=" >> "$GITHUB_OUTPUT"
-          fi
+      - name: configure Windows race linker
+        if: runner.os == 'Windows'
+        run: echo 'RACE_LDFLAGS=-ldflags=-extldflags=-Wl,--dynamicbase,--disable-high-entropy-va,--image-base,0x400000' >> "$GITHUB_ENV"
       # e2e has its own job, on Linux only.
       - name: test
         run: |
@@ -80,16 +74,16 @@ jobs:
               *) pkgs+=("$pkg") ;;
             esac
           done <<< "$packages"
-          go test ${{ steps.race.outputs.flag }} -count=1 "${pkgs[@]}"
-          go test ${{ steps.race.outputs.flag }} -count=1 -tags holepunch_faultinject "${pkgs[@]}"
+          go test -race ${RACE_LDFLAGS:+"$RACE_LDFLAGS"} -count=1 "${pkgs[@]}"
+          go test -race ${RACE_LDFLAGS:+"$RACE_LDFLAGS"} -count=1 -tags holepunch_faultinject "${pkgs[@]}"
       - name: standalone test
         working-directory: standalone
         run: |
-          go test ${{ steps.race.outputs.flag }} -count=1 ./...
-          go test ${{ steps.race.outputs.flag }} -count=1 -tags holepunch_faultinject ./...
+          go test -race ${RACE_LDFLAGS:+"$RACE_LDFLAGS"} -count=1 ./...
+          go test -race ${RACE_LDFLAGS:+"$RACE_LDFLAGS"} -count=1 -tags holepunch_faultinject ./...
       - name: quicpath test
         working-directory: quicpath
-        run: go test ${{ steps.race.outputs.flag }} -count=1 ./...
+        run: go test -race ${RACE_LDFLAGS:+"$RACE_LDFLAGS"} -count=1 ./...
       - name: build without the workspace
         run: |
           GOWORK=off go build ./...
@@ -133,7 +127,6 @@ jobs:
     env:
       GOLANGCI_LINT: github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
       STATICCHECK: honnef.co/go/tools/cmd/staticcheck@v0.8.2
-      FIELDALIGNMENT: golang.org/x/tools/go/analysis/passes/fieldalignment/cmd/fieldalignment@v0.52.0
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -149,7 +142,6 @@ jobs:
         run: |
           go install "$GOLANGCI_LINT"
           go install "$STATICCHECK"
-          go install "$FIELDALIGNMENT"
       - name: golangci-lint
         run: |
           cfg="$PWD/.golangci.yml"
@@ -166,22 +158,7 @@ jobs:
           done
       # Check struct size while preserving public field order and JSON key order.
       - name: fieldalignment
-        run: |
-          fail=0
-          for m in . standalone quicpath; do
-            for tags in "" holepunch_faultinject; do
-              bad=$(cd "$m" && {
-                fieldalignment -tags="$tags" ./... 2>&1 || true
-              } | grep -vE \
-                -e '^$' \
-                -e ': .+ has [0-9]+ leading bytes of pointer data but optimal value is [0-9]+$' \
-                -e '(^|/)punch\.go:[0-9]+:[0-9]+: Options has size ' \
-                -e '(^|/)protocol/model\.go:[0-9]+:[0-9]+: FamilyOutcome has size ' \
-                -e '(^|/)endpoint\.go:[0-9]+:[0-9]+: Endpoint has size ' || true)
-              if [ -n "$bad" ]; then echo "$bad"; fail=1; fi
-            done
-          done
-          exit $fail
+        run: make fieldalignment
       - name: 32-bit
         run: |
           for m in . standalone quicpath; do

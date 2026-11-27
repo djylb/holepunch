@@ -257,7 +257,7 @@ func goWait(fc *faultCell) time.Duration {
 // handshake bounds a return to the first go + handshake_timeout + the
 // confirmation grace.
 func handshake(fc *faultCell) time.Time {
-	fg := fc.r.res.Timing.FirstGo
+	fg := fc.r.firstGo()
 	if fg.IsZero() {
 		fg = fc.injectedAt()
 	}
@@ -266,7 +266,7 @@ func handshake(fc *faultCell) time.Time {
 
 // prePunchPhases are the client phases (Error.Phase) allowed from start_wait
 // to go_wait. In start_wait punch_start may already be on its way when the
-// fault strikes (the server wrote it at Attach), so probing is allowed too.
+// fault strikes (Pair queued both start frames), so probing is allowed too.
 var prePunchPhases = map[phase][]protocol.Phase{
 	phStartWait:   {protocol.PhaseCreated, protocol.PhaseProbing},
 	phProbing:     {protocol.PhaseProbing},
@@ -355,8 +355,8 @@ func udpBlocked(mustFatal bool) func(fc *faultCell) error {
 		if fatal[0] && fatal[1] {
 			want = protocol.ReasonUDPBlocked
 		}
-		if fc.r.resOK && fc.r.res.Reason != want {
-			errs = append(errs, fmt.Errorf("coordinator attributed %q, want %q (fatal %v)", fc.r.res.Reason, want, fatal))
+		if fc.r.done && fc.r.reason() != want {
+			errs = append(errs, fmt.Errorf("coordinator attributed %q, want %q (fatal %v)", fc.r.reason(), want, fatal))
 		}
 		return errors.Join(errs...)
 	}
@@ -376,8 +376,8 @@ func coordFirst(fc *faultCell) error {
 	if got == "" || got == protocol.ReasonControlInterrupted {
 		return nil
 	}
-	if !fc.r.resOK || got != fc.r.res.Reason || !slices.Contains(attributionCodes, got) {
-		return fmt.Errorf("%s ended with %q, which is neither control_interrupted nor the coordinator's attribution %q", roles[observed], got, fc.r.res.Reason)
+	if !fc.r.done || got != fc.r.reason() || !slices.Contains(attributionCodes, got) {
+		return fmt.Errorf("%s ended with %q, which is neither control_interrupted nor the coordinator's attribution %q", roles[observed], got, fc.r.reason())
 	}
 	return nil
 }
@@ -736,9 +736,10 @@ func runFault(t *testing.T, row *faultRow, ph phase, exp faultExpect, seed int64
 	for i := range 2 {
 		fc.sides[i] = fc.w.behind([]nattest.NATConfig{cfgs[i]})
 	}
-	// The columns are the phases of the ready-gated flow: an eager go
-	// leaves no preparing or go_wait for a fault to strike in.
-	spec := sessionSpec{ablation: ablation.Set{NoEagerGo: true}}
+	// These columns exercise a cold probe and a ready-gated first round.
+	// A warm first ACK can advance the endpoint to reported while it is
+	// still probing, and an eager go can skip the ready wait altogether.
+	spec := sessionSpec{ablation: ablation.Set{NoEagerGo: true, NoMemory: true}}
 	spec.ctlBuffer[fc.target] = row.pipe
 	spec.onProgress[observed] = fc.progressTrigger()
 	if ph == phResponderDone {
@@ -749,10 +750,7 @@ func runFault(t *testing.T, row *faultRow, ph phase, exp faultExpect, seed int64
 		fc.arm(r)
 		fc.applySilence(r)
 	}
-	r, err := newRun(fc.w, fc.sides, spec)
-	if err != nil {
-		return fc.w.abandon(err)
-	}
+	r := newRun(fc.w, fc.sides, spec)
 	fc.r = r
 	r.execute()
 	var v []string
@@ -815,16 +813,10 @@ func (fc *faultCell) check() []string {
 	if !r.done {
 		add("the coordinator's session did not end")
 	}
-	if r.resOK {
-		if n := fc.w.resultCalls(r.res.SessionID); n != 1 {
-			add("OnResult called %d times", n)
-		}
-	}
 	for i := range 2 {
 		oi := &r.out[i]
-		if oi.inflight != 0 || (!oi.rdl.IsZero() || !oi.wdl.IsZero()) && !slices.Contains(oi.diag.Warn, protocol.WarnControlUnreturnable) {
-			add("%s: control conn not returned clean: %d reads in flight, read deadline %v, write deadline %v",
-				roles[i], oi.inflight, oi.rdl, oi.wdl)
+		if oi.inflight != 0 || oi.closes != 1 {
+			add("%s: signal after Punch: %d reads in flight, %d closes", roles[i], oi.inflight, oi.closes)
 		}
 		if n := oi.diag.Counters.LeakedGoroutines; n != 0 {
 			add("%s: %d leaked goroutines", roles[i], n)

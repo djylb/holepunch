@@ -20,6 +20,7 @@ import (
 	"github.com/djylb/holepunch/internal/udpwire"
 	"github.com/djylb/holepunch/protocol"
 	"github.com/djylb/holepunch/udpsock"
+	"github.com/djylb/timeshim"
 )
 
 // Fault injection points of the packet path.
@@ -102,7 +103,7 @@ func (rd *reader) loop(ctx context.Context) {
 			failures++
 			if failures >= readErrorBurst {
 				failures = 0
-				if !pause(ctx, readErrorPause) {
+				if timeshim.Sleep(ctx, timeshim.Or(rd.s.reg.cfg.Clock), readErrorPause) != nil {
 					return
 				}
 			}
@@ -133,18 +134,6 @@ func (rd *reader) read() (n int, src netip.AddrPort, dst netip.Addr, err error) 
 	return n, src, dst, err
 }
 
-// pause waits d or until ctx ends and reports whether d elapsed.
-func pause(ctx context.Context, d time.Duration) bool {
-	t := time.NewTimer(d)
-	defer t.Stop()
-	select {
-	case <-ctx.Done():
-		return false
-	case <-t.C:
-		return true
-	}
-}
-
 // process handles one datagram: the
 // opener form unwrapped, precheck, source rate, route unmasking and
 // lookup (an unknown route is never decrypted), AEAD, role and observer,
@@ -158,7 +147,7 @@ func (rd *reader) process(pkt []byte, src netip.AddrPort, dst netip.Addr) {
 		return
 	}
 	src = netaddr.Unmap(src)
-	if src.Port() == 0 || !src.Addr().IsValid() || src.Addr().IsUnspecified() {
+	if src.Port() == 0 || netaddr.ScopeOf(src.Addr()) == netaddr.ScopeNone {
 		st.foreign.Add(1) // no address a reply could go to
 		return
 	}

@@ -7,12 +7,11 @@
 //     session description, heartbeats) that precede holepunch's own control
 //     protocol on the same TLS stream, and the AccessPolicy a session carries.
 //   - broker: the host registry and the matchmaking of dialers with hosts;
-//     it composes a coord.Coordinator, which runs every session.
+//     it passes both dedicated signals to coord.Host.Pair.
 //   - server: the TLS front end that authenticates clients, keeps the host
 //     registration links and hands each session's stream to the broker.
-//   - client: the client side — opening sessions as a dialer, serving
-//     incoming sessions as a registered host — on top of
-//     holepunch.Punch.
+//   - client: the registration link and the dedicated signals delivered to
+//     QUIC forwarding and UDP diagnostics.
 //   - quicforward: TCP forwarding over QUIC (quic-go, run on the punched UDP
 //     path by the quicpath module), with both QUIC certificates pinned
 //     through the coordinator.

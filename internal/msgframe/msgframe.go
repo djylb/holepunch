@@ -49,7 +49,7 @@ func AbortReason(by protocol.Role, code protocol.Reason) protocol.Reason {
 
 // ReasonOr is Reason's reason and detail for err, or r and detail when
 // Reason does not classify it.
-func ReasonOr(err error, r protocol.Reason, detail string) (protocol.Reason, string) {
+func ReasonOr(err error, r protocol.Reason, detail protocol.Detail) (protocol.Reason, protocol.Detail) {
 	if wr, wd, ok := Reason(err); ok {
 		return wr, wd
 	}
@@ -62,7 +62,7 @@ func ReasonOr(err error, r protocol.Reason, detail string) (protocol.Reason, str
 // other error: the caller classifies it (connection errors, its own
 // cancellation and timers). Callers test for a recovered panic before calling
 // Reason, because a panic value can wrap any error.
-func Reason(err error) (r protocol.Reason, detail string, ok bool) {
+func Reason(err error) (r protocol.Reason, detail protocol.Detail, ok bool) {
 	var verr *protocol.ValidationError
 	switch {
 	case err == nil:
@@ -83,8 +83,10 @@ func Reason(err error) (r protocol.Reason, detail string, ok bool) {
 		return protocol.ReasonProtocolViolation, "control_flood", true
 	case errors.Is(err, protocol.ErrUnexpectedMessage):
 		return protocol.ReasonProtocolViolation, "unexpected_message", true
-	case errors.Is(err, controlwire.ErrDeadlineUnsupported):
-		return protocol.ReasonInvalidArgument, "deadline_unsupported", true
+	case errors.Is(err, controlwire.ErrHandshake):
+		return protocol.ReasonInvalidArgument, "tls_handshake", true
+	case errors.Is(err, controlwire.ErrFrameLength):
+		return protocol.ReasonProtocolViolation, "frame_length", true
 	case errors.Is(err, controlwire.ErrNilConn):
 		return protocol.ReasonInvalidArgument, "nil_control", true
 	}

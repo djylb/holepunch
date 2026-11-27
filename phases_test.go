@@ -5,6 +5,8 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"github.com/djylb/timeshim"
+	"io"
 	"net"
 	"net/netip"
 	"syscall"
@@ -33,7 +35,7 @@ func TestStartWaitTimeout(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)
 	fc := fakeClock(t)
-	so := newSolo(t, w, func(o *Options) { o.Clock = fc })
+	so := newSolo(t, w, func(o *Options) { o.Env.Clock = fc })
 	if err := fc.WaitPending(context.Background(), 1); err != nil {
 		t.Fatal(err)
 	}
@@ -42,7 +44,7 @@ func TestStartWaitTimeout(t *testing.T) {
 	if e.Phase != protocol.PhaseCreated || e.Diagnostics != nil || e.Detail != "start_wait" {
 		t.Fatalf("error %+v", e)
 	}
-	so.checkControlReturned()
+	so.checkSignalClosed()
 }
 
 // A frame of another major version: control_version_mismatch, nothing written.
@@ -59,7 +61,7 @@ func TestVersionMismatchWritesNothing(t *testing.T) {
 		t.Fatalf("client wrote %d bytes", n)
 	}
 	_ = so.srvEnd.SetReadDeadline(time.Time{})
-	so.checkControlReturned()
+	so.checkSignalClosed()
 }
 
 // control.version != 1 inside a well-formed frame is a version mismatch too,
@@ -112,11 +114,11 @@ func TestInvalidStart(t *testing.T) {
 	}
 }
 
-// No observers: no_probe_endpoint, reported with punch_result.
+// A host with only private addresses has no candidate without an observer.
 func TestNoObservers(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)
-	so := newSolo(t, w, nil)
+	so := newSoloOn(t, w, w.host(prc()), nil)
 	ps := w.startFor(so.s, so.role, testTimeouts(), nil)
 	ps.Probe.Observers = nil
 	so.open().send(ps)
@@ -179,7 +181,7 @@ func TestSummaryWaitTimeout(t *testing.T) {
 	if took := r.at.Sub(began); took < 3*time.Second-50*time.Millisecond || took > 4500*time.Millisecond {
 		t.Fatalf("the summary wait took %v", took)
 	}
-	so.checkControlReturned()
+	so.checkSignalClosed()
 }
 
 // An abort before the summary carries the server's code, by and retry.
@@ -260,8 +262,8 @@ func TestControlCutBeforePunching(t *testing.T) {
 	}
 }
 
-// The caller closes the control connection: canceled, Err ErrClosed.
-func TestCallerClosesControl(t *testing.T) {
+// A local stream closure is visible as a canceled attempt with ErrClosed.
+func TestLocalStreamClosed(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)
 	so := newSolo(t, w, nil)
@@ -281,9 +283,13 @@ func TestCallerCancel(t *testing.T) {
 	so := newSolo(t, w, nil)
 	so.start(testTimeouts())
 	so.report()
-	so.cancel()
-	so.wantFailure(so.result(5*time.Second), protocol.ReasonCanceled)
-	so.checkControlReturned()
+	cause := errors.New("application stopped")
+	so.stop(cause)
+	e := so.wantError(so.result(5*time.Second), protocol.ReasonCanceled)
+	if !errors.Is(e, context.Canceled) || !errors.Is(e, cause) {
+		t.Fatalf("cancellation cause lost: %v", e.Err)
+	}
+	so.checkSignalClosed()
 }
 
 // Frames out of order and malformed frames are protocol violations.
@@ -330,7 +336,7 @@ func TestGoPlanPlacement(t *testing.T) {
 		name   string
 		round  uint8
 		plan   func(*protocol.RoundPlan) // nil: the go carries none
-		detail string
+		detail protocol.Detail
 	}{
 		{"round 1 with more sockets", 1, func(p *protocol.RoundPlan) { p.Sides[0].Sockets++ }, "round1_plan"},
 		{"round 1 with another direct target", 1, func(p *protocol.RoundPlan) {
@@ -588,68 +594,83 @@ func TestAbortAfterFatalKeepsUDPBlocked(t *testing.T) {
 	}
 }
 
-// Options and control checks happen before anything is read or written.
+// No validation failure may start I/O on a transferred signal.
+type untouchedSignal struct {
+	reads, writes, closes int
+}
+
+func (s *untouchedSignal) Recv(context.Context) ([]byte, error) { s.reads++; return nil, io.EOF }
+func (s *untouchedSignal) Send(context.Context, []byte) error   { s.writes++; return net.ErrClosed }
+func (s *untouchedSignal) Close() error                         { s.closes++; return nil }
+
 func TestOptionChecks(t *testing.T) {
 	t.Parallel()
-	w := newWorld(t)
-	h := w.host(nil)
-	c, s := w.pipe(h, 0)
-	defer func() { _ = c.Close() }()
-	defer func() { _ = s.Close() }()
-	var nilPipe *nattest.PipeConn
+	v4 := netip.MustParseAddr("192.0.2.1")
 	var nilHost *nattest.Host
-	cases := []struct {
-		name    string
-		control net.Conn
-		o       Options
-		detail  string
+	var nilMapper *fakeMapper
+	var nilClock *timeshim.Fake
+	for _, tc := range []struct {
+		name string
+		o    Options
 	}{
-		{"nil control", nil, clientOpts(h), "nil_control"},
-		{"typed nil control", nilPipe, clientOpts(h), "nil_control"},
-		{"insecure", c, Options{Network: h}, "insecure_control"},
-		{"bad security", c, Options{Network: h, ControlSecurity: 9}, "control_security"},
-		{"long mode", c, func() Options { o := clientOpts(h); o.TransportMode = "a-very-long-transport-name"; return o }(), "transport_mode"},
-		{"big data", c, func() Options { o := clientOpts(h); o.TransportData = make([]byte, 9000); return o }(), "transport_data"},
-		{"typed nil network", c, Options{ControlSecurity: protocol.ControlSecurityDeclared, Network: nilHost}, "nil_network"},
-		{"too many hops", c, func() Options {
-			o := clientOpts(h)
-			o.Policy = &protocol.Policy{LowTTLHops: []int{2, 3, 4, 5, 6, 7, 8, 9, 10}}
-			return o
-		}(), "policy.low_ttl_hops"},
-		{"bad birthday", c, func() Options {
-			o := clientOpts(h)
-			o.Policy = &protocol.Policy{Budget: protocol.Budget{Birthday: "huge"}}
-			return o
-		}(), "policy.budget.birthday"},
-	}
-	for _, tc := range cases {
-		_, err := Punch(context.Background(), tc.control, tc.o)
-		var e *Error
-		if !errors.As(err, &e) || e.Reason != protocol.ReasonInvalidArgument || e.Detail != tc.detail || e.Phase != protocol.PhaseCreated {
-			t.Errorf("%s: %v", tc.name, err)
-		}
-	}
-	// nothing was read or written: the pipe is still usable as is
-	go func() { _, _ = s.Write([]byte{7}) }()
-	b := make([]byte, 1)
-	if _, err := c.Read(b); err != nil || b[0] != 7 {
-		t.Fatalf("control touched: %v", err)
+		{"long transport name", Options{TransportMode: "a-very-long-transport-name"}},
+		{"oversize transport data", Options{TransportData: make([]byte, protocol.MaxTransportData+1)}},
+		{"nil network", Options{Env: Env{Net: nilHost}}},
+		{"nil clock", Options{Env: Env{Clock: nilClock}}},
+		{"nil port mapper", Options{Sockets: SocketOptions{PortMapper: nilMapper}}},
+		{"invalid role", Options{ExpectRole: protocol.RoleServer}},
+		{"invalid mode", Options{Mode: "other"}},
+		{"invalid address", Options{Sockets: SocketOptions{LocalAddrs: []netip.Addr{{}}}}},
+		{"multicast address", Options{Sockets: SocketOptions{LocalAddrs: []netip.Addr{netip.MustParseAddr("ff02::1")}}}},
+		{"repeated family", Options{Sockets: SocketOptions{LocalAddrs: []netip.Addr{v4, v4.Next()}}}},
+		{"repeated mapped address", Options{Sockets: SocketOptions{LocalAddrs: []netip.Addr{netip.AddrFrom16(v4.As16()), v4}}}},
+		{"too many hops", Options{Sockets: SocketOptions{Limits: &protocol.Policy{LowTTLHops: make([]int, protocol.MaxLowTTLHops+1)}}}},
+		{"bad birthday", Options{Sockets: SocketOptions{Limits: &protocol.Policy{Budget: protocol.Budget{Birthday: "huge"}}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			sig := new(untouchedSignal)
+			_, err := Punch(t.Context(), sig, tc.o)
+			var e *Error
+			if !errors.As(err, &e) || e.Reason != protocol.ReasonInvalidArgument {
+				t.Errorf("Punch: %v", err)
+			}
+			if *sig != (untouchedSignal{closes: 1}) {
+				t.Errorf("signal operations %+v", sig)
+			}
+		})
 	}
 }
 
-// A connection without deadline support is refused.
-func TestDeadlineUnsupported(t *testing.T) {
-	t.Parallel()
-	a, b := net.Pipe()
-	defer func() { _ = a.Close() }()
-	defer func() { _ = b.Close() }()
-	fc := faultconn.Wrap(a)
-	fc.NoDeadlines()
-	_, err := Punch(context.Background(), fc, Options{ControlSecurity: protocol.ControlSecurityDeclared})
-	var e *Error
-	if !errors.As(err, &e) || e.Reason != protocol.ReasonInvalidArgument || e.Detail != "deadline_unsupported" {
-		t.Fatalf("got %v", err)
+func TestPunchNilInputs(t *testing.T) {
+	var stream *nattest.PipeConn
+	for _, sig := range []Signal{nil, (*untouchedSignal)(nil), StreamSignal(nil), StreamSignal(stream)} {
+		_, err := Punch(t.Context(), sig, Options{})
+		var e *Error
+		if !errors.As(err, &e) || e.Reason != protocol.ReasonInvalidArgument {
+			t.Errorf("Punch(%T): %v", sig, err)
+		}
 	}
+	type embeddedContext struct{ context.Context }
+	for _, ctx := range []context.Context{nil, (*embeddedContext)(nil)} {
+		sig := new(untouchedSignal)
+		_, err := Punch(ctx, sig, Options{})
+		var e *Error
+		if !errors.As(err, &e) || e.Reason != protocol.ReasonInvalidArgument || *sig != (untouchedSignal{closes: 1}) {
+			t.Fatalf("nil context %T: %v, signal %+v", ctx, err, sig)
+		}
+	}
+}
+
+func TestExpectedRoleBeforeProbe(t *testing.T) {
+	t.Parallel()
+	so := newSolo(t, newWorld(t), func(o *Options) { o.ExpectRole = protocol.RoleResponder })
+	so.open().send(so.w.startFor(so.s, protocol.RoleInitiator, testTimeouts(), nil))
+	so.wantFailure(so.result(5*time.Second), protocol.ReasonProtocolViolation)
+	if got := so.track.Stats().Total.Opened; got != 0 {
+		t.Fatalf("role mismatch opened %d sockets", got)
+	}
+	so.checkSignalClosed()
 }
 
 // A control write failure while probing ends the session at once with

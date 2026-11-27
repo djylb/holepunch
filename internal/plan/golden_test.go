@@ -27,10 +27,10 @@ type goldenRound struct {
 }
 
 type goldenCase struct {
-	Name      string        `json:"name"`
-	PairClass string        `json:"pair_class"`
-	SideA     protocol.Role `json:"side_a"`
-	Rounds    []goldenRound `json:"rounds"`
+	Name      string             `json:"name"`
+	PairClass protocol.PairClass `json:"pair_class"`
+	SideA     protocol.Role      `json:"side_a"`
+	Rounds    []goldenRound      `json:"rounds"`
 }
 
 // TestGoldenDecisionTable snapshots Classify -> Round over the pair

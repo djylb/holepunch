@@ -1,11 +1,11 @@
 package broker
 
 import (
+	"context"
 	"fmt"
 	"maps"
 	"time"
 
-	"github.com/djylb/holepunch/protocol"
 	"github.com/djylb/holepunch/standalone/internal/life"
 	"github.com/djylb/holepunch/standalone/proto"
 )
@@ -16,7 +16,7 @@ import (
 type Signal interface {
 	// Notify delivers an Incoming to the host. An error means the host
 	// cannot be reached: the session is aborted and the open fails.
-	Notify(in proto.Incoming) error //holepunch:callback
+	Notify(ctx context.Context, in proto.Incoming) error //holepunch:callback
 	// Revoke tells the link's owner that the broker dropped the registration
 	// on its own — a takeover with the credential, or Close — so the link
 	// should be closed.
@@ -58,8 +58,8 @@ type Host struct {
 
 // Register registers reg.HostID with sig. A live ID is taken over only with
 // its registration's credential (reg.Credential): the previous Host is then
-// unregistered, its Signal revoked and its sessions that were not joined yet
-// aborted. Errors: ErrInvalidRequest, ErrClosed, ErrHostExists,
+// unregistered, its Signal revoked and its incomplete requests
+// canceled. Errors: ErrInvalidRequest, ErrClosed, ErrHostExists,
 // ErrRegistryFull.
 func (b *Broker) Register(reg Registration, sig Signal) (*Host, error) {
 	if !proto.ValidName(reg.HostID) || life.IsNil(sig) {
@@ -67,8 +67,11 @@ func (b *Broker) Register(reg Registration, sig Signal) (*Host, error) {
 	}
 	cred, sum := newSecret()
 	h := &Host{
-		b: b, id: reg.HostID, metadata: maps.Clone(reg.Metadata), at: b.now(),
+		b: b, id: reg.HostID, metadata: maps.Clone(reg.Metadata),
 		cred: cred, credSum: sum, sig: sig, sessions: map[string]*Session{},
+	}
+	if err := life.Safe("broker.clock", func() { h.at = b.clock.Now() }); err != nil {
+		return nil, err
 	}
 	b.mu.Lock()
 	if b.closed {
@@ -93,7 +96,7 @@ func (b *Broker) Register(reg Registration, sig Signal) (*Host, error) {
 	b.mu.Unlock()
 	if old != nil {
 		old.revoke()
-		abortAll(orphans, "host_replaced")
+		cancelPending(orphans)
 	}
 	return h, nil
 }
@@ -117,8 +120,8 @@ func (h *Host) infoLocked() HostInfo {
 }
 
 // Close unregisters the host, unless it was replaced already, and aborts
-// its sessions that the host has not joined: their Incoming went to the
-// link that ended. Sessions already joined run on. It is idempotent.
+// its requests that have not supplied both streams. Pairs already running
+// continue. It is idempotent.
 func (h *Host) Close() {
 	b := h.b
 	b.mu.Lock()
@@ -132,14 +135,14 @@ func (h *Host) Close() {
 	}
 	orphans := h.pendingLocked()
 	b.mu.Unlock()
-	abortAll(orphans, "host_disconnected")
+	cancelPending(orphans)
 }
 
-// pendingLocked returns the host's sessions it has not joined.
+// pendingLocked returns requests awaiting one or both dedicated streams.
 func (h *Host) pendingLocked() []*Session {
 	var out []*Session
 	for _, s := range h.sessions {
-		if !s.joined {
+		if !s.paired {
 			out = append(out, s)
 		}
 	}
@@ -153,10 +156,10 @@ func (h *Host) revoke() {
 // notify tells the host about a session; any failure is ErrHostNotFound,
 // which also wraps a recovered panic. The Signal's error is formatted inside
 // the recover boundary, since its methods are the Signal's code too.
-func (h *Host) notify(in proto.Incoming) error {
+func (h *Host) notify(ctx context.Context, in proto.Incoming) error {
 	var err error
 	perr := life.Safe("broker.Signal.Notify", func() {
-		if err = h.sig.Notify(in); err != nil {
+		if err = h.sig.Notify(ctx, in); err != nil {
 			err = fmt.Errorf("%w: %v", ErrHostNotFound, err) //nolint:errorlint // %v on purpose: the Signal's error text is read here, inside the recover boundary
 		}
 	})
@@ -166,10 +169,9 @@ func (h *Host) notify(in proto.Incoming) error {
 	return err
 }
 
-// abortAll aborts sessions whose host is gone; the caller holds no lock,
-// since an abort may report the Result synchronously.
-func abortAll(sessions []*Session, detail string) {
+// cancelPending waits until the incomplete requests release any offered streams.
+func cancelPending(sessions []*Session) {
 	for _, s := range sessions {
-		s.cs.Abort(protocol.ReasonPeerOffline, detail)
+		s.Cancel()
 	}
 }

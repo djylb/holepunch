@@ -614,7 +614,7 @@ func cells() []*cell {
 	// Two clients on one host.
 	add(&cell{name: "samehost/PRC", group: "samehost", class: classMust, build: func(w *world) [2]*side {
 		a := w.behind([]nattest.NATConfig{profPRC()})
-		return [2]*side{a, sameHost(a)}
+		return [2]*side{a, w.client(a.host, a.nats)}
 	}})
 	return out
 }
@@ -646,7 +646,7 @@ func upstreamPair(hairpin, pmap bool) func(*world) [2]*side {
 		for i := range out {
 			home := carrier.NAT(c[1])
 			h := home.Host()
-			out[i] = &side{host: h, nats: []*nattest.NAT{home, carrier}, net: newClientNet(h)}
+			out[i] = w.client(h, []*nattest.NAT{home, carrier})
 			if pmap {
 				out[i].mapper = &fakeMapper{home: home}
 			}

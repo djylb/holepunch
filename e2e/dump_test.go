@@ -19,15 +19,16 @@ import (
 // last 100 progress reports, the decoded control frames and the network
 // dump, embedded as raw JSON.
 type failureDump struct {
-	Cell       string          `json:"cell"`
-	Seed       int64           `json:"seed"`
-	Ablation   string          `json:"ablation"`
-	Violations []string        `json:"violations"`
-	Metrics    runMetrics      `json:"metrics"`
-	Clients    [2]dumpClient   `json:"clients"`
-	Coord      *coord.Result   `json:"coord,omitempty"`
-	Frames     [2][]dumpFrame  `json:"frames"`
-	Network    json.RawMessage `json:"network"`
+	Cell       string            `json:"cell"`
+	Seed       int64             `json:"seed"`
+	Ablation   string            `json:"ablation"`
+	Violations []string          `json:"violations"`
+	Metrics    runMetrics        `json:"metrics"`
+	Clients    [2]dumpClient     `json:"clients"`
+	PairError  string            `json:"pair_error,omitempty"`
+	Coord      *coord.PairResult `json:"coord,omitempty"`
+	Frames     [2][]dumpFrame    `json:"frames"`
+	Network    json.RawMessage   `json:"network"`
 	// NetworkError is why the network dump is missing.
 	NetworkError string `json:"network_error,omitempty"`
 }
@@ -37,7 +38,7 @@ type dumpClient struct {
 	Error       string                `json:"error,omitempty"`
 	Reason      protocol.Reason       `json:"reason,omitempty"`
 	Phase       protocol.Phase        `json:"phase,omitempty"`
-	Detail      string                `json:"detail,omitempty"`
+	Detail      protocol.Detail       `json:"detail,omitempty"`
 	Result      *holepunch.Result     `json:"result,omitempty"`
 	Diagnostics holepunch.Diagnostics `json:"diagnostics"`
 	Duration    string                `json:"duration"`
@@ -60,7 +61,10 @@ func (cr *cellRun) dump(t testing.TB, violations []string, ablationName string) 
 	t.Helper()
 	r := cr.r
 	d := failureDump{Cell: cr.c.name, Seed: cr.seed, Ablation: ablationName, Violations: violations, Metrics: cr.m}
-	if r.resOK {
+	if r.pairErr != nil {
+		d.PairError = r.pairErr.Error()
+	}
+	if r.done {
 		res := r.res
 		d.Coord = &res
 	}

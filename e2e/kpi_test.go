@@ -50,7 +50,7 @@ type cellKPI struct {
 	ScanBans           uint64                   `json:"scan_bans"`
 	FilteredInbound    quantiles                `json:"filtered_inbound"`
 	Rounds             quantiles                `json:"rounds"`
-	RoundClass         map[string]int           `json:"round_class"`
+	RoundStatus        map[string]int           `json:"round_status"`
 	VariantSequence    map[string]int           `json:"variant_sequence"`
 	ControlFrames      quantiles                `json:"control_frames_per_session"`
 	RefreshRuns        int                      `json:"refresh_runs"` // runs with an anchor refresh
@@ -96,30 +96,34 @@ func quant(xs []float64) quantiles {
 // kpiOf aggregates the runs of a cell.
 func kpiOf(c *cell, ablationName string, runs []*cellRun, elapsed time.Duration) cellKPI {
 	k := cellKPI{RoundCosts: map[string]kpi.RoundCost{}, MaxProcs: runtime.GOMAXPROCS(0), ParallelCells: cap(cellSlots), Cell: c.name, Group: c.group, Class: c.class.String(), Base: c.base.String(), Level: suite().level.String(),
-		Ablation: ablationName, Runs: len(runs), RoundClass: map[string]int{}, VariantSequence: map[string]int{},
+		Ablation: ablationName, Runs: len(runs), RoundStatus: map[string]int{}, VariantSequence: map[string]int{},
 		FailureCodes: map[string]int{}, CandKinds: map[string]int{}, Families: map[string]int{}, Paths: map[string]int{}, MaxClass: map[string]int{},
 		Elapsed: elapsed.Round(time.Millisecond).String()}
 	var confirm, packets, host, filtered, rounds, frames, skew, fire, cround []float64
 	half, pm := 0, 0.0
 	for _, cr := range runs {
 		m := &cr.m
-		if cr.r != nil {
-			for _, rr := range cr.r.res.Rounds {
-				variant := fmt.Sprintf("%d/%d", rr.Round, rr.Variant)
-				if rr.Round > 0 && rr.Round <= len(m.Variants) {
-					variant = fmt.Sprintf("%d/%s", rr.Round, m.Variants[rr.Round-1])
-				}
-				v := k.RoundCosts[variant]
-				v.Reached++
-				v.ReportedWrites += rr.Sent[0] + rr.Sent[1]
-				for _, fams := range rr.Usage {
-					v.MaxSockets = max(v.MaxSockets, int(fams[0].SocketsUsed)+int(fams[1].SocketsUsed))
-				}
-				if m.CarrierOK && rr.Round == m.ConfirmRound {
-					v.CarrierSuccesses++
-				}
-				k.RoundCosts[variant] = v
+		for round := 1; round <= m.Rounds; round++ {
+			variant := strconv.Itoa(round)
+			if round <= len(m.Variants) {
+				variant += "/" + m.Variants[round-1]
 			}
+			cost := k.RoundCosts[variant]
+			cost.Reached++
+			for _, side := range cr.links {
+				if rr := side.roundResult(uint8(round)); rr != nil {
+					var sockets int
+					for _, fam := range rr.Families {
+						cost.ReportedWrites += int(fam.Sent)
+						sockets += int(fam.SocketsUsed)
+					}
+					cost.MaxSockets = max(cost.MaxSockets, sockets)
+				}
+			}
+			if m.CarrierOK && round == m.ConfirmRound {
+				cost.CarrierSuccesses++
+			}
+			k.RoundCosts[variant] = cost
 		}
 		k.Seeds = append(k.Seeds, cr.seed)
 		k.RunsDetail = append(k.RunsDetail, *m)
@@ -168,8 +172,8 @@ func kpiOf(c *cell, ablationName string, runs []*cellRun, elapsed time.Duration)
 		if m.Refreshes > 0 {
 			k.RefreshRuns++
 		}
-		for _, rc := range m.RoundClasses {
-			k.RoundClass[rc]++
+		for _, pair := range m.RoundStatuses {
+			k.RoundStatus[string(pair[0])+"/"+string(pair[1])]++
 		}
 		if len(m.Variants) > 0 {
 			k.VariantSequence[strings.Join(m.Variants, ">")]++

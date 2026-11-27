@@ -13,7 +13,7 @@ import (
 // different pair classes.
 type familyPlan struct {
 	Family    protocol.Family
-	PairClass string
+	PairClass protocol.PairClass
 	SideA     protocol.Role // which role is the ladder's A side for this family
 	// TierCap caps the session's BirthdayTier for this family: conservative
 	// for a v6 family behind NAT66, "" for no cap.

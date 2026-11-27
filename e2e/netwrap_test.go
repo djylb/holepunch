@@ -28,14 +28,16 @@ var errInjectedRead = &net.OpError{Op: "read", Net: "udp", Err: syscall.EIO}
 // the library probes for (leak.Wrap), so the library takes the same code
 // paths as on a bare Host; Host.MarkHandover finds the sockets by address.
 type clientNet struct {
-	h         *nattest.Host
-	drop      atomic.Pointer[func(netip.AddrPort) bool]
-	listen    atomic.Pointer[func(purpose string)]
-	hop       atomic.Pointer[func(hops int)]
-	sent      map[netip.AddrPort]int // packets per destination, while recording
-	mu        sync.Mutex
-	failReads atomic.Bool
-	rec       bool
+	h             *nattest.Host
+	drop          atomic.Pointer[func(netip.AddrPort) bool]
+	listen        atomic.Pointer[func(purpose string)]
+	hop           atomic.Pointer[func(hops int)]
+	sent          map[netip.AddrPort]int // packets per destination, while recording
+	mu            sync.Mutex
+	failReads     atomic.Bool
+	singleProbe   bool // low-confidence cell: the second IPv4 probe socket cannot bind
+	primaryOpened atomic.Bool
+	rec           bool
 }
 
 var _ holepunch.Network = (*clientNet)(nil)
@@ -81,9 +83,16 @@ func (c *clientNet) ListenPacket(ctx context.Context, network string, laddr neti
 	if f := c.listen.Load(); f != nil {
 		(*f)(purpose)
 	}
+	primary := c.singleProbe && network == "udp4" && purpose == holepunch.PurposeProbe
+	if primary && c.primaryOpened.Load() {
+		return nil, syscall.EMFILE
+	}
 	pc, err := c.h.ListenPacket(ctx, network, laddr, purpose)
 	if err != nil {
 		return nil, err
+	}
+	if primary {
+		c.primaryOpened.Store(true)
 	}
 	return leak.Wrap(pc, leak.Hooks{
 		ReadErr: func() error {

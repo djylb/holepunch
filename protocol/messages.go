@@ -143,8 +143,8 @@ type PunchReady struct {
 // RetryHint is the coordinator's current classification and failure advice.
 // The pair class describes the primary family. Advice covers all families.
 type RetryHint struct {
-	PairClass string `json:"pair_class,omitempty"`
-	Advice    Advice `json:"advice,omitempty"`
+	PairClass PairClass `json:"pair_class,omitempty"`
+	Advice    Advice    `json:"advice,omitempty"`
 }
 
 // PunchGo starts a round: fire at (the instant the frame was read) + DelayMs.
@@ -182,9 +182,9 @@ type Progress struct {
 	Meta      map[string]string `json:"meta,omitempty"`     // <= 16 keys, values <= 64 B; caller pass-through
 	SessionID string            `json:"session_id"`
 	Role      Role              `json:"role"`
-	Stage     string            `json:"stage"` // open enumeration, [a-z][a-z0-9_]{0,63}
+	Stage     EventName         `json:"stage"` // open enumeration, [a-z][a-z0-9_]{0,63}
 	Status    ProgressStatus    `json:"status,omitempty"`
-	Detail    string            `json:"detail,omitempty"` // <= 128 B
+	Detail    Detail            `json:"detail,omitempty"` // <= 128 B
 	AtMs      uint32            `json:"at_ms"`            // since punch_start, monotonic
 	Seq       uint16            `json:"seq"`              // sender's monotonic sequence
 	Round     uint8             `json:"round,omitempty"`  // <= 8
@@ -207,13 +207,13 @@ const (
 // terminal report is punch_result, and a punch_abort arriving at the server is
 // a wrong-direction frame, discarded and counted.
 type Abort struct {
-	Advice       Advice `json:"advice,omitempty"`
-	PairClass    string `json:"pair_class,omitempty"`
-	SessionID    string `json:"session_id"`
-	By           Role   `json:"by"`                       // initiator | responder | server: where the failure came from
-	Reason       Reason `json:"code"`                     // empty or unknown: the client fails with aborted_by_<by>
-	Detail       string `json:"detail,omitempty"`         // <= 256 B
-	RetryAfterMs uint32 `json:"retry_after_ms,omitempty"` // suggested retry delay (server_busy, ...)
+	Advice       Advice    `json:"advice,omitempty"`
+	PairClass    PairClass `json:"pair_class,omitempty"`
+	SessionID    string    `json:"session_id"`
+	By           Role      `json:"by"`                       // initiator | responder | server: where the failure came from
+	Reason       Reason    `json:"code"`                     // empty or unknown: the client fails with aborted_by_<by>
+	Detail       Detail    `json:"detail,omitempty"`         // <= 256 B
+	RetryAfterMs uint32    `json:"retry_after_ms,omitempty"` // suggested retry delay (server_busy, ...)
 }
 
 // ---- 11 round_result (C→S) ----
@@ -254,7 +254,7 @@ type PunchResult struct {
 	Role       Role           `json:"role"`
 	Reason     Reason         `json:"code,omitempty"`        // required when !ok
 	Phase      Phase          `json:"phase"`                 // the client phase at the end
-	Detail     string         `json:"detail,omitempty"`      // <= 256 B, human-readable, no key material
+	Detail     Detail         `json:"detail,omitempty"`      // <= 256 B, human-readable, no key material
 	Path       *PathInfo      `json:"path,omitempty"`        // required when ok, with confirmed_by
 	ExtraPaths []PathInfo     `json:"extra_paths,omitempty"` // only when ok: the other paths handed over with Path, <= MaxPaths-1, each with confirmed_by
 	Stats      Stats          `json:"stats"`

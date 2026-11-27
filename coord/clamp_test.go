@@ -60,8 +60,8 @@ func (e evilPlanner) Round(in plan.RoundInput) plan.RoundDecision {
 // TestPlannerOutputClamped: a planner asking for everything gets the
 // class ceiling, the protocol limits and only admitted targets.
 func TestPlannerOutputClamped(t *testing.T) {
-	r := newRig(t, func(c *Config) { c.Planner = evilPlanner{} })
-	p := r.pair(SessionOptions{})
+	r := newRig(t, func(c *engineConfig) { c.Planner = evilPlanner{} })
+	p := r.pair(sessionOptions{})
 	sums := p.summaries()
 	for i, sum := range sums {
 		r1 := sum.Plan.Round1
@@ -103,7 +103,7 @@ func TestPlannerOutputClamped(t *testing.T) {
 	if res.Counters.PlanClamped == 0 || res.Counters.TargetRejected == 0 {
 		t.Fatalf("counters %+v", res.Counters)
 	}
-	if len(r.waitEvents(EvPlanClamped, 1)) == 0 {
+	if len(r.waitEvents(evPlanClamped, 1)) == 0 {
 		t.Fatal("no clamp events")
 	}
 }
@@ -111,7 +111,7 @@ func TestPlannerOutputClamped(t *testing.T) {
 // TestPlannerWithoutTargets: a plan without one admitted target fails with
 // no_probe_endpoint.
 func TestPlannerWithoutTargets(t *testing.T) {
-	r := newRig(t, func(c *Config) {
+	r := newRig(t, func(c *engineConfig) {
 		c.Planner = evilPlanner{round: func(_ plan.RoundInput) plan.RoundDecision {
 			bad := []protocol.FamilySide{{Family: protocol.FamilyUDP4, Role: protocol.SideBoth, Sockets: 1, MaxPackets: 10,
 				Stages: []protocol.Stage{{Kind: protocol.StageDirect, Targets: []netip.AddrPort{mustAP("8.8.4.4:53")}}}}}
@@ -119,7 +119,7 @@ func TestPlannerWithoutTargets(t *testing.T) {
 				Sides: [2][]protocol.FamilySide{bad, nil}}
 		}}
 	})
-	p := r.pair(SessionOptions{})
+	p := r.pair(sessionOptions{})
 	p.report(0)
 	p.report(1)
 	for i := range 2 {
@@ -137,19 +137,19 @@ func TestPlannerWithoutTargets(t *testing.T) {
 func TestPlannerStop(t *testing.T) {
 	cases := []struct {
 		code  protocol.Reason
-		retry RetryAdvice
+		retry retryAdvice
 	}{
-		{protocol.ReasonHardSymmetricRandom, RetryAdvice{Advice: protocol.AdviceRelayOnly}},
-		{protocol.ReasonLocalPortBindFailed, RetryAdvice{Retryable: true, After: retryBindFailed}},
+		{protocol.ReasonHardSymmetricRandom, retryAdvice{Advice: protocol.AdviceRelayOnly}},
+		{protocol.ReasonLocalPortBindFailed, retryAdvice{Retryable: true, After: retryBindFailed}},
 	}
 	for _, c := range cases {
-		r := newRig(t, func(cfg *Config) {
+		r := newRig(t, func(cfg *engineConfig) {
 			cfg.Planner = evilPlanner{round: func(plan.RoundInput) plan.RoundDecision { return plan.RoundDecision{Stop: c.code} }}
 		})
-		p := r.pair(SessionOptions{})
+		p := r.pair(sessionOptions{})
 		p.report(0)
 		p.report(1)
-		if res := r.wait(p.s); res.Reason != c.code || res.Outcome != OutcomeFailed || res.Retry != c.retry {
+		if res := r.wait(p.s); res.Reason != c.code || res.Outcome != outcomeFailed || res.Retry != c.retry {
 			t.Fatalf("result %+v", res)
 		}
 	}
@@ -157,10 +157,10 @@ func TestPlannerStop(t *testing.T) {
 
 // TestPlannerUnknownReason: a stop reason outside the 26 is a planner defect.
 func TestPlannerUnknownReason(t *testing.T) {
-	r := newRig(t, func(c *Config) {
+	r := newRig(t, func(c *engineConfig) {
 		c.Planner = evilPlanner{round: func(plan.RoundInput) plan.RoundDecision { return plan.RoundDecision{Stop: "made_up"} }}
 	})
-	p := r.pair(SessionOptions{})
+	p := r.pair(sessionOptions{})
 	p.report(0)
 	p.report(1)
 	if res := r.wait(p.s); res.Reason != protocol.ReasonInternal {
@@ -171,21 +171,21 @@ func TestPlannerUnknownReason(t *testing.T) {
 // TestUnverifiedModeDirectOnly: the NoObserver mode needs its switch, marks
 // the summary unverified and warns.
 func TestUnverifiedModeDirectOnly(t *testing.T) {
-	if _, err := New(Config{}); err == nil {
+	if _, err := newEngine(engineConfig{}); err == nil {
 		t.Fatal("nil Registry without NoObserver accepted")
 	}
-	if _, err := New(Config{Registry: natprobe.NewRegistry(natprobe.RegistryConfig{}), NoObserver: true}); err == nil {
+	if _, err := newEngine(engineConfig{Registry: natprobe.NewRegistry(natprobe.RegistryConfig{}), NoObserver: true}); err == nil {
 		t.Fatal("NoObserver with a Registry accepted")
 	}
-	if _, err := New(Config{NoObserver: true, TransportFallback: "a-very-long-transport-name"}); err == nil {
+	if _, err := newEngine(engineConfig{NoObserver: true, TransportFallback: "a-very-long-transport-name"}); err == nil {
 		t.Fatal("long fallback accepted")
 	}
 	bad := &protocol.Policy{Budget: protocol.Budget{Birthday: "huge"}}
-	if _, err := New(Config{NoObserver: true, Policy: bad}); err == nil {
+	if _, err := newEngine(engineConfig{NoObserver: true, Policy: bad}); err == nil {
 		t.Fatal("bad policy accepted")
 	}
 	r := newRig(t)
-	p := r.pair(SessionOptions{})
+	p := r.pair(sessionOptions{})
 	sums := p.summaries()
 	for _, sum := range sums {
 		if !maps.Equal(sum.Pair.Unverified, map[protocol.Family]bool{protocol.FamilyUDP4: true}) {
@@ -211,10 +211,10 @@ func TestUnverifiedModeDirectOnly(t *testing.T) {
 }
 
 // testSession is a bare session for white-box tests of the planning helpers.
-func testSession(t *testing.T, opts ...rigOpt) *Session {
+func testSession(t *testing.T, opts ...rigOpt) *session {
 	t.Helper()
 	r := newRig(t, opts...)
-	s := r.session(SessionOptions{ClientKeys: [2]string{"ik", "rk"}})
+	s := r.session(sessionOptions{ClientKeys: [2]string{"ik", "rk"}})
 	s.st.adm.verified = [2]map[protocol.Family][]netip.Addr{
 		{protocol.FamilyUDP4: {pubI.Addr()}},
 		{protocol.FamilyUDP4: {pubR.Addr()}},
@@ -382,7 +382,7 @@ func TestFreshClamped(t *testing.T) {
 // time; heavy waits for round 2 with random-EDM evidence, else round 3;
 // extreme needs AllowExtreme, round 3 and the keys' hourly allowance.
 func TestEscalationGuard(t *testing.T) {
-	s := testSession(t, func(c *Config) { c.Budget.AllowExtreme = true; c.Limits.ExtremePerHour = 1 })
+	s := testSession(t, func(c *engineConfig) { c.Budget.AllowExtreme = true; c.Limits.ExtremePerHour = 1 })
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	st := &s.st
@@ -427,15 +427,15 @@ func TestEscalationGuard(t *testing.T) {
 func TestDefaultPlannerFallback(t *testing.T) {
 	for _, where := range []string{"classify", "round"} {
 		t.Run(where, func(t *testing.T) {
-			r := newRig(t, func(c *Config) { c.Planner = panicPlanner{where: where} })
-			p := r.pair(SessionOptions{})
+			r := newRig(t, func(c *engineConfig) { c.Planner = panicPlanner{where: where} })
+			p := r.pair(sessionOptions{})
 			sums := p.summaries()
 			if sums[0].Plan.PairClass != engine.PairEasy {
 				t.Fatalf("pair class %q", sums[0].Plan.PairClass)
 			}
 			p.s.Abort(protocol.ReasonCanceled, "")
 			r.wait(p.s)
-			if r.c.Stats().Panics == 0 || len(r.waitEvents(EvInternalError, 1)) == 0 {
+			if r.c.Stats().Panics == 0 || len(r.waitEvents(evInternalError, 1)) == 0 {
 				t.Fatal("planner panic not counted")
 			}
 		})
@@ -501,8 +501,8 @@ func TestClampNeedNotKeepEquality(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			r := newRig(t, func(cfg *Config) { cfg.Planner = sidePlanner{side: c.side}; cfg.Limits = c.limits })
-			p := r.pair(SessionOptions{ClientKeys: [2]string{"ik", "rk"}})
+			r := newRig(t, func(cfg *engineConfig) { cfg.Planner = sidePlanner{side: c.side}; cfg.Limits = c.limits })
+			p := r.pair(sessionOptions{ClientKeys: [2]string{"ik", "rk"}})
 			sums := p.summaries()
 			for i, sum := range sums {
 				fs := sum.Plan.Round1.Sides[0]
@@ -569,9 +569,9 @@ func TestUnverifiedOverlayCeiling(t *testing.T) {
 // failing the summary's encoding, and a stop detail is cut to what
 // punch_abort carries.
 func TestPlannerOutputSanitized(t *testing.T) {
-	long := strings.Repeat("x", 3*protocol.MaxDetail)
-	r := newRig(t, func(c *Config) { c.Planner = adviceStopPlanner{detail: long} })
-	p := r.pair(SessionOptions{})
+	long := protocol.Detail(strings.Repeat("x", 3*protocol.MaxDetail))
+	r := newRig(t, func(c *engineConfig) { c.Planner = adviceStopPlanner{detail: long} })
+	p := r.pair(sessionOptions{})
 	sums := p.summaries()
 	for i, sum := range sums {
 		if sum.Plan.Advice != "" {
@@ -599,7 +599,7 @@ func TestPlannerOutputSanitized(t *testing.T) {
 // stopping after round 1 with detail.
 type adviceStopPlanner struct {
 	engine.DefaultPlanner
-	detail string
+	detail protocol.Detail
 }
 
 func (p adviceStopPlanner) Classify(in plan.ClassifyInput) plan.Classification {
@@ -664,9 +664,9 @@ func endpointsOf(v protocol.PeerView) []netip.AddrPort {
 // the admission sets nor the session's classification, policy or kept
 // classification input.
 func TestPlannerInputPrivate(t *testing.T) {
-	r := newRig(t, func(c *Config) { c.Planner = scribblePlanner{} })
+	r := newRig(t, func(c *engineConfig) { c.Planner = scribblePlanner{} })
 	yes := true
-	p := r.pair(SessionOptions{Policy: &protocol.Policy{LowTTL: &yes}})
+	p := r.pair(sessionOptions{Policy: &protocol.Policy{LowTTL: &yes}})
 	gos := p.punching()
 	p.s.mu.Lock()
 	sides := [2][]protocol.FamilySide{p.s.st.rounds.cur.plans[0].Sides, p.s.st.rounds.cur.plans[1].Sides}
@@ -701,7 +701,7 @@ func TestPlannerInputPrivate(t *testing.T) {
 
 // stageClamp is the clamp input of side 0's round 1 for clampStagesLocked
 // alone, on a session that may have no reports.
-func stageClamp(s *Session) sideClamp {
+func stageClamp(s *session) sideClamp {
 	st := &s.st
 	return sideClamp{k: 1, r: 0, relayOnly: protocol.RelayOnly(st.plan.cls.Families, st.adm.pair, st.plan.views)}
 }

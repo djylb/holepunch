@@ -3,25 +3,30 @@ package client_test
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
+	"fmt"
+	"io"
 	"net"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/djylb/holepunch/internal/goroutines"
+	"github.com/djylb/holepunch"
+	"github.com/djylb/holepunch/holepunchtest"
 	"github.com/djylb/holepunch/nattest"
 	"github.com/djylb/holepunch/protocol"
 	"github.com/djylb/holepunch/standalone/broker"
 	"github.com/djylb/holepunch/standalone/client"
 	"github.com/djylb/holepunch/standalone/internal/testkit"
 	"github.com/djylb/holepunch/standalone/internal/testworld"
+	"github.com/djylb/holepunch/standalone/internal/tlsid"
 	"github.com/djylb/holepunch/standalone/proto"
 	"github.com/djylb/holepunch/standalone/server"
 )
 
-func TestMain(m *testing.M) { goroutines.VerifyTestMain(m) }
+func TestMain(m *testing.M) { holepunchtest.VerifyTestMain(m) }
 
 const echoMode = "udp_echo"
 
@@ -46,9 +51,13 @@ func serve(t *testing.T, c *client.Client, reg client.Registration, h client.Han
 	return done
 }
 
+func punch(ctx context.Context, n holepunch.Network, ch *client.Channel, role protocol.Role) (*holepunch.Session, error) {
+	return holepunch.Punch(ctx, ch.Signal, holepunch.Options{Env: holepunch.Env{Net: n}, ExpectRole: role, TransportMode: echoMode})
+}
+
 // echo answers the peer's datagrams on the session's filtered socket.
-func echo(ctx context.Context, s *client.Session) {
-	pc := s.PacketConn()
+func echo(ctx context.Context, s *holepunch.Session) {
+	pc := s.FilterResidual(s.PacketConn())
 	buf := make([]byte, 1500)
 	for ctx.Err() == nil {
 		_ = pc.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
@@ -64,9 +73,9 @@ func echo(ctx context.Context, s *client.Session) {
 	}
 }
 
-func ping(t *testing.T, s *client.Session, msg []byte) {
+func ping(t *testing.T, s *holepunch.Session, msg []byte) {
 	t.Helper()
-	pc := s.PacketConn()
+	pc := s.FilterResidual(s.PacketConn())
 	peer := net.UDPAddrFromAddrPort(s.Result().Path.RemoteAddr)
 	buf := make([]byte, 1500)
 	for range 20 {
@@ -104,54 +113,63 @@ func TestOpenServe(t *testing.T) {
 		},
 		Server: func(c *server.Config) { c.OnTransport = func(r server.TransportReport) { reports <- r } },
 	})
-	hostC := w.Client(w.NATHost(nattest.PortRestricted()), nil)
-	hostSessions := make(chan *client.Session, 1)
-	serve(t, hostC, client.Registration{HostID: "office", Metadata: map[string]string{"os": "linux"}, TransportMode: echoMode},
-		func(ctx context.Context, s *client.Session) {
-			hostSessions <- s
-			if err := s.ReportTransport(proto.TransportDiagnostic, "echo"); err != nil {
+	hostNet, dialNet := w.NATHost(nattest.PortRestricted()), w.NATHost(nattest.PortRestricted())
+	hostC := w.Client(hostNet, nil)
+	hostChannels := make(chan *client.Channel, 1)
+	serve(t, hostC, client.Registration{HostID: "office", Metadata: map[string]string{"os": "linux"}},
+		func(ctx context.Context, ch *client.Channel) {
+			s, err := punch(ctx, hostNet, ch, protocol.RoleResponder)
+			if err != nil {
+				t.Errorf("host punch: %v", err)
+				return
+			}
+			defer func() { _ = s.Close() }()
+			hostChannels <- ch
+			if err := ch.ReportTransport(proto.TransportDiagnostic, "echo"); err != nil {
 				t.Errorf("report: %v", err)
 			}
 			echo(ctx, s)
 		})
 	testkit.WaitFor(t, "the host to register", func() bool { return len(w.Broker.Snapshot().Hosts) == 1 })
 
-	dialC := w.Client(w.NATHost(nattest.PortRestricted()), nil)
-	s, err := dialC.Open(context.Background(), client.OpenRequest{HostID: "office", DialerID: "laptop", Metadata: map[string]string{"user": "ann"}, TransportMode: echoMode})
+	dialC := w.Client(dialNet, nil)
+	ch, err := dialC.Open(t.Context(), client.OpenRequest{HostID: "office", DialerID: "laptop", Metadata: map[string]string{"user": "ann"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := punch(t.Context(), dialNet, ch, protocol.RoleInitiator)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = s.Close() }()
 	ping(t, s, []byte("hello"))
 
-	info := s.Info()
-	if s.Role() != protocol.RoleInitiator || info.HostID != "office" || info.DialerID != "laptop" ||
-		info.HostMetadata["os"] != "linux" || info.DialerMetadata["user"] != "ann" || len(info.Policy.Targets) != 1 {
+	info := ch.Info()
+	if info.HostID != "office" || info.DialerID != "laptop" || info.HostMetadata["os"] != "linux" ||
+		info.DialerMetadata["user"] != "ann" || len(info.Policy.Targets) != 1 {
 		t.Fatalf("dialer info %+v", info)
 	}
 	info.HostMetadata["os"] = "x"
-	if s.Info().HostMetadata["os"] != "linux" {
+	if len(info.DialerPeer) == 0 || bytes.Equal(info.DialerPeer, []byte(info.DialerID)) {
+		t.Fatal("server did not bind the request to its ingress identity")
+	}
+	info.DialerPeer[0] ^= 0xff
+	if bytes.Equal(ch.Info().DialerPeer, info.DialerPeer) || ch.Info().HostMetadata["os"] != "linux" {
 		t.Fatal("Info shares its maps")
 	}
-	if res := s.Result(); res.TransportMode != echoMode || res.SessionID != s.ID() || !res.Path.RemoteAddr.IsValid() {
-		t.Fatalf("result %+v", res)
+	if res := s.Result(); res.TransportMode != echoMode || res.SessionID == info.SessionID || !res.Path.RemoteAddr.IsValid() {
+		t.Fatalf("punch result %+v, request ID %s", res, info.SessionID)
 	}
-	if s.Diagnostics().SessionID != s.ID() || s.Holepunch() == nil {
-		t.Fatal("diagnostics")
-	}
-	if _, ok := s.PacketConn().(interface{ Dropped() uint64 }); !ok {
-		t.Fatal("PacketConn is not the residual filter")
-	}
-	if err := s.ReportTransport(proto.TransportDiagnostic, ""); !errors.Is(err, client.ErrNoLink) {
+	if err := ch.ReportTransport(proto.TransportDiagnostic, ""); !errors.Is(err, client.ErrNoLink) {
 		t.Fatalf("dialer report: %v", err)
 	}
-	hs := <-hostSessions
-	if hs.Role() != protocol.RoleResponder || hs.ID() != s.ID() || hs.Info().DialerMetadata["user"] != "ann" {
-		t.Fatalf("host session %+v", hs.Info())
+	hs := <-hostChannels
+	if got := hs.Info(); got.SessionID != info.SessionID || got.DialerMetadata["user"] != "ann" {
+		t.Fatalf("host request %+v", got)
 	}
 	select {
 	case r := <-reports:
-		if r.SessionID != s.ID() || r.State != proto.TransportDiagnostic || r.Detail != "echo" || r.HostID != "office" {
+		if r.SessionID != info.SessionID || r.State != proto.TransportDiagnostic || r.Detail != "echo" || r.HostID != "office" {
 			t.Fatalf("report %+v", r)
 		}
 	case <-time.After(5 * time.Second):
@@ -163,11 +181,11 @@ func openRegisteredHost(t *testing.T, w *testworld.World) {
 	t.Helper()
 	testkit.WaitFor(t, "the host to register", func() bool { return len(w.Broker.Snapshot().Hosts) == 1 })
 	dialC := w.Client(w.NATHost(nattest.FullCone()), nil)
-	s, err := dialC.Open(context.Background(), client.OpenRequest{HostID: "office"})
+	ch, err := dialC.Open(t.Context(), client.OpenRequest{HostID: "office"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = s.Close() })
+	t.Cleanup(func() { _ = ch.Signal.Close() })
 }
 
 // TestCloseStuckHandler: Close cancels the Handlers' context and
@@ -179,7 +197,7 @@ func TestCloseStuckHandler(t *testing.T) {
 	release := make(chan struct{})
 	entered := make(chan struct{})
 	var returned atomic.Bool
-	done := serve(t, hostC, client.Registration{HostID: "office"}, func(context.Context, *client.Session) {
+	done := serve(t, hostC, client.Registration{HostID: "office"}, func(context.Context, *client.Channel) {
 		close(entered)
 		<-release // ignores its context
 		returned.Store(true)
@@ -212,7 +230,7 @@ func TestCloseStuckHandler(t *testing.T) {
 	if _, err := hostC.Open(context.Background(), client.OpenRequest{HostID: "office"}); !errors.Is(err, client.ErrClosed) {
 		t.Fatalf("Open after Close: %v", err)
 	}
-	if err := hostC.Serve(context.Background(), client.Registration{HostID: "office"}, func(context.Context, *client.Session) {}); !errors.Is(err, client.ErrClosed) {
+	if err := hostC.Serve(context.Background(), client.Registration{HostID: "office"}, func(context.Context, *client.Channel) {}); !errors.Is(err, client.ErrClosed) {
 		t.Fatalf("Serve after Close: %v", err)
 	}
 }
@@ -223,7 +241,7 @@ func TestCloseCancelsHandler(t *testing.T) {
 	w := testworld.New(t, testworld.Options{})
 	hostC := w.Client(w.NATHost(nattest.FullCone()), nil)
 	entered := make(chan struct{})
-	serve(t, hostC, client.Registration{HostID: "office"}, func(ctx context.Context, _ *client.Session) {
+	serve(t, hostC, client.Registration{HostID: "office"}, func(ctx context.Context, _ *client.Channel) {
 		close(entered)
 		<-ctx.Done()
 	})
@@ -234,6 +252,52 @@ func TestCloseCancelsHandler(t *testing.T) {
 	start := time.Now()
 	if err := hostC.Close(); err != nil || time.Since(start) >= 2*time.Second {
 		t.Fatalf("Close: %v after %v", err, time.Since(start))
+	}
+}
+
+// Serve owns the handler while the forwarding endpoint is alive. A caller
+// can release the endpoint as soon as Serve returns.
+func TestServeJoinsIncomingHandlers(t *testing.T) {
+	w := testworld.New(t, testworld.Options{})
+	host := w.Client(w.NATHost(nattest.FullCone()), nil)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	entered := make(chan *client.Channel, 1)
+	cleaning, release := make(chan struct{}), make(chan struct{})
+	served := make(chan error, 1)
+	go func() {
+		served <- host.Serve(ctx, client.Registration{HostID: "office"}, func(ctx context.Context, ch *client.Channel) {
+			entered <- ch
+			<-ctx.Done()
+			close(cleaning)
+			<-release
+		})
+	}()
+	openRegisteredHost(t, w)
+	ch := <-entered
+	cancel()
+	<-cleaning
+	select {
+	case err := <-served:
+		close(release)
+		t.Fatalf("Serve returned while the handler owned resources: %v", err)
+	default:
+	}
+	close(release)
+	if err := <-served; err != nil {
+		t.Fatal(err)
+	}
+	serve(t, host, client.Registration{HostID: "other"}, func(context.Context, *client.Channel) {})
+	testkit.WaitFor(t, "the new registration", func() bool {
+		for _, h := range w.Broker.Snapshot().Hosts {
+			if h.HostID == "other" {
+				return true
+			}
+		}
+		return false
+	})
+	if err := ch.ReportTransport(proto.TransportDiagnostic, "late"); !errors.Is(err, client.ErrNoLink) {
+		t.Fatalf("report across registrations: %v", err)
 	}
 }
 
@@ -268,11 +332,24 @@ func TestServeReregisters(t *testing.T) {
 	h := w.NATHost(nattest.FullCone())
 	rd := &recordingDial{dial: w.Dial(h)}
 	hostC := w.Client(h, func(c *client.Config) { c.Dial = rd.Dial })
-	serve(t, hostC, client.Registration{HostID: "office", TransportMode: echoMode}, func(ctx context.Context, s *client.Session) { echo(ctx, s) })
+	serve(t, hostC, client.Registration{HostID: "office"}, func(ctx context.Context, ch *client.Channel) {
+		s, err := punch(ctx, h, ch, protocol.RoleResponder)
+		if err != nil {
+			t.Errorf("host punch: %v", err)
+			return
+		}
+		defer func() { _ = s.Close() }()
+		echo(ctx, s)
+	})
 	testkit.WaitFor(t, "the host to register", func() bool { return len(w.Broker.Snapshot().Hosts) == 1 })
-	dialC := w.Client(w.NATHost(nattest.FullCone()), nil)
+	dialNet := w.NATHost(nattest.FullCone())
+	dialC := w.Client(dialNet, nil)
 	session := func(msg string) {
-		s, err := dialC.Open(context.Background(), client.OpenRequest{HostID: "office", TransportMode: echoMode})
+		ch, err := dialC.Open(t.Context(), client.OpenRequest{HostID: "office"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s, err := punch(t.Context(), dialNet, ch, protocol.RoleInitiator)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -291,14 +368,14 @@ func TestServeErrors(t *testing.T) {
 	w := testworld.New(t, testworld.Options{Server: func(c *server.Config) { c.AuthToken = "secret" }})
 	h := w.NATHost(nattest.FullCone())
 	bad := w.Client(h, nil)
-	err := bad.Serve(context.Background(), client.Registration{HostID: "office"}, func(context.Context, *client.Session) {})
+	err := bad.Serve(context.Background(), client.Registration{HostID: "office"}, func(context.Context, *client.Channel) {})
 	if failCode(err) != proto.CodeUnauthorized {
 		t.Fatalf("Serve without token: %v", err)
 	}
 	if _, err := bad.Open(context.Background(), client.OpenRequest{HostID: "office"}); failCode(err) != proto.CodeUnauthorized {
 		t.Fatalf("Open without token: %v", err)
 	}
-	if err := bad.Serve(context.Background(), client.Registration{HostID: "bad id"}, func(context.Context, *client.Session) {}); !errors.Is(err, proto.ErrInvalid) {
+	if err := bad.Serve(context.Background(), client.Registration{HostID: "bad id"}, func(context.Context, *client.Channel) {}); !errors.Is(err, proto.ErrInvalid) {
 		t.Fatalf("bad id: %v", err)
 	}
 	if err := bad.Serve(context.Background(), client.Registration{HostID: "office"}, nil); !errors.Is(err, proto.ErrInvalid) {
@@ -306,13 +383,13 @@ func TestServeErrors(t *testing.T) {
 	}
 
 	good := w.Client(h, func(c *client.Config) { c.AuthToken = " secret " })
-	serve(t, good, client.Registration{HostID: "office"}, func(context.Context, *client.Session) {})
+	serve(t, good, client.Registration{HostID: "office"}, func(context.Context, *client.Channel) {})
 	testkit.WaitFor(t, "the host to register", func() bool { return len(w.Broker.Snapshot().Hosts) == 1 })
-	if err := good.Serve(context.Background(), client.Registration{HostID: "other"}, func(context.Context, *client.Session) {}); !errors.Is(err, client.ErrServing) {
+	if err := good.Serve(context.Background(), client.Registration{HostID: "other"}, func(context.Context, *client.Channel) {}); !errors.Is(err, client.ErrServing) {
 		t.Fatalf("second Serve: %v", err)
 	}
 	other := w.Client(w.NATHost(nattest.FullCone()), func(c *client.Config) { c.AuthToken = "secret" })
-	if err := other.Serve(context.Background(), client.Registration{HostID: "office"}, func(context.Context, *client.Session) {}); failCode(err) != proto.CodeHostExists {
+	if err := other.Serve(context.Background(), client.Registration{HostID: "office"}, func(context.Context, *client.Channel) {}); failCode(err) != proto.CodeHostExists {
 		t.Fatalf("stolen ID: %v", err)
 	}
 	if _, err := other.Open(context.Background(), client.OpenRequest{HostID: "nobody"}); failCode(err) != proto.CodeHostNotFound {
@@ -330,11 +407,15 @@ func (panickyAsError) As(_ any) bool { panic("As exploded") }
 // backoff, and canceling ends Serve with nil. The dial error's methods are
 // the caller's code; one that panics is a transient error like any other.
 func TestServeRetriesUntilCanceled(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
 	var dials atomic.Int32
 	c, err := client.New(client.Config{
 		Server: "holepunchd.test:1",
 		Dial: func(context.Context) (net.Conn, error) {
-			dials.Add(1)
+			if dials.Add(1) == 2 {
+				cancel()
+			}
 			return nil, panickyAsError{}
 		},
 	})
@@ -342,15 +423,59 @@ func TestServeRetriesUntilCanceled(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = c.Close() }()
-	// Dials at 0 s and 1 s, the next one only at 3 s (backoff 1 s, then
-	// 2 s): 2.5 s leaves slack on both sides.
-	ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
-	defer cancel()
-	if err := c.Serve(ctx, client.Registration{HostID: "office"}, func(context.Context, *client.Session) {}); err != nil {
+	if err := c.Serve(ctx, client.Registration{HostID: "office"}, func(context.Context, *client.Channel) {}); err != nil {
 		t.Fatalf("Serve: %v", err)
 	}
 	if n := dials.Load(); n != 2 {
-		t.Fatalf("%d dials in 2.5 s, want 2 (backoff 1 s, then 2 s)", n)
+		t.Fatalf("%d dials, want cancellation during the second attempt", n)
+	}
+}
+
+// A response that names a different registered host cannot bind the
+// dedicated signal to the peer requested by the caller.
+func TestOpenRejectsDifferentHost(t *testing.T) {
+	const name = "broker.test"
+	cert, pin, err := tlsid.New(name, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	a, b := net.Pipe()
+	defer func() { _ = a.Close(); _ = b.Close() }()
+	done := make(chan error, 1)
+	go func() {
+		c := tls.Server(b, &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}})
+		if _, err := proto.Expect[*proto.Open](ctx, c); err != nil {
+			done <- err
+			return
+		}
+		if err := proto.Write(c, &proto.SessionInfo{SessionID: "request", HostID: "other", DialerPeer: []byte("ingress")}, time.Second); err != nil {
+			done <- err
+			return
+		}
+		var buf [1]byte
+		_ = c.SetReadDeadline(time.Now().Add(time.Second))
+		_, err := c.Read(buf[:])
+		if !errors.Is(err, io.EOF) {
+			done <- fmt.Errorf("expected signal closure, got %w", err)
+			return
+		}
+		done <- nil
+	}()
+	c, err := client.New(client.Config{
+		TLS:  &tls.Config{ServerName: name, MinVersion: tls.VersionTLS13, InsecureSkipVerify: true, VerifyConnection: tlsid.VerifyPin(pin)},
+		Dial: func(context.Context) (net.Conn, error) { return a, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Close() }()
+	if ch, err := c.Open(ctx, client.OpenRequest{HostID: "chosen"}); ch != nil || !errors.Is(err, proto.ErrUnexpected) {
+		t.Fatalf("Open = %v, %v", ch, err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
 	}
 }
 

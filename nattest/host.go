@@ -26,7 +26,7 @@ const purposeListen = "listen"
 
 // Host is a simulated machine on the core or in a NAT's LAN. Its methods
 // ListenPacket, InterfaceAddrs, OutboundAddr and LookupNetIP have the method
-// set of holepunch.Network, so a *Host can be passed as Options.Network without
+// set of holepunch.Network, so a *Host can be passed as Options.Env.Net without
 // an adapter; Listen has the signature of natprobe.ServerConfig.Listen. All
 // methods are safe for concurrent use.
 type Host struct {

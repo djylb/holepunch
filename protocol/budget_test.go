@@ -382,14 +382,14 @@ func TestTraitsPredicates(t *testing.T) {
 // TestDependencyRules checks the import rules of this module's packages:
 // protocol → std + internal/wiretype + internal/netaddr;
 // internal/controlwire → std + internal/wiretype + internal/life +
-// internal/faultinject; internal/life → std + internal/trunc;
+// internal/faultinject + timeshim; internal/life → std + internal/trunc;
 // internal/wiretype, internal/trunc, internal/netaddr, internal/ratelimit
 // and udpsock → std; hostaddr → std + internal/life; stun → std + internal/life + internal/ratelimit.
 func TestDependencyRules(t *testing.T) {
 	const module = "github.com/djylb/holepunch"
 	allowed := map[string][]string{
 		"protocol":             {module + "/internal/wiretype", module + "/internal/netaddr"},
-		"internal/controlwire": {module + "/internal/wiretype", module + "/internal/life", module + "/internal/faultinject"},
+		"internal/controlwire": {module + "/internal/wiretype", module + "/internal/life", module + "/internal/faultinject", "github.com/djylb/timeshim"},
 		"internal/wiretype":    nil,
 		"internal/life":        {module + "/internal/trunc"},
 		"internal/trunc":       nil,

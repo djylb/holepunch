@@ -55,7 +55,7 @@ const maxTapEvents = 2048
 // type in either direction while it injects a fault at that protocol point
 // (and then deliver or drop it), write raw bytes between server frames
 // (malformed frames) and stop reading the client (back-pressure). The
-// coordinator owns it after Attach and closes it; Close closes the pipe end
+// coordinator owns it during Pair and closes it; Close closes the pipe end
 // and ends every hold.
 type tap struct {
 	pipe   *nattest.PipeConn
@@ -425,15 +425,11 @@ func (t *tap) SetWriteDeadline(d time.Time) error {
 	return t.pipe.SetWriteDeadline(d)
 }
 
-// ctlSpy is the client's end of a control link: it forwards everything to
-// the pipe and records what the library leaves behind, for the ownership
-// check: no read in flight and both deadlines cleared once Punch has
-// returned.
+// ctlSpy counts reads still in flight and closes on the stream transferred to Punch.
 type ctlSpy struct {
 	*nattest.PipeConn
 	inflight atomic.Int32
-	mu       sync.Mutex
-	rdl, wdl time.Time
+	closes   atomic.Int32
 }
 
 func (s *ctlSpy) Read(b []byte) (int, error) {
@@ -442,32 +438,13 @@ func (s *ctlSpy) Read(b []byte) (int, error) {
 	return s.PipeConn.Read(b)
 }
 
-func (s *ctlSpy) SetDeadline(t time.Time) error {
-	s.mu.Lock()
-	s.rdl, s.wdl = t, t
-	s.mu.Unlock()
-	return s.PipeConn.SetDeadline(t)
+func (s *ctlSpy) Close() error {
+	s.closes.Add(1)
+	return s.PipeConn.Close()
 }
 
-func (s *ctlSpy) SetReadDeadline(t time.Time) error {
-	s.mu.Lock()
-	s.rdl = t
-	s.mu.Unlock()
-	return s.PipeConn.SetReadDeadline(t)
-}
-
-func (s *ctlSpy) SetWriteDeadline(t time.Time) error {
-	s.mu.Lock()
-	s.wdl = t
-	s.mu.Unlock()
-	return s.PipeConn.SetWriteDeadline(t)
-}
-
-// returned reports whether the library gave the connection back clean.
-func (s *ctlSpy) returned() (inflight int, rdl, wdl time.Time) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return int(s.inflight.Load()), s.rdl, s.wdl
+func (s *ctlSpy) returned() (inflight, closes int) {
+	return int(s.inflight.Load()), int(s.closes.Load())
 }
 
 // TestTapRead checks the coordinator's side of a tap: a held client frame

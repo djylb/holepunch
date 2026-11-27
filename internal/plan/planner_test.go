@@ -150,7 +150,7 @@ func TestLaddersBudgetInvariant(t *testing.T) {
 	combos := []struct {
 		name      string
 		a, b      protocol.Traits
-		pairClass string
+		pairClass protocol.PairClass
 	}{
 		{"easy", openTraits(f), openTraits(f), PairEasy},
 		{"open_x_edm", openTraits(f), seqTraits(f), PairOpenEDM},

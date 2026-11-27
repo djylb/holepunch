@@ -6,14 +6,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/netip"
 	"testing"
 	"time"
 
+	"github.com/djylb/holepunch"
 	"github.com/djylb/holepunch/coord/internal/simclient"
+	"github.com/djylb/holepunch/holepunchtest"
 	"github.com/djylb/holepunch/internal/faultinject"
 	"github.com/djylb/holepunch/internal/life"
 	"github.com/djylb/holepunch/internal/testkit"
 	"github.com/djylb/holepunch/natprobe"
+	"github.com/djylb/holepunch/nattest"
 	"github.com/djylb/holepunch/protocol"
 )
 
@@ -29,13 +33,12 @@ func arm(t *testing.T, name string, a faultinject.Action, nth int) {
 // the caller and the role free.
 func TestFaultAttach(t *testing.T) {
 	r := newRig(t)
-	s := r.session(SessionOptions{})
+	s := r.session(sessionOptions{})
 	arm(t, fiAttach, faultinject.Error(nil), 1)
-	srv, cli := netPipe(t)
-	if err := s.Attach(protocol.RoleInitiator, srv, AttachOptions{Security: protocol.ControlSecurityDeclared}); !errors.Is(err, faultinject.ErrInjected) {
+	srv, _ := netPipe(t)
+	if err := s.bindSignal(protocol.RoleInitiator, holepunch.StreamSignal(srv)); !errors.Is(err, faultinject.ErrInjected) {
 		t.Fatalf("attach: %v", err)
 	}
-	_ = cli
 	r.attach(s, protocol.RoleInitiator)
 	s.Abort(protocol.ReasonCanceled, "")
 	r.wait(s)
@@ -47,10 +50,10 @@ func TestFaultAttach(t *testing.T) {
 // ends, so Close finds nothing stuck.
 func TestFaultAttachPanic(t *testing.T) {
 	r := newRig(t)
-	s := r.session(SessionOptions{})
+	s := r.session(sessionOptions{})
 	arm(t, fiAttach, faultinject.Panic(), 1)
-	srv, cli := netPipe(t)
-	err := s.Attach(protocol.RoleInitiator, srv, AttachOptions{Security: protocol.ControlSecurityDeclared})
+	srv, _ := netPipe(t)
+	err := s.bindSignal(protocol.RoleInitiator, holepunch.StreamSignal(srv))
 	var pe *life.PanicError
 	if !errors.As(err, &pe) || !errors.Is(err, faultinject.ErrInjected) {
 		t.Fatalf("attach: %v", err)
@@ -58,12 +61,7 @@ func TestFaultAttachPanic(t *testing.T) {
 	if n := faultinject.Fired(fiAttach); n != 1 {
 		t.Fatalf("fired %d times", n)
 	}
-	// The caller still owns the connection: it works both ways.
-	go func() { _, _ = cli.Write([]byte("x")) }()
-	if _, err := srv.Read(make([]byte, 1)); err != nil {
-		t.Fatalf("conn unusable: %v", err)
-	}
-	if snap := s.Snapshot(); snap.State != StateCreated || snap.Attached != [2]bool{} {
+	if snap := s.Snapshot(); snap.State != stateCreated || snap.Attached != [2]bool{} {
 		t.Fatalf("state changed: %+v", snap)
 	}
 	// The role is free again.
@@ -76,7 +74,7 @@ func TestFaultAttachPanic(t *testing.T) {
 	if err := r.c.Close(); err != nil {
 		t.Fatalf("close: %v", err)
 	}
-	if st := r.c.Stats(); st.Stuck != 0 || st.SessionsActive != 0 {
+	if st := r.c.Stats(); st.SessionsActive != 0 {
 		t.Fatalf("stats %+v", st)
 	}
 }
@@ -86,7 +84,7 @@ func TestFaultAttachPanic(t *testing.T) {
 func TestFaultHandlers(t *testing.T) {
 	t.Run("report error", func(t *testing.T) {
 		r := newRig(t)
-		p := r.pair(SessionOptions{})
+		p := r.pair(sessionOptions{})
 		arm(t, fiHandleReport, faultinject.Error(nil), 1)
 		p.report(0)
 		if res := r.wait(p.s); res.Reason != protocol.ReasonInternal {
@@ -95,14 +93,14 @@ func TestFaultHandlers(t *testing.T) {
 	})
 	t.Run("report panic", func(t *testing.T) {
 		r := newRig(t)
-		p := r.pair(SessionOptions{})
+		p := r.pair(sessionOptions{})
 		arm(t, fiHandleReport, faultinject.Panic(), 1)
 		p.report(0)
 		res := r.wait(p.s)
 		if res.Reason != protocol.ReasonInternal || res.Detail == "" {
 			t.Fatalf("result %+v", res)
 		}
-		if len(r.waitEvents(EvInternalError, 1)) == 0 {
+		if len(r.waitEvents(evInternalError, 1)) == 0 {
 			t.Fatal("no internal error event")
 		}
 	})
@@ -123,7 +121,7 @@ func TestFaultHandlers(t *testing.T) {
 // internal.
 func TestFaultTimer(t *testing.T) {
 	r := newRig(t)
-	p := r.pair(SessionOptions{})
+	p := r.pair(sessionOptions{})
 	arm(t, fiTimer, faultinject.Panic(), 1)
 	r.clk.Advance(defBindTimeout)
 	res := r.wait(p.s)
@@ -137,7 +135,7 @@ func TestFaultTimer(t *testing.T) {
 func TestFaultPlan(t *testing.T) {
 	t.Run("default planner", func(t *testing.T) {
 		r := newRig(t)
-		p := r.pair(SessionOptions{})
+		p := r.pair(sessionOptions{})
 		arm(t, fiPlan, faultinject.Panic(), 0)
 		p.report(0)
 		p.report(1)
@@ -147,7 +145,7 @@ func TestFaultPlan(t *testing.T) {
 	})
 	t.Run("round", func(t *testing.T) {
 		r := newRig(t)
-		p := r.pair(SessionOptions{})
+		p := r.pair(sessionOptions{})
 		p.punching()
 		arm(t, fiPlan, faultinject.Panic(), 1)
 		p.endRound(1, [2]simclient.Outcome{fired(5), fired(5)})
@@ -160,14 +158,14 @@ func TestFaultPlan(t *testing.T) {
 // TestFaultMemory: a memory fault disables the memory for the session.
 func TestFaultMemory(t *testing.T) {
 	r := newRig(t)
-	p := r.pair(SessionOptions{})
+	p := r.pair(sessionOptions{})
 	arm(t, fiMemory, faultinject.Panic(), 0)
 	p.punching()
 	p.confirm(0, 1)
 	p.confirm(1, 1)
 	p.succeed(0, 1)
 	p.succeed(1, 1)
-	if res := r.wait(p.s); res.Outcome != OutcomeSucceeded {
+	if res := r.wait(p.s); res.Outcome != outcomeSucceeded {
 		t.Fatalf("result %+v", res)
 	}
 }
@@ -189,7 +187,7 @@ func TestFaultFinishSteps(t *testing.T) {
 				reg := natprobe.NewRegistry(natprobe.RegistryConfig{})
 				r := newRig(t, withRegistry(reg))
 				parent := t.Context()
-				p := r.pair(SessionOptions{ClientKeys: [2]string{"a", "b"}, Parent: parent})
+				p := r.pair(sessionOptions{ClientKeys: [2]string{"a", "b"}, Parent: parent})
 				arm(t, step, act.a, 0)
 				p.s.Abort(protocol.ReasonCanceled, "")
 				res := r.wait(p.s)
@@ -212,8 +210,8 @@ func TestFaultFinishSteps(t *testing.T) {
 				if st := r.c.Stats(); st.Panics == 0 {
 					t.Fatal("the failed step was not counted")
 				}
-				evs := r.waitEvents(EvInternalError, 1)
-				if evs[0].Detail != step {
+				evs := r.waitEvents(evInternalError, 1)
+				if evs[0].Detail != protocol.Detail(step) {
 					t.Fatalf("internal error event %+v", evs[0])
 				}
 			})
@@ -226,7 +224,7 @@ func TestFaultFinishSteps(t *testing.T) {
 func TestFaultCallback(t *testing.T) {
 	r := newRig(t)
 	arm(t, fiCallback, faultinject.Error(nil), 0)
-	s := r.session(SessionOptions{})
+	s := r.session(sessionOptions{})
 	s.Abort(protocol.ReasonCanceled, "")
 	r.wait(s)
 	select {
@@ -240,7 +238,7 @@ func TestFaultCallback(t *testing.T) {
 // is complete.
 func TestFaultClose(t *testing.T) {
 	r := newRig(t)
-	s := r.session(SessionOptions{})
+	s := r.session(sessionOptions{})
 	arm(t, fiClose, faultinject.Error(nil), 1)
 	if err := r.c.Close(); !errors.Is(err, faultinject.ErrInjected) {
 		t.Fatalf("close: %v", err)
@@ -255,8 +253,8 @@ func TestFaultClose(t *testing.T) {
 // *life.PanicError.
 func TestFaultClosePanic(t *testing.T) {
 	r := newRig(t)
-	idle := r.session(SessionOptions{})
-	p := r.pair(SessionOptions{})
+	idle := r.session(sessionOptions{})
+	p := r.pair(sessionOptions{})
 	arm(t, fiClose, faultinject.Panic(), 1)
 	const callers = 10
 	errs := make(chan error, callers)
@@ -287,18 +285,18 @@ func TestFaultClosePanic(t *testing.T) {
 	if n := faultinject.Fired(fiClose); n != 1 {
 		t.Fatalf("fired %d times", n)
 	}
-	for _, s := range []*Session{idle, p.s} {
+	for _, s := range []*session{idle, p.s} {
 		if res := r.wait(s); res.Reason != protocol.ReasonServerShutdown {
 			t.Fatalf("result %+v", res)
 		}
 	}
-	if st := r.c.Stats(); st.Panics != 1 || st.Stuck != 0 || r.c.Len() != 0 {
+	if st := r.c.Stats(); st.Panics != 1 || r.c.Len() != 0 {
 		t.Fatalf("stats %+v, len %d", st, r.c.Len())
 	}
 	if st := r.c.root.Stats(); st.Running != 0 || st.Leaked != 0 {
 		t.Fatalf("root group %+v", st)
 	}
-	if evs := r.eventsOf(EvInternalError); len(evs) != 1 || evs[0].Detail != fiClose {
+	if evs := r.eventsOf(evInternalError); len(evs) != 1 || evs[0].Detail != fiClose {
 		t.Fatalf("internal error events %+v", evs)
 	}
 	done := make(chan error, 1)
@@ -320,5 +318,27 @@ func expectClosePanic(t *testing.T, err error) {
 	pe, ok := errors.AsType[*life.PanicError](err)
 	if !ok || pe.Where() != fiClose || !errors.Is(err, faultinject.ErrInjected) {
 		t.Fatalf("close: %v (%T), want the injected panic as a *life.PanicError", err, err)
+	}
+}
+
+func TestPairSecondLinkRollsBack(t *testing.T) {
+	n := nattest.NewNetwork()
+	t.Cleanup(func() { _ = n.Close() })
+	server := n.PublicHost(netip.IPv4Unspecified())
+	h := testHost(t, HostConfig{Env: holepunch.Env{Net: server}, Policy: holepunchtest.AllowAll(), Groups: []natprobe.ObserverGroup{{Bind: server.Addrs()[0]}}})
+	peers, _ := peerSignals(t, [2]holepunch.PeerID{{1}, {2}})
+	arm(t, fiAttach, faultinject.Error(nil), 2)
+	result, err := h.Pair(ctx(t), peers[0], peers[1], PairOptions{})
+	if !errors.Is(err, faultinject.ErrInjected) || result.Rounds != 0 || result.Reported != [2]bool{} {
+		t.Fatalf("second link failure: %+v, %v", result, err)
+	}
+	for _, p := range peers {
+		s := p.Signal.(*recordedSignal)
+		if writes, closes := s.writes.Load(), s.closes.Load(); writes != 0 || closes != 1 {
+			t.Fatalf("signal writes=%d closes=%d", writes, closes)
+		}
+	}
+	if st := h.engine.Stats(); st.SessionsActive != 0 || st.ActiveByKey != 0 || h.observer.reg.Len() != 0 {
+		t.Fatalf("sessions %d active keys %d routes %d", st.SessionsActive, st.ActiveByKey, h.observer.reg.Len())
 	}
 }

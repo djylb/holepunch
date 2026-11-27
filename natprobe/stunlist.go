@@ -5,7 +5,6 @@ import (
 	"log/slog"
 	"net/netip"
 	"slices"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -38,10 +37,15 @@ type STUNListConfig struct {
 // keeps the previous ones. The methods are safe for concurrent use, and a
 // nil *STUNList holds no address.
 type STUNList struct {
-	cfg STUNListConfig
-	r   refresher
-	mu  sync.Mutex // serializes Refresh: a slow resolution never replaces a later one
-	cur atomic.Pointer[[]netip.AddrPort]
+	cfg      STUNListConfig
+	r        refresher
+	sequence atomic.Uint64
+	cur      atomic.Pointer[stunResolution]
+}
+
+type stunResolution struct {
+	addrs    []netip.AddrPort
+	sequence uint64
 }
 
 // NewSTUNList returns a list of cfg's servers that has not resolved them
@@ -58,7 +62,7 @@ func (l *STUNList) Addrs() []netip.AddrPort {
 		return nil
 	}
 	if p := l.cur.Load(); p != nil {
-		return slices.Clone(*p)
+		return slices.Clone(p.addrs)
 	}
 	return nil
 }
@@ -70,14 +74,18 @@ func (l *STUNList) Refresh(ctx context.Context) error {
 	if l == nil {
 		return nil
 	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	addrs, err := ResolveSTUN(ctx, l.cfg.Lookup, l.cfg.Servers)
+	sequence := l.sequence.Add(1)
+	addrs, err := resolveSTUN(ctx, l.r.clk, l.cfg.Lookup, l.cfg.Servers)
 	if err != nil {
 		l.r.record(slog.LevelWarn, "natprobe: STUN servers left out", "err", err)
 	}
 	if len(addrs) > 0 {
-		l.cur.Store(&addrs)
+		next := &stunResolution{addrs: addrs, sequence: sequence}
+		for prev := l.cur.Load(); prev == nil || prev.sequence < sequence; prev = l.cur.Load() {
+			if l.cur.CompareAndSwap(prev, next) {
+				break
+			}
+		}
 	}
 	l.r.done.Store(true)
 	l.r.record(slog.LevelInfo, "natprobe: STUN servers resolved", "addrs", l.Addrs())

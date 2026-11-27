@@ -40,7 +40,7 @@ func gateRigWithOptions(t *testing.T, b protocol.Budget, side protocol.FamilySid
 	t.Helper()
 	fc := fakeClock(t)
 	n, h := simHost(t)
-	opts.Clock, opts.Network = fc, h
+	opts.Env.Clock, opts.Env.Net = fc, h
 	rt := testRuntimeWithOptions(t, opts)
 	s := openPrimary(t, rt)
 	rt.sender.setBudget(b)

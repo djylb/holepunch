@@ -74,6 +74,19 @@ func (v linkView) plans() []protocol.RoundPlan {
 	return out
 }
 
+// granted counts the packet grants sent for rounds that actually started.
+func (v linkView) granted(through int) int {
+	var packets int
+	for _, p := range v.plans() {
+		if int(p.Round) <= through && v.goOf(p.Round) != nil {
+			for _, side := range p.Sides {
+				packets += int(side.MaxPackets)
+			}
+		}
+	}
+	return packets
+}
+
 // roundResult returns the side's round_result of round k, or nil.
 func (v linkView) roundResult(k uint8) *protocol.RoundResult {
 	for _, r := range v.rounds {

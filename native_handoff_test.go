@@ -176,9 +176,8 @@ func nativeEarlyReport(t *testing.T, warm bool) {
 		paths = 2
 	}
 	out := runClient(ctx, a, Options{
-		MaxPaths:        paths,
-		Network:         nativeLoopbackNetwork{Network: SystemNetwork(), v4: v4, v6: v6},
-		ControlSecurity: protocol.ControlSecurityInsecureForTesting,
+		Sockets: SocketOptions{MaxPaths: paths},
+		Env:     Env{Net: nativeLoopbackNetwork{Network: SystemNetwork(), v4: v4, v6: v6}},
 	})
 	defer func() {
 		cancel()

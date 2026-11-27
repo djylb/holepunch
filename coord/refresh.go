@@ -73,7 +73,7 @@ const (
 // under NoAssistRelay) and the mechanism itself (not under NoRefresh).
 // It sends the requests, keeps d and its inputs for planning the
 // round again, and reports whether the round now waits.
-func (s *Session) beginRefreshLocked(t planTicket, d decision, cin plan.ClassifyInput, in plan.RoundInput, now time.Duration) bool {
+func (s *session) beginRefreshLocked(t planTicket, d decision, cin plan.ClassifyInput, in plan.RoundInput, now time.Duration) bool {
 	st := &s.st
 	a := align([2]*rttEstimator{&st.rtt[0], &st.rtt[1]}, s.ablate.NoRTTAlign)
 	wait := min(refreshGap+max(a.rtt[0], a.rtt[1], s.udpRTTLocked(0), s.udpRTTLocked(1))+refreshSlack, maxRefreshWait)
@@ -118,7 +118,7 @@ func (s *Session) beginRefreshLocked(t planTicket, d decision, cin plan.Classify
 
 // refreshEventLocked takes a refresh probe natprobe saw: the second byte of
 // its SANDWICH TLV says which of the two it is.
-func (s *Session) refreshEventLocked(ev nat.SandwichEvent, now time.Duration) {
+func (s *session) refreshEventLocked(ev nat.SandwichEvent, now time.Duration) {
 	rf := &s.st.refresh
 	r, ok := roleIndex(ev.Role)
 	fi := protocol.FamilyOf(ev.Observed.Addr()).Index()
@@ -135,7 +135,7 @@ func (s *Session) refreshEventLocked(ev nat.SandwichEvent, now time.Duration) {
 // UDP round trips passed since it came; a family without a probe holds the
 // wait until the cap. Otherwise it moves the end of the wait to the latest
 // of those bounds, never past the cap.
-func (s *Session) refreshWaitLocked(now time.Duration) {
+func (s *session) refreshWaitLocked(now time.Duration) {
 	rf := &s.st.refresh
 	var end time.Duration
 	for r := range rf.want {
@@ -161,7 +161,7 @@ func (s *Session) refreshWaitLocked(now time.Duration) {
 // udpRTTLocked is side r's UDP round trip as the probe phase measured it
 // (PairFacts.ProbeRTTMs, the fastest probe of its report), or its control
 // link's when the report had none.
-func (s *Session) udpRTTLocked(r int) time.Duration {
+func (s *session) udpRTTLocked(r int) time.Duration {
 	if ms := s.st.adm.pair.ProbeRTTMs[roleOf(r)]; ms > 0 {
 		return time.Duration(ms) * time.Millisecond
 	}
@@ -171,7 +171,7 @@ func (s *Session) udpRTTLocked(r int) time.Duration {
 
 // refreshDoneLocked ends the wait — every probe came, or the time ran out —
 // and has the session goroutine plan the round again.
-func (s *Session) refreshDoneLocked(now time.Duration) {
+func (s *session) refreshDoneLocked(now time.Duration) {
 	st := &s.st
 	st.refresh.pending, st.refresh.ready = false, true
 	st.work.refreshed = true
@@ -182,7 +182,7 @@ func (s *Session) refreshDoneLocked(now time.Duration) {
 // refreshInputLocked turns the probes that came into the planner's input:
 // a family of a side counts with one probe or both, but not with
 // two on different IPs, which say nothing about one allocator.
-func (s *Session) refreshInputLocked() [2][]plan.AnchorRefresh {
+func (s *session) refreshInputLocked() [2][]plan.AnchorRefresh {
 	rf := &s.st.refresh
 	var out [2][]plan.AnchorRefresh
 	for r := range rf.got {
@@ -206,7 +206,7 @@ func (s *Session) refreshInputLocked() [2][]plan.AnchorRefresh {
 // or keeps the plan it had, when nothing came — and goes on: round 1 takes
 // the re-aimed windows into the go its readies wait for, a later round
 // starts. The refresh stays ready until then, which holds round 1's go.
-func (s *Session) afterRefresh() {
+func (s *session) afterRefresh() {
 	offLock(s, func(now time.Duration) (planTicket, roundJob, bool) {
 		st := &s.st
 		rf := &st.refresh
@@ -236,7 +236,7 @@ func (s *Session) afterRefresh() {
 // having bound their sockets for the summaries' plans; then, when both
 // readies are in, the go leaves. A failed or stopping plan leaves the
 // summaries' plans as they are: the round was granted with them.
-func (s *Session) reanchorRound1Locked(d decision, found bool, nowT time.Time) effects {
+func (s *session) reanchorRound1Locked(d decision, found bool, nowT time.Time) effects {
 	st := &s.st
 	var fx effects
 	now := s.since(nowT)

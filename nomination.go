@@ -315,7 +315,7 @@ func (rt *runtime) sendHandshake(ctx context.Context, a candidate.Action, ann *a
 // starts.
 func (rt *runtime) startPunching() {
 	cfg := candidate.Config{Role: rt.role, HandoverTimeout: time.Duration(rt.timeouts.HandoverTimeoutMs) * time.Millisecond,
-		MaxPaths: rt.opts.MaxPaths}
+		MaxPaths: rt.opts.Sockets.MaxPaths}
 	rt.pg.Go("nominate", func(ctx context.Context) { rt.nom.run(ctx, cfg) })
 	rt.punch.activate()
 }

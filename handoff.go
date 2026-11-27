@@ -104,7 +104,7 @@ func (rt *runtime) disown(ho *handoff) *failure {
 		hs.owned = true
 		if sc, ok := hs.sock.conn.(*sharedConn); ok && !sc.claim(ho.remotesOn(hs)) {
 			if i == 0 {
-				return fail(protocol.ReasonLocalPortBindFailed, "local_port_path", ErrLocalPortUnavailable)
+				return fail(protocol.ReasonLocalPortBindFailed, "local_port_path", ErrLocalPathInUse)
 			}
 			rt.lose(hs)
 			continue
@@ -184,7 +184,7 @@ func (ho *handoff) restore(rt *runtime, f **failure) {
 		var failureHere *failure
 		rt.step("finish.restore", func() {
 			if err := s.restore(); err != nil {
-				failureHere = fail(protocol.ReasonInternal, "restore_"+string(s.fam), err)
+				failureHere = fail(protocol.ReasonInternal, "restore_"+protocol.Detail(s.fam), err)
 			}
 		}, &failureHere)
 		if failureHere != nil {

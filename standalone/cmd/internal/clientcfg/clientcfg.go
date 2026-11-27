@@ -48,9 +48,22 @@ func (f *Flags) Register(fs *flag.FlagSet) {
 	fs.BoolVar(&f.Debug, "debug", false, "log debug events")
 }
 
-// Config builds the client configuration. cleanup releases the port mapper,
+// Transport holds the local data-plane configuration shared by the UDP
+// diagnostic and the QUIC forwarding command.
+type Transport struct {
+	Env             holepunch.Env
+	Sockets         holepunch.SocketOptions
+	InteractiveOnly bool
+}
+
+type settings struct {
+	client.Config
+	Transport
+}
+
+// config builds the client configuration. cleanup releases the port mapper,
 // if one was created; it is never nil.
-func (f *Flags) Config(log *slog.Logger) (cfg client.Config, cleanup func(), err error) {
+func (f *Flags) config(log *slog.Logger) (cfg settings, cleanup func(), err error) {
 	cleanup = func() {}
 	if f.Server == "" {
 		return cfg, cleanup, errors.New("-server is required")
@@ -59,21 +72,22 @@ func (f *Flags) Config(log *slog.Logger) (cfg client.Config, cleanup func(), err
 	if err != nil {
 		return cfg, cleanup, err
 	}
-	cfg = client.Config{Server: f.Server, TLS: tc, AuthToken: f.Token, Logger: log}
+	cfg.Config = client.Config{Server: f.Server, TLS: tc, AuthToken: f.Token, Logger: log}
 	if f.LocalIP != "" {
 		ip, err := netip.ParseAddr(f.LocalIP)
 		if err != nil {
 			return cfg, cleanup, fmt.Errorf("-local-ip: %w", err)
 		}
-		cfg.Session.LocalAddr = ip
+		cfg.Sockets.LocalAddrs = []netip.Addr{ip}
 	}
-	cfg.Session.ThirdPartySTUN = f.ThirdPartySTUN
-	cfg.Session.AcceptBackground = f.AcceptBackground
-	cfg.Session.LocalInterface = f.LocalIface
-	cfg.Session.ExcludeOverlay = f.NoOverlay
+	cfg.Sockets.ThirdPartySTUN = f.ThirdPartySTUN
+	cfg.InteractiveOnly = !f.AcceptBackground
+	cfg.Env.Logger = log
+	cfg.Sockets.LocalInterface = f.LocalIface
+	cfg.Sockets.ExcludeOverlay = f.NoOverlay
 	if f.PortMap {
 		m := portmapper.New(portmapper.Config{Network: holepunch.SystemNetwork()})
-		cfg.Session.PortMapper = m
+		cfg.Sockets.PortMapper = m
 		cleanup = func() { _ = m.Close() }
 	}
 	return cfg, cleanup, nil
@@ -83,6 +97,7 @@ func (f *Flags) Config(log *slog.Logger) (cfg client.Config, cleanup func(), err
 // releases both.
 type Client struct {
 	*client.Client
+	Transport
 	cleanup func()
 }
 
@@ -95,16 +110,16 @@ func (c *Client) Close() error {
 
 // NewClient builds the client from the flags (Config, then client.New).
 func (f *Flags) NewClient(log *slog.Logger) (*Client, error) {
-	cfg, cleanup, err := f.Config(log)
+	cfg, cleanup, err := f.config(log)
 	if err != nil {
 		return nil, err
 	}
-	c, err := client.New(cfg)
+	c, err := client.New(cfg.Config)
 	if err != nil {
 		cleanup()
 		return nil, err
 	}
-	return &Client{Client: c, cleanup: cleanup}, nil
+	return &Client{Client: c, Transport: cfg.Transport, cleanup: cleanup}, nil
 }
 
 // clientTLS authenticates the server by pin, by CA file, or by the system

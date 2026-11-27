@@ -5,7 +5,6 @@ import (
 	"net/netip"
 	"strconv"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/djylb/holepunch/internal/faultinject"
@@ -50,9 +49,9 @@ const fiProgressDeliver = "progress.deliver"
 
 // progressEvent is one progress report before it becomes a protocol.Progress.
 type progressEvent struct {
-	stage    string
+	stage    protocol.EventName
 	status   protocol.ProgressStatus
-	detail   string
+	detail   protocol.Detail
 	round    uint8
 	family   protocol.Family
 	remote   netip.AddrPort // candidate_remote, local copy only
@@ -90,12 +89,9 @@ func (rt *runtime) progress(ev progressEvent) {
 	if !rt.startAt.IsZero() {
 		p.AtMs = uint32(max(now.Sub(rt.startAt), 0) / time.Millisecond)
 	}
-	if rt.insecure {
-		p.Meta = map[string]string{"insecure": "1"}
-	}
 	if accepted && wireOK {
 		if fr, err := msgframe.Encode(p); err == nil {
-			_ = rt.ctl.conn.SendCoalesced(fr, ev.stage)
+			_ = rt.ctl.conn.SendCoalesced(fr, string(ev.stage))
 		}
 	} else if accepted {
 		rt.cnt.progressDropped.Add(1)
@@ -106,9 +102,6 @@ func (rt *runtime) progress(ev progressEvent) {
 	}
 	local := p
 	local.Meta = map[string]string{"session_phase": string(rt.phases.current())}
-	if rt.insecure {
-		local.Meta["insecure"] = "1"
-	}
 	if ev.family != "" {
 		local.Meta["family"] = string(ev.family)
 	}
@@ -126,14 +119,10 @@ func (rt *runtime) progress(ev progressEvent) {
 // full. A panicking callback is recovered and counted; the session goes on.
 // When the session ends, delivery continues for at most 100 ms and the rest
 // is dropped, so the callback is never called after Punch returns.
-// A callback that blocks past the join bound of the cleanup leaves the
-// goroutine running when Punch returns; the sink is closed by then,
-// and that goroutine calls the callback no more.
 type progressSink struct {
-	rt     *runtime
-	fn     func(protocol.Progress)
-	wake   chan struct{}
-	closed atomic.Bool // set by finish once the session group is closed
+	rt   *runtime
+	fn   func(protocol.Progress)
+	wake chan struct{}
 
 	mu sync.Mutex
 	q  []protocol.Progress
@@ -194,8 +183,8 @@ func (s *progressSink) run(ctx context.Context) {
 // drain delivers what is queued for at most progressDrainLimit and drops
 // the rest.
 func (s *progressSink) drain() {
-	deadline := time.Now().Add(progressDrainLimit)
-	for time.Now().Before(deadline) {
+	deadline := s.rt.clk.Now().Add(progressDrainLimit)
+	for s.rt.clk.Now().Before(deadline) {
 		p, ok := s.pop()
 		if !ok {
 			return
@@ -209,10 +198,6 @@ func (s *progressSink) drain() {
 }
 
 func (s *progressSink) deliver(p protocol.Progress) {
-	if s.closed.Load() {
-		s.rt.cnt.progressDropped.Add(1)
-		return
-	}
 	pe := life.Safe("onprogress", func() {
 		if err := faultinject.Point(fiProgressDeliver); err != nil {
 			panic(err)

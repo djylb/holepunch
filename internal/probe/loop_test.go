@@ -275,7 +275,7 @@ func TestRunPanicCarried(t *testing.T) {
 		}}
 		s.p = New(s.spec, s.socks[0], nil, nil)
 		r := s.p.Run(context.Background())
-		if r.Failure != protocol.ReasonInternal || r.Detail != "panic:probe/udp4" || r.Panic == nil || "panic:"+r.Panic.Where() != r.Detail {
+		if r.Failure != protocol.ReasonInternal || r.Detail != "panic:probe/udp4" || r.Panic == nil || protocol.Detail("panic:"+r.Panic.Where()) != r.Detail {
 			t.Fatalf("result %+v", r)
 		}
 		if r.Table == nil || r.Traits.Family != protocol.FamilyUDP4 || !strings.Contains(r.Panic.Error(), "timer") {

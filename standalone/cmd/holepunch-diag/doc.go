@@ -12,8 +12,8 @@
 // the time spent in each phase and the keepalive advice. probe then sends
 // -count datagrams over the path and prints each round-trip time; echo
 // returns every datagram from the punched peer until the path has been idle
-// for 30 s. The datagrams go through the residual filter of a non-QUIC upper
-// layer (client.Session.PacketConn). Both take the client flags of holepunch
+// for 30 s. The datagrams go through the punched session's residual
+// UDP filter (Session.FilterResidual). Both take the client flags of holepunch
 // (-auth-token, -ca, -server-name, -local-ip, -local-interface, -portmap,
 // -debug).
 package main

@@ -35,8 +35,8 @@ func TestHandoverZeroTouch(t *testing.T) {
 	ps := &pairScript{w: w, timeouts: testTimeouts()}
 	var tracks [2]*leak.TrackingNetwork
 	pr := runPair(t, w, [2]*nattest.NATConfig{prc(), prc()}, ps, func(i int, o *Options) {
-		tracks[i] = leak.NewTrackingNetwork(o.Network)
-		o.Network = tracks[i]
+		tracks[i] = leak.NewTrackingNetwork(o.Env.Net)
+		o.Env.Net = tracks[i]
 	})
 	defer pr.closeAll()
 	wantSuccess(t, pr)
@@ -147,7 +147,7 @@ func TestProgressCallback(t *testing.T) {
 	w := newWorld(t)
 	ps := &pairScript{w: w, timeouts: testTimeouts()}
 	var mu sync.Mutex
-	var stages []string
+	var stages []protocol.EventName
 	var after atomic.Bool
 	var returned atomic.Bool
 	pr := runPair(t, w, [2]*nattest.NATConfig{prc(), prc()}, ps, func(i int, o *Options) {
@@ -161,7 +161,7 @@ func TestProgressCallback(t *testing.T) {
 			mu.Lock()
 			stages = append(stages, p.Stage)
 			mu.Unlock()
-			if p.Meta["insecure"] != "1" || p.Meta["session_phase"] == "" {
+			if p.Meta["session_phase"] == "" {
 				panic("meta missing")
 			}
 			if p.Stage == stageFire {
@@ -178,7 +178,7 @@ func TestProgressCallback(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	want := []string{stageProbeStarted, stageProbeDone, stageSummaryReceived, stageReadySent, stageGoReceived, stageFire, stageConfirmed, stageHandoverDone}
+	want := []protocol.EventName{stageProbeStarted, stageProbeDone, stageSummaryReceived, stageReadySent, stageGoReceived, stageFire, stageConfirmed, stageHandoverDone}
 	for _, s := range want {
 		found := false
 		for _, g := range stages {
@@ -191,9 +191,6 @@ func TestProgressCallback(t *testing.T) {
 	d := pr.res[0].sess.Diagnostics()
 	if d.Counters.CallbackPanics == 0 {
 		t.Fatal("callback panic not counted")
-	}
-	if d.Warn[0] != protocol.WarnInsecureControlForTesting {
-		t.Fatalf("warn %v", d.Warn)
 	}
 }
 
@@ -232,7 +229,7 @@ func TestPortMapping(t *testing.T) {
 		if i == 1 {
 			maps[i].delay = 120 * time.Millisecond // finishes after probe_report
 		}
-		o.PortMapper = maps[i]
+		o.Sockets.PortMapper = maps[i]
 	})
 	defer pr.closeAll()
 	wantSuccess(t, pr)
@@ -330,7 +327,7 @@ func TestLowTTLDegrades(t *testing.T) {
 	}}
 	pr := runPair(t, w, [2]*nattest.NATConfig{prc(), prc()}, ps, func(i int, o *Options) {
 		if i == 1 {
-			o.Network = refuseTTL{o.Network.(*nattest.Host)}
+			o.Env.Net = refuseTTL{o.Env.Net.(*nattest.Host)}
 		}
 	})
 	defer pr.closeAll()

@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/djylb/holepunch/internal/candidate"
-	"github.com/djylb/holepunch/internal/controlwire"
 	"github.com/djylb/holepunch/internal/faultinject"
 	"github.com/djylb/holepunch/internal/life"
 	"github.com/djylb/holepunch/internal/trunc"
@@ -17,7 +16,6 @@ import (
 // Cleanup bounds.
 const (
 	resultFlush = 200 * time.Millisecond
-	joinBound   = life.JoinTimeout
 )
 
 // Fault-injection points of the cleanup.
@@ -51,16 +49,23 @@ var errFinishing = errors.New("holepunch: session finishing")
 // of handing them out: nothing else would ever close them. An extra path's
 // socket that fails step 1 or 3 is closed and that path dropped; the session
 // goes on with the others.
-func (rt *runtime) finish(win *candidate.Action, cause error) (*Session, error) {
+func (rt *runtime) finish(win *candidate.Action, cause error) (session *Session, err error) {
 	if rt.probes != nil {
-		_ = rt.probes.Close(joinBound)
+		_ = rt.probes.Close(-1)
 	}
 	var f *failure
 	var ho *handoff
+	// A callback may panic even after the group relinquished the sockets.
+	// Until the return commits the handover, each disowned socket is ours.
+	defer func() {
+		if session == nil && ho != nil {
+			rt.closeAll(ho)
+		}
+	}()
 	failPhase := rt.phases.current()
 	switch {
 	case win != nil && rt.callerCtx.Err() != nil:
-		f = fail(protocol.ReasonCanceled, "", rt.callerCtx.Err())
+		f = fail(protocol.ReasonCanceled, "", life.Cause(rt.callerCtx))
 	case win != nil:
 		if ho = rt.handoffOf(win); ho == nil {
 			f = fail(protocol.ReasonInternal, "winner_missing", nil)
@@ -94,7 +99,7 @@ func (rt *runtime) finish(win *candidate.Action, cause error) (*Session, error) 
 		f = rt.joinReads(ho)
 	}
 	if rt.pg != nil {
-		rt.step("finish.joinpunch", func() { _ = rt.pg.Close(joinBound) }, &f)
+		rt.step("finish.joinpunch", func() { _ = rt.pg.Close(-1) }, &f)
 	}
 	if f != nil && ho != nil {
 		rt.closeAll(ho)
@@ -106,33 +111,24 @@ func (rt *runtime) finish(win *candidate.Action, cause error) (*Session, error) 
 	now := rt.clk.Now()
 	switch {
 	case f != nil:
-		rt.phases.advance(protocol.PhaseFailed, string(f.reason), now)
+		rt.phases.advance(protocol.PhaseFailed, protocol.EventName(f.reason), now)
 	case win != nil: // no failure means a winner: classify never returns nil
 		rt.primaryPath, rt.extraPaths = rt.confirmedPaths(win, ho)
 		rt.timing.handover = now.Sub(rt.punch.confirmTime())
 		rt.phases.advance(protocol.PhaseDone, stageHandoverDone, now)
-		rt.progress(progressEvent{stage: stageHandoverDone, status: protocol.StatusOK, detail: string(win.ConfirmedBy), family: win.Family, remote: win.Remote})
+		rt.progress(progressEvent{stage: stageHandoverDone, status: protocol.StatusOK, detail: protocol.Detail(win.ConfirmedBy), family: win.Family, remote: win.Remote})
 	}
 	rt.timing.total = now.Sub(rt.attachAt)
 	// 5
 	if rt.started {
 		rt.step("finish.result", func() { rt.writeResult(f, failPhase) }, &f)
-		rt.step("finish.release", func() {
-			if err := rt.ctl.conn.Release(); errors.Is(err, controlwire.ErrUnreturnable) {
-				rt.addWarn(protocol.WarnControlUnreturnable)
-			}
-		}, &f)
-	} else {
-		rt.step("finish.release", func() { _ = rt.ctl.conn.Release() }, &f)
 	}
-	if f != nil && ho != nil { // steps 4 and 5 can still fail
+	rt.step("finish.control", func() { _ = rt.ctl.conn.Close() }, &f)
+	if f != nil && ho != nil { // wake disowned sockets before joining their workers
 		rt.closeAll(ho)
 	}
 	// 6
-	_ = rt.g.Close(joinBound)
-	if rt.sink != nil {
-		rt.sink.closed.Store(true) // a delivery the join gave up on calls OnProgress no more
-	}
+	_ = rt.g.Close(-1)
 	if rt.deadline != nil {
 		rt.deadline.Stop()
 	}
@@ -191,7 +187,7 @@ func (rt *runtime) step(name string, fn func(), f **failure) {
 	if pe := life.Safe(name, fn); pe != nil {
 		rt.cnt.callbackPanics.Add(1)
 		if *f == nil {
-			*f = fail(protocol.ReasonInternal, "panic:"+name, pe)
+			*f = fail(protocol.ReasonInternal, protocol.Detail("panic:"+name), pe)
 		}
 	}
 }

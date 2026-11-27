@@ -13,7 +13,7 @@ import (
 )
 
 func withRegistry(reg *natprobe.Registry) rigOpt {
-	return func(c *Config) {
+	return func(c *engineConfig) {
 		c.Registry = reg
 		c.NoObserver = false
 	}
@@ -33,7 +33,7 @@ func TestDeadlines(t *testing.T) {
 		reports []int
 		advance time.Duration
 		code    protocol.Reason
-		detail  string
+		detail  protocol.Detail
 		failed  protocol.Role
 		aborts  map[int]abortWant
 	}{
@@ -51,7 +51,7 @@ func TestDeadlines(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			reg := natprobe.NewRegistry(natprobe.RegistryConfig{})
 			r := newRig(t, withRegistry(reg))
-			s := r.session(SessionOptions{})
+			s := r.session(sessionOptions{})
 			if reg.Len() != 1 {
 				t.Fatalf("registry %d", reg.Len())
 			}
@@ -65,7 +65,7 @@ func TestDeadlines(t *testing.T) {
 				testkit.WaitFor(t, "report", func() bool { return s.Snapshot().Reported[i] })
 			}
 			r.clk.Advance(c.advance - time.Millisecond)
-			if snap := s.Snapshot(); snap.State == StateClosed {
+			if snap := s.Snapshot(); snap.State == stateClosed {
 				t.Fatalf("closed early: %+v", snap)
 			}
 			r.clk.Advance(time.Millisecond)
@@ -102,7 +102,7 @@ func TestSummarizedDeadline(t *testing.T) {
 		t.Fatalf("abort %+v", a)
 	}
 	res := r.wait(p.s)
-	if res.Reason != protocol.ReasonNotSynchronized || res.FailedRole != protocol.RoleResponder || res.Outcome != OutcomeFailed {
+	if res.Reason != protocol.ReasonNotSynchronized || res.FailedRole != protocol.RoleResponder || res.Outcome != outcomeFailed {
 		t.Fatalf("result %+v", res)
 	}
 }
@@ -111,7 +111,7 @@ func TestSummarizedDeadline(t *testing.T) {
 // deadline (no_report) and the next round's go carries its plan.
 func TestRoundDeadline(t *testing.T) {
 	r := newRig(t)
-	p := r.pair(SessionOptions{})
+	p := r.pair(sessionOptions{})
 	gos := p.punching()
 	next, ok := r.clk.Next()
 	if !ok {
@@ -140,7 +140,7 @@ func TestRoundDeadline(t *testing.T) {
 func TestPunchDeadline(t *testing.T) {
 	r := newRig(t)
 	to := protocol.Timeouts{HandshakeTimeoutMs: 2000}
-	p := r.pair(SessionOptions{Timeouts: &to})
+	p := r.pair(sessionOptions{Timeouts: &to})
 	p.punching()
 	for range 8 {
 		next, ok := r.clk.Next()
@@ -148,7 +148,7 @@ func TestPunchDeadline(t *testing.T) {
 			break
 		}
 		r.clk.AdvanceTo(next)
-		if snap := p.s.Snapshot(); snap.State == StateClosed {
+		if snap := p.s.Snapshot(); snap.State == stateClosed {
 			break
 		}
 		testkit.WaitFor(t, "round planned", func() bool {
@@ -158,7 +158,7 @@ func TestPunchDeadline(t *testing.T) {
 		})
 	}
 	res := r.wait(p.s)
-	if res.Reason != protocol.ReasonNotSynchronized || res.Outcome != OutcomeFailed {
+	if res.Reason != protocol.ReasonNotSynchronized || res.Outcome != outcomeFailed {
 		t.Fatalf("result %+v", res)
 	}
 	if got := r.clk.Now().Sub(res.Timing.FirstGo); got > 3*time.Second {
@@ -170,18 +170,19 @@ func TestPunchDeadline(t *testing.T) {
 // deadline ended.
 func TestSessionExpired(t *testing.T) {
 	r := newRig(t)
-	p := r.pair(SessionOptions{})
+	p := r.pair(sessionOptions{})
 	p.summaries()
 	now := r.clk.Now()
 	p.s.mu.Lock()
 	p.s.st.expireAt = p.s.since(now) + time.Second
 	p.s.rearmLocked(p.s.since(now))
 	p.s.mu.Unlock()
+	p.s.flushTimer()
 	r.clk.Advance(time.Second)
 	if a := expectAbort(t, p.cl[0]); a.Reason != protocol.ReasonSessionExpired {
 		t.Fatalf("abort %+v", a)
 	}
-	if res := r.wait(p.s); res.Reason != protocol.ReasonSessionExpired || res.Outcome != OutcomeAborted {
+	if res := r.wait(p.s); res.Reason != protocol.ReasonSessionExpired || res.Outcome != outcomeAborted {
 		t.Fatalf("result %+v", res)
 	}
 }
@@ -207,8 +208,8 @@ func (b *blockPlanner) Round(_ plan.RoundInput) plan.RoundDecision { return plan
 // quotas; Done waits for the planner to return.
 func TestPlannerBlockedDoesNotLeakResources(t *testing.T) {
 	bp := &blockPlanner{release: make(chan struct{}), entered: make(chan struct{})}
-	r := newRig(t, func(c *Config) { c.Planner = bp })
-	p := r.pair(SessionOptions{ClientKeys: [2]string{"a", "b"}})
+	r := newRig(t, func(c *engineConfig) { c.Planner = bp })
+	p := r.pair(sessionOptions{ClientKeys: [2]string{"a", "b"}})
 	p.report(0)
 	p.report(1)
 	<-bp.entered

@@ -207,10 +207,10 @@ func dedup(in []netip.AddrPort) []netip.AddrPort {
 // packets.
 func checkUnverifiedV6(cr *cellRun) error {
 	var errs []error
-	if !slices.Contains(cr.r.res.Warn, protocol.WarnUnverifiedTargets) {
-		errs = append(errs, fmt.Errorf("coordinator warn %v lacks %s", cr.r.res.Warn, protocol.WarnUnverifiedTargets))
-	}
 	for i := range 2 {
+		if warn := cr.r.out[i].diag.Warn; !slices.Contains(warn, protocol.WarnUnverifiedTargets) {
+			errs = append(errs, fmt.Errorf("%s: diagnostics %v lack %s", roles[i], warn, protocol.WarnUnverifiedTargets))
+		}
 		p, err := cr.summaryPair(i)
 		if err != nil {
 			errs = append(errs, err)

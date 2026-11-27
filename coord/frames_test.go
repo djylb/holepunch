@@ -3,9 +3,7 @@ package coord
 import (
 	"encoding/binary"
 	"encoding/json"
-	"io"
 	"slices"
-	"strings"
 	"testing"
 
 	"github.com/djylb/holepunch/coord/internal/simclient"
@@ -27,15 +25,11 @@ func rawFrame(major uint8, typ wiretype.Type, length uint32, payload []byte) []b
 
 // violates writes raw bytes on side i's link and expects the session to end
 // with code and detail, failed by side i.
-func violates(t *testing.T, raw []byte, code protocol.Reason, detail string) {
+func violates(t *testing.T, raw []byte, code protocol.Reason, detail protocol.Detail) {
 	t.Helper()
 	r := newRig(t)
-	p := r.noPongPair()
-	nc, err := releaseIdle(t, p.cl[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = nc.Close() }()
+	p, _ := r.matrixPair(stateProbing)
+	nc := p.inject
 	go func() { _, _ = nc.Write(raw) }()
 	if a := expectAbort(t, p.cl[1]); a.By != protocol.RoleInitiator || a.Reason != code {
 		t.Fatalf("abort %+v", a)
@@ -50,7 +44,7 @@ func violates(t *testing.T, raw []byte, code protocol.Reason, detail string) {
 // protocol violation (frame_too_large), decided from the header alone.
 func TestFrameLimitPerType(t *testing.T) {
 	for _, typ := range []wiretype.Type{wiretype.ProbeReport, wiretype.PunchReady, wiretype.Progress,
-		wiretype.Assist, wiretype.Pong, wiretype.RoundResult, wiretype.PunchResult} {
+		wiretype.Assist, wiretype.Pong, wiretype.RoundResult, wiretype.PunchResult, wiretype.Ping} {
 		t.Run(typ.String(), func(t *testing.T) {
 			violates(t, rawFrame(wiretype.Version, typ, uint32(typ.Cap()+1), nil), protocol.ReasonProtocolViolation, "frame_too_large")
 		})
@@ -65,7 +59,7 @@ func TestVersionMismatchRejected(t *testing.T) {
 	})
 	t.Run("control.version", func(t *testing.T) {
 		r := newRig(t)
-		p := r.pair(SessionOptions{})
+		p := r.pair(sessionOptions{})
 		rep := simclient.Report(*p.starts[0], 1, "", fam(0, simclient.OpenTraits))
 		rep.Control.Version = 2
 		b, _ := json.Marshal(rep)
@@ -91,14 +85,9 @@ func TestUnknownTypeTolerated(t *testing.T) {
 		wiretype.PunchGo, wiretype.Abort, wiretype.Ping} {
 		t.Run(typ.String(), func(t *testing.T) {
 			r := newRig(t)
-			p := r.noPongPair()
-			nc, err := releaseIdle(t, p.cl[0])
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer func() { _ = nc.Close() }()
-			go func() { _, _ = io.Copy(io.Discard, nc) }()
-			payload := []byte("{" + strings.Repeat(" ", 1000) + "}")
+			p, _ := r.matrixPair(stateProbing)
+			nc := p.inject
+			payload := []byte("{}")
 			for range controlwire.MaxDiscarded {
 				if _, err := nc.Write(rawFrame(wiretype.Version, typ, uint32(len(payload)), payload)); err != nil {
 					t.Fatal(err)
@@ -123,8 +112,8 @@ func TestUnknownTypeTolerated(t *testing.T) {
 
 // TestFrameQuota: the 513th frame of a link is control_flood.
 func TestFrameQuota(t *testing.T) {
-	r := newRig(t, func(c *Config) { c.Limits.FrameRate = Rate{PerSec: -1}; c.Limits.ProgressPerLink = -1 })
-	p := r.pair(SessionOptions{})
+	r := newRig(t, func(c *engineConfig) { c.Limits.FrameRate = Rate{PerSec: -1}; c.Limits.ProgressPerLink = -1 })
+	p := r.pair(sessionOptions{})
 	pr := &protocol.Progress{SessionID: p.s.ID(), Role: protocol.RoleInitiator, Stage: "x"}
 	go func() {
 		for i := range 513 {
@@ -145,8 +134,8 @@ func TestFrameQuota(t *testing.T) {
 
 // TestFrameRate: more than the frame bucket at once is control_flood.
 func TestFrameRate(t *testing.T) {
-	r := newRig(t, func(c *Config) { c.Limits.FrameRate = Rate{PerSec: 1, Burst: 5} })
-	p := r.pair(SessionOptions{})
+	r := newRig(t, func(c *engineConfig) { c.Limits.FrameRate = Rate{PerSec: 1, Burst: 5} })
+	p := r.pair(sessionOptions{})
 	go func() {
 		for i := range 10 {
 			if p.cl[0].Send(ctx(t), &protocol.Pong{Seq: uint8(i%8 + 1)}) != nil {
@@ -165,8 +154,8 @@ func TestFrameRate(t *testing.T) {
 // TestProgressQuota: progress beyond the per-link quota is dropped and
 // counted, without ending the session.
 func TestProgressQuota(t *testing.T) {
-	r := newRig(t, func(c *Config) { c.Limits.ProgressPerLink = 3; c.Limits.FrameRate = Rate{PerSec: -1} })
-	p := r.pair(SessionOptions{})
+	r := newRig(t, func(c *engineConfig) { c.Limits.ProgressPerLink = 3; c.Limits.FrameRate = Rate{PerSec: -1} })
+	p := r.pair(sessionOptions{})
 	for i := range 5 {
 		send(t, p.cl[0], &protocol.Progress{SessionID: p.s.ID(), Role: protocol.RoleInitiator, Seq: uint16(i), Stage: "probe_started"})
 	}
@@ -185,7 +174,7 @@ func TestProgressQuota(t *testing.T) {
 func TestMessageViolations(t *testing.T) {
 	cases := []struct {
 		name   string
-		detail string
+		detail protocol.Detail
 		do     func(t *testing.T, p *pair)
 	}{
 		{"bad json", "", func(t *testing.T, p *pair) {
@@ -220,7 +209,7 @@ func TestMessageViolations(t *testing.T) {
 		}},
 		{"early success", detailUnexpected, func(t *testing.T, p *pair) {
 			t.Helper()
-			ok := simclient.Success(p.s.ID(), protocol.RoleInitiator, p.path(0, 1))
+			ok := simclient.Success(p.s.ID(), protocol.RoleInitiator, scriptedPath(0, 1))
 			send(t, p.cl[0], &ok)
 		}},
 		{"report after summary", detailUnexpected, func(_ *testing.T, p *pair) {
@@ -258,19 +247,19 @@ func TestMessageViolations(t *testing.T) {
 // while confirming, and the previous round's result are not violations.
 func TestLateMessagesIgnored(t *testing.T) {
 	r := newRig(t)
-	p := r.pair(SessionOptions{})
+	p := r.pair(sessionOptions{})
 	sums := p.summaries()
 	for i := range 2 {
 		send(t, p.cl[i], simclient.Ready(sums[i], roleOf(i), 1))
 	}
-	p.state(StatePunching)
+	p.state(statePunching)
 	send(t, p.cl[0], simclient.Ready(sums[0], protocol.RoleInitiator, 1))
 	p.windowEnd(0, 1, simclient.Outcome{})
 	p.windowEnd(1, 1, simclient.Outcome{})
 	testkit.WaitFor(t, "round 2", func() bool { return p.s.Snapshot().Round == 2 })
 	p.windowEnd(0, 1, simclient.Outcome{}) // the previous round, late
 	p.confirm(0, 2)
-	p.state(StateConfirming)
+	p.state(stateConfirming)
 	p.report(1)
 	p.windowEnd(1, 2, simclient.Outcome{})
 	send(t, p.cl[1], simclient.Ready(sums[1], protocol.RoleResponder, 1))
@@ -278,7 +267,7 @@ func TestLateMessagesIgnored(t *testing.T) {
 	p.succeed(0, 2)
 	p.succeed(1, 2)
 	res := r.wait(p.s)
-	if res.Outcome != OutcomeSucceeded || res.Winner.Round != 2 {
+	if res.Outcome != outcomeSucceeded || res.Winner.Round != 2 {
 		t.Fatalf("result %+v", res)
 	}
 }
@@ -287,7 +276,7 @@ func TestLateMessagesIgnored(t *testing.T) {
 // sandwich probe; an unknown feature in the echo is ignored.
 func TestFeatureNotEchoed(t *testing.T) {
 	r := newRig(t)
-	p := r.pair(SessionOptions{})
+	p := r.pair(sessionOptions{})
 	if len(p.starts[0].Control.Features) != 0 {
 		t.Fatalf("relay-only offers %v", p.starts[0].Control.Features)
 	}

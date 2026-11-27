@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/djylb/holepunch/internal/life"
+	"github.com/djylb/holepunch/internal/netaddr"
 	"github.com/djylb/holepunch/internal/ratelimit"
 	"github.com/djylb/holepunch/protocol"
 )
@@ -36,6 +37,8 @@ type Server struct {
 	reg *Registry
 	src *ratelimit.Prefixes
 
+	started   chan struct{} // closed after Start has finished using the sockets
+	baseGroup int
 	mu        sync.Mutex
 	state     serverState
 	g         *life.Group
@@ -47,7 +50,6 @@ type Server struct {
 
 	deadListeners atomic.Int64
 	serverPanics  atomic.Uint64 // panics outside the readers: sandwich sinks run by AttachSandwichSink
-	closeTimeouts atomic.Uint64
 	lastPanicLog  atomic.Int64
 	wildcard      atomic.Bool
 
@@ -57,11 +59,31 @@ type Server struct {
 
 // NewServer validates cfg and returns a server that is not bound yet.
 func NewServer(cfg ServerConfig) (*Server, error) {
+	var base netip.AddrPort
+	if cfg.Base != nil {
+		if life.IsNil(cfg.Base) {
+			return nil, errors.New("natprobe: nil Base")
+		}
+		if err := life.Safe("natprobe/base.LocalAddr", func() { base = netaddr.Unmap(netaddr.AddrPortOf(cfg.Base.LocalAddr())) }); err != nil {
+			return nil, err
+		}
+		if !base.IsValid() || base.Port() == 0 || (cfg.BasePort != 0 && cfg.BasePort != int(base.Port())) {
+			return nil, errors.New("natprobe: Base is unbound or its port differs from BasePort")
+		}
+		cfg.BasePort = int(base.Port())
+	}
 	cfg, err := normalize(cfg)
 	if err != nil {
 		return nil, err
 	}
-	return &Server{cfg: cfg, reg: cfg.Registry, src: ratelimit.NewPrefixes(cfg.SourceRate, cfg.SourceTableSize)}, nil
+	gi := -1
+	if base.IsValid() {
+		gi = slices.IndexFunc(cfg.Groups, func(g ObserverGroup) bool { return !g.Optional && !g.Alt })
+		if gi < 0 || cfg.Groups[gi].Bind != base.Addr() {
+			return nil, errors.New("natprobe: Base does not match the first required ordinary group")
+		}
+	}
+	return &Server{cfg: cfg, baseGroup: gi, reg: cfg.Registry, src: ratelimit.NewPrefixes(cfg.SourceRate, cfg.SourceTableSize)}, nil
 }
 
 // Start binds every listener and every extra and alt pool socket
@@ -86,13 +108,27 @@ func (s *Server) Start() (err error) {
 		return fmt.Errorf("natprobe: server closed: %w", net.ErrClosed)
 	}
 	s.state = stateStarting
+	s.started = make(chan struct{})
 	g := life.New(context.Background())
 	s.g = g
 	s.mu.Unlock()
 
-	ls, alt, live, err := s.bind(g)
+	defer func() {
+		s.cfg.Listen = nil // the startup callback may retain a startup context
+		close(s.started)
+		if err != nil {
+			err = errors.Join(err, s.Close())
+		}
+	}()
+	var ls []*listener
+	var alt [2]*pool
+	var live []bool
+	// Binding may inspect errors returned by injected sockets, including
+	// the error's own Is and Error methods. Unwind the entire transaction.
+	if pe := life.Safe("natprobe/bind", func() { ls, alt, live, err = s.bind(g) }); pe != nil {
+		return pe
+	}
 	if err != nil {
-		_ = s.Close()
 		return err
 	}
 	readers := make([]*readerStats, len(ls)*s.cfg.ReadersPerListener)
@@ -148,8 +184,8 @@ func (s *Server) checkWildcard() {
 	}
 }
 
-// Close closes every socket, which ends the readers, and joins them for at
-// most 2 s; on timeout it returns ErrCloseTimeout and still returns. It is
+// Close closes every socket, which ends the readers, joins them and clears the
+// deadline of the borrowed Base before returning it to its owner. It is
 // idempotent and safe for concurrent use: every call returns the result of
 // the first, the first error from closing a socket other than
 // net.ErrClosed. The Registry is not touched.
@@ -159,16 +195,16 @@ func (s *Server) Close() error {
 	}
 	s.closeOnce.Do(func() {
 		s.mu.Lock()
-		g := s.g
+		g, started := s.g, s.started
 		s.state = stateClosed
 		s.mu.Unlock()
 		if g == nil {
 			return
 		}
-		err := g.Close(life.JoinTimeout)
-		if g.Stats().Leaked > 0 {
-			s.closeTimeouts.Add(1)
-			err = errors.Join(ErrCloseTimeout, err)
+		<-started
+		err := g.Close(-1)
+		if s.cfg.Base != nil {
+			err = errors.Join(err, baseDeadline(s.cfg.Base, time.Time{}))
 		}
 		s.closeErr = err
 	})
@@ -229,16 +265,29 @@ func (s *Server) observersAt(f protocol.Family, at []netip.Addr) []protocol.Obse
 	return out
 }
 
-// ProbeSpec returns the ProbeSpec that sends clients to this server, for
-// coord.Config.DefaultProbe: the live observers of both families at the
-// groups' Advertise addresses, extra replies unless the server was
-// configured with NoExtraReply, and the second-socket probe, which tells the
-// port allocation of a symmetric NAT apart. The caller adds third-party
-// STUN servers, if any:
-//
-//	spec := probe.ProbeSpec()
-//	spec.STUN, _ = natprobe.ResolveSTUN(ctx, nil, stun.DefaultServers())
-//	co, err := coord.New(coord.Config{Registry: reg, DefaultProbe: spec})
+// Bound returns the actual local addresses of all live observer listeners.
+// Extra-reply sockets do not receive probes and are omitted.
+func (s *Server) Bound() []netip.AddrPort {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.state != stateStarted {
+		return nil
+	}
+	var out []netip.AddrPort
+	for _, l := range s.listeners {
+		if !l.dead.Load() {
+			out = append(out, l.local)
+		}
+	}
+	return out
+}
+
+// ProbeSpec describes the live observers of both families with their
+// Advertise addresses, their extra-reply setting and the second-socket
+// probe used to measure port allocation.
 //
 // A ProbeSpec holds at most 16 observers in all, while a server may have 16
 // of each family: a server with more keeps at least 8 of each family that
@@ -259,9 +308,7 @@ func (s *Server) ProbeSpec() protocol.ProbeSpec { return s.ProbeSpecAt() }
 // slot; one of another family, one already announced, or one beyond the free
 // slots is left out. When the spec outgrows its 16 observers the groups'
 // first slots are kept first, so list the address that matters most first,
-// in a group's Advertise or at the front of addrs. For a client's own
-// session give the spec to coord.AttachOptions.Probe; for every session,
-// return it from coord.Config.Probe.
+// in a group's Advertise or at the front of addrs.
 func (s *Server) ProbeSpecAt(addrs ...netip.Addr) protocol.ProbeSpec {
 	spec := protocol.ProbeSpec{V: protocol.ProbeSpecVersion, SecondSocket: true}
 	if s == nil {
@@ -326,7 +373,6 @@ func (s *Server) Stats() ServerStats {
 	// by the first Server of the Registry that reads its Stats.
 	s.serverPanics.Add(s.reg.sinkPanics.Swap(0))
 	st.Panics += s.serverPanics.Load()
-	st.CloseTimeouts = s.closeTimeouts.Load()
 	st.DeadListeners = int(s.deadListeners.Load())
 	st.WildcardMultiIP = s.wildcard.Load()
 	return st
@@ -350,7 +396,10 @@ func (s *Server) logPanic(err error) {
 	if s.cfg.Logger == nil {
 		return
 	}
-	now := time.Now().UnixNano()
+	var now int64
+	if pe := life.Safe("natprobe/log.clock", func() { now = s.reg.now().UnixNano() }); pe != nil {
+		return
+	}
 	last := s.lastPanicLog.Load()
 	if now-last < int64(panicLogInterval) || !s.lastPanicLog.CompareAndSwap(last, now) {
 		return
@@ -363,5 +412,7 @@ func (s *Server) log(level slog.Level, msg string, args ...any) {
 	if s.cfg.Logger == nil {
 		return
 	}
-	_ = life.Safe("natprobe/log", func() { s.cfg.Logger.Log(context.Background(), level, msg, args...) })
+	if life.Safe("natprobe/log", func() { s.cfg.Logger.Log(context.Background(), level, msg, args...) }) != nil {
+		s.serverPanics.Add(1)
+	}
 }

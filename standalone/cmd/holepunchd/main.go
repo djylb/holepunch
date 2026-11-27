@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/djylb/holepunch"
 	"github.com/djylb/holepunch/coord"
 	"github.com/djylb/holepunch/natprobe"
 	"github.com/djylb/holepunch/standalone"
@@ -126,40 +127,25 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
-	reg := natprobe.NewRegistry(natprobe.RegistryConfig{})
-	probe, err := natprobe.NewServer(natprobe.ServerConfig{
-		Registry: reg, Groups: groups, BasePort: o.probePort, PortCount: o.probePorts,
-		NoExtraReply: o.noExtraReply, Logger: log,
-	})
-	if err != nil {
-		return err
-	}
-	defer func() { _ = probe.Close() }()
-	if err := probe.Start(); err != nil {
-		return fmt.Errorf("natprobe: %w", err)
-	}
-	for _, ob := range probe.ProbeSpec().Observers {
-		log.Info("natprobe observer", "id", ob.ID, "addr", ob.Addr, "alt", ob.Alt)
+	if o.probePort < 0 || o.probePort > 65535 {
+		return fmt.Errorf("invalid probe port %d", o.probePort)
 	}
 	ctx, stop := cli.SignalContext()
 	defer stop()
-	// Every session gets natprobe's live observers and the STUN servers
-	// as last resolved.
-	var servers *natprobe.STUNList
-	if len(o.stun) > 0 {
-		servers = natprobe.NewSTUNList(natprobe.STUNListConfig{Servers: o.stun, Logger: log})
-		_ = servers.Refresh(ctx) // what it could not resolve is logged; Run tries again
-		g := life.New(ctx)
-		defer func() { _ = g.Close(0) }()
-		g.Go("holepunchd.stun", servers.Run)
-	}
-	probeSpec := coord.ProbeFrom(natprobe.SpecSource{Server: probe, STUN: servers})
-
-	b, err := broker.New(broker.Config{Coord: coordConfig(o, reg, probeSpec, log)})
+	b, err := broker.New(ctx, broker.Config{Host: hostConfig(o, groups, log), OnResult: func(id string, r coord.PairResult, err error) {
+		log.Info("pair", "request", id, "class", r.PairClass, "mode", r.Mode, "rounds", r.Rounds, "duration", r.Duration, "err", err)
+	}})
 	if err != nil {
 		return err
 	}
 	defer func() { _ = b.Close() }()
+	diag := b.Diagnose()
+	for _, addr := range diag.Announced {
+		log.Info("natprobe observer", "addr", addr)
+	}
+	for _, warning := range diag.Warnings {
+		log.Warn("observer", "warning", warning)
+	}
 	srv, err := server.New(server.Config{
 		Broker: b, TLS: tlsCfg, AuthToken: o.token, Logger: log,
 		Heartbeat: o.heartbeat, HandshakeTimeout: o.handshakeWait,
@@ -256,46 +242,12 @@ func bindAdvertise(v string) (bind netip.Addr, adv []netip.Addr, err error) {
 	return bind, adv, nil
 }
 
-// coordConfig configures the coordinator: the probe spec every client
-// receives, the operator's limits, and logging of every session's end (and
-// of every event with -debug).
-func coordConfig(o options, reg *natprobe.Registry, probe coord.ProbeFunc, log *slog.Logger) coord.Config {
-	cfg := coord.Config{
-		Registry: reg,
-		Probe:    probe,
-		Budget:   coord.BudgetConfig{AllowExtreme: o.allowExtreme},
-		Limits:   coord.Limits{MaxSessions: o.maxSessions},
-		Targets:  o.targets(),
-		NoWarm:   o.noWarm,
-		OnResult: func(r coord.Result) {
-			log.Info("session", "id", r.SessionID, "host", r.Labels["host_id"], "dialer", r.Labels["dialer_id"],
-				"outcome", r.Outcome, "code", r.Reason, "detail", r.Detail, "rounds", len(r.Rounds), "pair", r.PairClass,
-				"warm", r.Warm, "summary_after", summaryAfter(r.Timing))
-		},
+// hostConfig applies the deployment's observer, planning and budget settings.
+// The broker admits both dedicated streams before this policy sees the pair.
+func hostConfig(o options, groups []natprobe.ObserverGroup, log *slog.Logger) coord.HostConfig {
+	return coord.HostConfig{
+		Env: holepunch.Env{Logger: log}, Policy: holepunch.PolicyFuncs{Pair: func(context.Context, holepunch.PeerID, holepunch.PeerID) error { return nil }},
+		Groups: groups, BasePort: uint16(o.probePort), PortCount: o.probePorts, STUN: o.stun, NoExtraReply: o.noExtraReply,
+		Budget: coord.BudgetConfig{AllowExtreme: o.allowExtreme}, Limits: coord.Limits{MaxSessions: o.maxSessions}, Targets: o.targets(), NoWarm: o.noWarm,
 	}
-	if o.debug {
-		cfg.Observer = func(e coord.Event) {
-			log.Debug("coord", "event", e.Kind, "session", e.SessionID, "role", e.Role, "round", e.Round,
-				"code", e.Reason, "detail", e.Detail, "data", eventData(e.Data))
-		}
-	}
-	return cfg
-}
-
-// summaryAfter is how long after its creation a session sent the
-// summaries; 0 when it never did.
-func summaryAfter(t coord.Timing) time.Duration {
-	if t.Summary.IsZero() {
-		return 0
-	}
-	return t.Summary.Sub(t.Created)
-}
-
-// eventData formats an event's data for the log; a recovered panic shows
-// its value only, never its stack.
-func eventData(d any) string {
-	if p, ok := d.(coord.PanicInfo); ok {
-		return "panic: " + p.Value
-	}
-	return fmt.Sprintf("%+v", d)
 }

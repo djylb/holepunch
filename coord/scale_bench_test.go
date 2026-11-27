@@ -12,20 +12,20 @@ func BenchmarkStrategyMemoryScale(b *testing.B) {
 		b.Run(fmt.Sprint("new/n=", n), func(b *testing.B) {
 			b.ReportAllocs()
 			for range b.N {
-				_ = NewStrategyMemory(StrategyMemoryConfig{MaxEntries: n, Salt: []byte("s")})
+				_ = newStrategyMemory(strategyMemoryConfig{MaxEntries: n, Salt: []byte("s")})
 			}
 		})
 		b.Run(fmt.Sprint("report/n=", n), func(b *testing.B) {
-			m := NewStrategyMemory(StrategyMemoryConfig{MaxEntries: n, Salt: []byte("s")})
-			keys := make([]StrategyKey, n)
+			m := newStrategyMemory(strategyMemoryConfig{MaxEntries: n, Salt: []byte("s")})
+			keys := make([]strategyKey, n)
 			for i := range keys {
 				binary.BigEndian.PutUint64(keys[i][:], uint64(i)*0x9E3779B97F4A7C15)
-				m.Report(keys[i], 1, MemSuccess)
+				m.Report(keys[i], 1, memSuccess)
 			}
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := range b.N {
-				m.Report(keys[i%n], 1, MemSuccess)
+				m.Report(keys[i%n], 1, memSuccess)
 			}
 		})
 	}

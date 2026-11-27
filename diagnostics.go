@@ -19,7 +19,7 @@ type Diagnostics struct {
 	Role      protocol.Role
 	Phase     Phase           // the phase the session ended in
 	Reason    protocol.Reason // "" on success
-	LastEvent string
+	LastEvent protocol.EventName
 	Timeline  []Transition         // at most 64, session and family scopes, most recent kept
 	Self      []protocol.Traits    // per family: this side's traits from probe_summary, with punch-time corrections
 	Peer      []protocol.Traits    // per family: the peer's traits from probe_summary
@@ -131,7 +131,7 @@ type Counters struct {
 type Transition struct {
 	Scope    string // "session", "udp4" or "udp6"
 	From, To Phase
-	Event    string
+	Event    protocol.EventName
 	At       time.Time
 }
 
@@ -266,8 +266,8 @@ func sumCounters(parts ...Counters) Counters {
 	return out
 }
 
-// clone deep-copies d (maps and slices), so callers can keep and mutate it.
-func (d Diagnostics) clone() Diagnostics {
+// Clone returns an independent copy of the diagnostic snapshot.
+func (d Diagnostics) Clone() Diagnostics {
 	out := d
 	out.Timeline = append([]Transition(nil), d.Timeline...)
 	out.Self = append([]protocol.Traits(nil), d.Self...)

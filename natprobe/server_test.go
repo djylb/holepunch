@@ -380,7 +380,7 @@ func TestServerProbeSpec(t *testing.T) {
 		if !slices.Equal(spec.Observers, want) || len(want) != 3 {
 			t.Fatalf("observers %+v, want %+v", spec.Observers, want)
 		}
-		if spec.V != protocol.ProbeSpecVersion || spec.ExtraReply == noExtra || !spec.SecondSocket || spec.STUN != nil {
+		if spec.V != protocol.ProbeSpecVersion || spec.ExtraReply == noExtra || !spec.SecondSocket || spec.STUN != nil || s.listeners[0].pool.usable() != spec.ExtraReply {
 			t.Fatalf("NoExtraReply=%v: spec %+v", noExtra, spec)
 		}
 		if err := s.Close(); err != nil {

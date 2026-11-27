@@ -7,7 +7,7 @@
 // # Use
 //
 // *Mapper satisfies holepunch.PortMapper without glue: pass portmapper.New(cfg)
-// as holepunch.Options.PortMapper; the client runtime itself never links this
+// as holepunch.Options.Sockets.PortMapper; the client runtime itself never links this
 // package. Map takes and returns the protocol types and only reads the
 // socket's local address. It does not wrap, read, write or close the socket,
 // so the caller keeps every capability of it (syscall.Conn, HopLimiter) and

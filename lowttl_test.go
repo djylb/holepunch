@@ -110,9 +110,9 @@ func TestLowTTLHopsFromPolicy(t *testing.T) {
 				pol = &protocol.Policy{LowTTLHops: tc.server}
 			}
 			_, rep, rr := soloRound(t, pol, func(o *Options) {
-				o.Network = hopNet{o.Network, log}
+				o.Env.Net = hopNet{o.Env.Net, log}
 				if tc.local != nil {
-					o.Policy = &protocol.Policy{LowTTLHops: tc.local}
+					o.Sockets.Limits = &protocol.Policy{LowTTLHops: tc.local}
 				}
 			}, func(r *protocol.RoundPlan) {
 				r.Sides[0].Stages[0].TTL = tc.ttl

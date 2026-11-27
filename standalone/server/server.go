@@ -15,7 +15,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/djylb/holepunch/protocol"
 	"github.com/djylb/holepunch/standalone/broker"
 	"github.com/djylb/holepunch/standalone/internal/life"
 	"github.com/djylb/holepunch/standalone/proto"
@@ -43,13 +42,9 @@ var (
 type Config struct {
 	// Broker matches the sessions; required. The server does not own it.
 	Broker *broker.Broker
-	// TLS terminates every accepted connection. nil uses the connections as
-	// they are, for listeners that already yield secured connections; the
-	// coordinator then accepts only what Security vouches for.
+	// TLS terminates each accepted connection. With nil TLS the caller
+	// supplies already authenticated, confidential streams.
 	TLS *tls.Config
-	// Security is passed to every Attach (coord.AttachOptions.Security): the
-	// default, protocol.ControlSecurityAuto, accepts TLS connections.
-	Security protocol.ControlSecurity
 	// AuthToken is the shared token required on Register and Open; empty
 	// disables the check. Surrounding white space is ignored and the
 	// comparison runs in constant time.

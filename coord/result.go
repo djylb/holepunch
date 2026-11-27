@@ -10,30 +10,30 @@ import (
 )
 
 // Outcome is how a session ended.
-type Outcome uint8
+type outcome uint8
 
 // Outcomes.
 const (
 	// OutcomeSucceeded means at least one client confirmed a UDP path, which
 	// includes one-sided confirmations and quiet handovers.
-	OutcomeSucceeded Outcome = iota + 1
+	outcomeSucceeded outcome = iota + 1
 	// OutcomeFailed means the punch failed — a NATHard reason, or
 	// probe_timeout, not_synchronized, udp_blocked, no_common_family,
 	// no_probe_endpoint, local_port_bind_failed or transport_mismatch.
-	OutcomeFailed
+	outcomeFailed
 	// OutcomeAborted means everything else — control plane, caller, limits,
 	// protocol, internal.
-	OutcomeAborted
+	outcomeAborted
 )
 
 // String returns the outcome name.
-func (o Outcome) String() string {
+func (o outcome) String() string {
 	switch o {
-	case OutcomeSucceeded:
+	case outcomeSucceeded:
 		return "succeeded"
-	case OutcomeFailed:
+	case outcomeFailed:
 		return "failed"
-	case OutcomeAborted:
+	case outcomeAborted:
 		return "aborted"
 	}
 	return "unknown"
@@ -41,34 +41,36 @@ func (o Outcome) String() string {
 
 // Result is a session's end, produced exactly once; when it is delivered,
 // all of the session's resources have been released.
-type Result struct {
+type sessionResult struct {
+	mode       protocol.SessionMode
+	roundCount int
 	SessionID  string
 	Reason     protocol.Reason // "" on success, otherwise one of the 26 reasons
-	Detail     string          // human-readable, standard details (join_timeout, ...), never a stack
+	Detail     protocol.Detail // human-readable, standard details (join_timeout, ...), never a stack
 	FailedRole protocol.Role   // the side that caused the failure; "" for the server or the caller
-	Outcome    Outcome
+	Outcome    outcome
 	Attached   [2]bool            // [initiator, responder]
 	Confirmed  [2]bool            // the role reported round_result{confirmed} or punch_result{ok}
 	MemoryHit  bool               // the first round's variant came from the strategy memory
 	Warn       []protocol.Warning // at most 8: the server's own, such as peer_result_missing and unverified_targets
-	Winner     *WinnerInfo        // non-nil on success
-	PairClass  string             // the Planner's diagnostic pair class
+	Winner     *winnerInfo        // non-nil on success
+	PairClass  protocol.PairClass // the Planner's diagnostic pair class
 	// StrategyKey is the hex StrategyKey of the pair ("" when no key was
 	// derived); it contains no plain address.
 	StrategyKey string
-	Warm        [2]WarmStart  // how each side started (warm starts: Config.NoWarm)
-	Rounds      []RoundRecord // <= 8, rescue round included
+	Warm        [2]warmStart  // how each side started (warm starts: engineConfig.NoWarm)
+	Rounds      []roundRecord // <= 8, rescue round included
 	RTT         [2]time.Duration
 	ClockOffset [2]time.Duration // diagnostic only (pong.client_unix_ms)
-	Timing      Timing
-	Counters    Counters
-	Timeline    []StageMark     // the latest <= 32 progress marks
-	Clients     [2]*ClientFinal // the clients' punch_result, nil when none arrived
-	Retry       RetryAdvice
-	Labels      map[string]string // SessionOptions.Labels
+	Timing      timing
+	Counters    sessionCounters
+	Timeline    []stageMark     // the latest <= 32 progress marks
+	Clients     [2]*clientFinal // the clients' punch_result, nil when none arrived
+	Retry       retryAdvice
+	Labels      map[string]string // sessionOptions.Labels
 }
 
-func (r Result) clone() Result {
+func (r sessionResult) clone() sessionResult {
 	r.Warn = slices.Clone(r.Warn)
 	r.Rounds = slices.Clone(r.Rounds)
 	r.Timeline = slices.Clone(r.Timeline)
@@ -99,39 +101,38 @@ func (r Result) clone() Result {
 	return r
 }
 
-// WarmStart is how a side of a session started (Config.NoWarm).
-type WarmStart string
+// WarmStart is how a side of a session started (engineConfig.NoWarm).
+type warmStart string
 
 // Warm starts.
 const (
 	// WarmOff means the side started cold: not offered, its early report
 	// never came, or its final report came before the session was planned.
-	WarmOff WarmStart = ""
+	warmOff warmStart = ""
 	// WarmHit means the session was planned on the side's early report and the
 	// remembered traits, and its final report, if it came before the
 	// session confirmed, did not overturn them.
-	WarmHit WarmStart = "hit"
+	warmHit warmStart = "hit"
 	// WarmCold means the early report was not enough (no remembered mapping, a
 	// new public IP, an observation that contradicted the memory): the
 	// session waited for the final report.
-	WarmCold WarmStart = "cold"
+	warmCold warmStart = "cold"
 	// WarmMeasured means a completed family started while its sibling was still probing.
-	WarmMeasured WarmStart = "measured"
+	warmMeasured warmStart = "measured"
 	// WarmContradicted means the session was planned on the early report, and
 	// the final report overturned the remembered traits; the rounds after
 	// it were planned on the final report.
-	WarmContradicted WarmStart = "contradicted"
+	warmContradicted warmStart = "contradicted"
 )
 
-func (w WarmStart) early() bool { return w == WarmHit || w == WarmMeasured }
+func (w warmStart) early() bool { return w == warmHit || w == warmMeasured }
 
 // RoundRecord describes one round.
-type RoundRecord struct {
-	// GoQueued and GoWritten are the native-clock instants of queue admission
-	// and full socket write by role. A missing event has a zero timestamp.
-	// StartedAt and Duration use the coordinator's configured protocol clock.
+type roundRecord struct {
+	// GoQueued and GoWritten mark queue admission and full frame write by role
+	// on the host clock. A missing event has a zero timestamp.
 	GoQueued, GoWritten [2]time.Time
-	Usage               [2][2]RoundFamilyUsage // indexed by role and Family.Index()
+	Usage               [2][2]roundFamilyUsage // indexed by role and Family.Index()
 	StartedAt           time.Time
 	Budget              protocol.BudgetClass // the class actually granted
 	Granted             [2]int               // MaxPackets granted to each side
@@ -144,7 +145,7 @@ type RoundRecord struct {
 }
 
 // RoundFamilyUsage is the planned and reported work of one role and family.
-type RoundFamilyUsage struct {
+type roundFamilyUsage struct {
 	SocketLimit                      protocol.SocketLimit
 	DistinctTargets, NewDestinations uint16
 	PlannedSockets, SocketsUsed      uint16
@@ -156,7 +157,7 @@ type RoundFamilyUsage struct {
 }
 
 // WinnerInfo is the confirmed path.
-type WinnerInfo struct {
+type winnerInfo struct {
 	Round   int
 	Variant plan.VariantID
 	Family  protocol.Family
@@ -168,10 +169,10 @@ type WinnerInfo struct {
 }
 
 // ClientFinal is a client's punch_result.
-type ClientFinal struct {
+type clientFinal struct {
 	Reason     protocol.Reason
 	Phase      protocol.Phase
-	Detail     string
+	Detail     protocol.Detail
 	Path       *protocol.PathInfo
 	ExtraPaths []protocol.PathInfo // punch_result.extra_paths: the other paths handed over with Path
 	Stats      protocol.Stats
@@ -182,7 +183,7 @@ type ClientFinal struct {
 }
 
 // Timing are the instants of a session's milestones (zero: not reached).
-type Timing struct {
+type timing struct {
 	Created      time.Time
 	Attached     [2]time.Time
 	Summary      time.Time
@@ -192,7 +193,7 @@ type Timing struct {
 }
 
 // Counters are a session's frame and relay counters.
-type Counters struct {
+type sessionCounters struct {
 	FramesIn        [2]uint64 // frames read per link, discarded ones included
 	FramesOut       [2]uint64 // frames written per link
 	UnknownFrames   uint64    // reserved or wrong-direction frames read and dropped
@@ -210,9 +211,9 @@ type Counters struct {
 }
 
 // StageMark is one progress report.
-type StageMark struct {
+type stageMark struct {
 	Role     protocol.Role
-	Stage    string
+	Stage    protocol.EventName
 	Status   protocol.ProgressStatus
 	Round    int
 	OffsetMs int64 // since the session was created
@@ -220,9 +221,9 @@ type StageMark struct {
 
 // RetryAdvice tells the caller whether and when a new attempt makes sense, and
 // in which mode.
-type RetryAdvice struct {
+type retryAdvice struct {
 	// Advice is what a failed session suggests: background_viable — relay
-	// and punch again with SessionOptions.Mode background — or relay_only;
+	// and punch again with sessionOptions.Mode background — or relay_only;
 	// "" after a success or for a pair a retry as before suits.
 	Advice    protocol.Advice
 	After     time.Duration
@@ -234,19 +235,19 @@ type RetryAdvice struct {
 }
 
 // outcomeOf maps an end code to its Outcome ("" is success).
-func outcomeOf(code protocol.Reason) Outcome {
+func outcomeOf(code protocol.Reason) outcome {
 	switch code {
 	case "":
-		return OutcomeSucceeded
+		return outcomeSucceeded
 	case protocol.ReasonProbeTimeout, protocol.ReasonNotSynchronized, protocol.ReasonUDPBlocked,
 		protocol.ReasonNoCommonFamily, protocol.ReasonNoProbeEndpoint, protocol.ReasonLocalPortBindFailed,
 		protocol.ReasonTransportMismatch:
-		return OutcomeFailed
+		return outcomeFailed
 	}
 	if code.Class() == protocol.ClassNATHard {
-		return OutcomeFailed
+		return outcomeFailed
 	}
-	return OutcomeAborted
+	return outcomeAborted
 }
 
 // Retry delays.
@@ -264,7 +265,7 @@ const (
 
 // classifiedRetry makes the wire delay and public retry result agree with
 // the pair's measured advice. Relay-only holds until the network changes.
-func classifiedRetry(code protocol.Reason, detail string, streak int, advice protocol.Advice) RetryAdvice {
+func classifiedRetry(code protocol.Reason, detail protocol.Detail, streak int, advice protocol.Advice) retryAdvice {
 	r := retryFor(code, detail, streak)
 	if code == "" {
 		return r
@@ -272,18 +273,18 @@ func classifiedRetry(code protocol.Reason, detail string, streak int, advice pro
 	switch {
 	case code == protocol.ReasonUDPBlocked, code == protocol.ReasonNoCommonFamily,
 		advice == protocol.AdviceRelayOnly, code == protocol.ReasonHardSymmetricRandom && advice == "":
-		return RetryAdvice{Advice: protocol.AdviceRelayOnly}
+		return retryAdvice{Advice: protocol.AdviceRelayOnly}
 	case advice == protocol.AdviceBackgroundViable:
-		return RetryAdvice{Advice: advice, Retryable: true, After: max(r.After, retryOneWay)}
+		return retryAdvice{Advice: advice, Retryable: true, After: max(r.After, retryOneWay)}
 	}
 	return r
 }
 
 // retryFor is the retry advice of an end code. streak counts the initiator
 // key's consecutive candidate_timeout results, this one included.
-func retryFor(code protocol.Reason, detail string, streak int) RetryAdvice {
-	never := RetryAdvice{}
-	at := func(d time.Duration) RetryAdvice { return RetryAdvice{Retryable: true, After: d} }
+func retryFor(code protocol.Reason, detail protocol.Detail, streak int) retryAdvice {
+	never := retryAdvice{}
+	at := func(d time.Duration) retryAdvice { return retryAdvice{Retryable: true, After: d} }
 	switch code {
 	case "":
 		return never

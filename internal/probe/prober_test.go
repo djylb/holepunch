@@ -768,7 +768,7 @@ func TestBadArguments(t *testing.T) {
 		name   string
 		spec   Spec
 		prim   SocketHandle
-		detail string
+		detail protocol.Detail
 	}{
 		{"nil codec", Spec{Family: protocol.FamilyUDP4}, s.socks[0], "nil_codec"},
 		{"server codec", Spec{Codec: srvCodec, Family: protocol.FamilyUDP4}, s.socks[0], "bad_codec"},

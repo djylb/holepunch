@@ -12,7 +12,7 @@ import (
 )
 
 // violation is a protocol_violation by side r, notified to r as well.
-func violation(r int, detail string) *terminal {
+func violation(r int, detail protocol.Detail) *terminal {
 	return &terminal{code: protocol.ReasonProtocolViolation, detail: detail, failed: roleOf(r), notifyFailed: true}
 }
 
@@ -25,19 +25,19 @@ func violation(r int, detail string) *terminal {
 // punch_start went out, less elapsed_ms). When each side has a report the
 // session can be planned on — the final one, or an early one not found
 // cold — the session goroutine plans the session.
-func (s *Session) onReportLocked(r int, m *protocol.ProbeReport, now time.Duration) effects {
+func (s *session) onReportLocked(r int, m *protocol.ProbeReport, now time.Duration) effects {
 	st := &s.st
 	var fx effects
 	late := false
 	switch st.state {
-	case StateBinding, StateProbing:
-	case StateSummarized, StatePunching:
+	case stateBinding, stateProbing:
+	case stateSummarized, statePunching:
 		if st.early[r] == nil || st.reports[r] != nil {
 			fx.end(violation(r, detailUnexpected))
 			return fx
 		}
 		late = true
-	case StateConfirming:
+	case stateConfirming:
 		return fx
 	default:
 		fx.end(violation(r, detailUnexpected))
@@ -61,7 +61,7 @@ func (s *Session) onReportLocked(r int, m *protocol.ProbeReport, now time.Durati
 		if late || st.plan.planned {
 			return fx // already sent the summary; wait for the final report
 		}
-		st.plan.warm[r] = WarmOff
+		st.plan.warm[r] = warmOff
 	} else {
 		st.reports[r] = m
 	}
@@ -71,7 +71,7 @@ func (s *Session) onReportLocked(r int, m *protocol.ProbeReport, now time.Durati
 	}
 	if first {
 		st.sand.echoed[r] = s.starts[r].Control.Has(protocol.FeatureSandwich) && m.Control.Has(protocol.FeatureSandwich)
-		s.c.emit(Event{Kind: EvReported, At: s.at(now), SessionID: s.id, Role: roleOf(r), Labels: s.labels})
+		s.c.emit(event{Kind: evReported, At: s.at(now), SessionID: s.id, Role: roleOf(r), Labels: s.labels})
 	}
 	if !s.plannableLocked(1 - r) {
 		if first {
@@ -107,14 +107,14 @@ func extendsReport(prev, next *protocol.ProbeReport) bool {
 // plannableLocked reports whether side r has a report the session can be
 // planned on: its final report, or an early one the merge did not find
 // cold.
-func (s *Session) plannableLocked(r int) bool {
+func (s *session) plannableLocked(r int) bool {
 	st := &s.st
-	return st.reports[r] != nil || st.early[r] != nil && st.plan.warm[r] != WarmCold
+	return st.reports[r] != nil || st.early[r] != nil && st.plan.warm[r] != warmCold
 }
 
 // reportLocked is side r's latest report: the final one, else the early
 // one, else nil.
-func (s *Session) reportLocked(r int) *protocol.ProbeReport {
+func (s *session) reportLocked(r int) *protocol.ProbeReport {
 	if s.st.reports[r] != nil {
 		return s.st.reports[r]
 	}
@@ -123,9 +123,9 @@ func (s *Session) reportLocked(r int) *protocol.ProbeReport {
 
 // beginPlanLocked asks for the session plan when both sides have a report to
 // plan on and no planning ran or runs.
-func (s *Session) beginPlanLocked() {
+func (s *session) beginPlanLocked() {
 	st := &s.st
-	if st.state == StateProbing && !st.plan.planning && !st.plan.planned && s.plannableLocked(0) && s.plannableLocked(1) {
+	if st.state == stateProbing && !st.plan.planning && !st.plan.planned && s.plannableLocked(0) && s.plannableLocked(1) {
 		st.plan.begin(&st.work.plan)
 	}
 }
@@ -136,16 +136,16 @@ func (s *Session) beginPlanLocked() {
 // out, less elapsed_ms) and carries, maybe, a port mapping that finished
 // after the report. When both are in while summarized, the first round
 // starts.
-func (s *Session) onReadyLocked(r int, m *protocol.PunchReady, now time.Duration) effects {
+func (s *session) onReadyLocked(r int, m *protocol.PunchReady, now time.Duration) effects {
 	st := &s.st
 	var fx effects
 	switch st.state {
-	case StateSummarized:
+	case stateSummarized:
 		if st.ready[r] {
 			fx.end(violation(r, detailDuplicate))
 			return fx
 		}
-	case StatePunching, StateConfirming:
+	case statePunching, stateConfirming:
 		if st.ready[r] {
 			return fx
 		}
@@ -164,7 +164,7 @@ func (s *Session) onReadyLocked(r int, m *protocol.PunchReady, now time.Duration
 			s.latePortMapLocked(r, f.Family, *f.PortMap, now)
 		}
 	}
-	if st.state != StateSummarized {
+	if st.state != stateSummarized {
 		return fx // an eager go started round 1 already
 	}
 	if !st.ready[1-r] {
@@ -189,7 +189,7 @@ func (s *Session) onReadyLocked(r int, m *protocol.PunchReady, now time.Duration
 // mapping on one of r's verified IPs is queued for the peer as
 // peer_targets{source: portmap}, at most one per family, sent after the next
 // go; later rounds aim at it as well.
-func (s *Session) latePortMapLocked(r int, fam protocol.Family, pm protocol.PortMapReport, now time.Duration) {
+func (s *session) latePortMapLocked(r int, fam protocol.Family, pm protocol.PortMapReport, now time.Duration) {
 	st := &s.st
 	ext := pm.External
 	if netaddr.Private(ext.Addr()) {
@@ -213,7 +213,7 @@ func (s *Session) latePortMapLocked(r int, fam protocol.Family, pm protocol.Port
 // onPongLocked takes the RTT sample of a pong (P_k = t_recv − t_flushed −
 // hold) and, from the smallest sample, the client's clock offset (diagnostic
 // only). Pongs of unknown or answered pings are ignored.
-func (s *Session) onPongLocked(r int, m *protocol.Pong, now time.Duration) {
+func (s *session) onPongLocked(r int, m *protocol.Pong, now time.Duration) {
 	st := &s.st
 	l := st.links[r]
 	seq := int(m.Seq)
@@ -241,15 +241,15 @@ func (s *Session) onPongLocked(r int, m *protocol.Pong, now time.Duration) {
 
 // onProgressLocked records a progress report in the timeline. Progress is
 // telemetry only: it never drives a state, a plan or a memory.
-func (s *Session) onProgressLocked(r int, m *protocol.Progress, now time.Duration) {
+func (s *session) onProgressLocked(r int, m *protocol.Progress, now time.Duration) {
 	st := &s.st
-	st.timeline[st.tlN%timelineCap] = StageMark{Role: roleOf(r), Stage: m.Stage, Status: m.Status,
+	st.timeline[st.tlN%timelineCap] = stageMark{Role: roleOf(r), Stage: m.Stage, Status: m.Status,
 		Round: int(m.Round), OffsetMs: now.Milliseconds()}
 	st.tlN++
 	st.lastStage[r] = m.Stage
 	if s.c.cfg.ObserveProgress {
-		s.c.emit(Event{Kind: EvProgress, At: s.at(now), SessionID: s.id, Role: roleOf(r), Round: int(m.Round),
-			Labels: s.labels, Data: ProgressData{Stage: m.Stage, Status: m.Status, Round: int(m.Round)}})
+		s.c.emit(event{Kind: evProgress, At: s.at(now), SessionID: s.id, Role: roleOf(r), Round: int(m.Round),
+			Labels: s.labels, Data: progressData{Stage: m.Stage, Status: m.Status, Round: int(m.Round)}})
 	}
 }
 
@@ -259,15 +259,15 @@ func (s *Session) onProgressLocked(r int, m *protocol.Progress, now time.Duratio
 // punch_abort{by: r, code} — unless r is the unconfirmed side of a confirmed
 // path, which is only recorded (the session still ends as a half-confirmed
 // success).
-func (s *Session) onPunchResultLocked(r int, m *protocol.PunchResult, now time.Duration) effects {
+func (s *session) onPunchResultLocked(r int, m *protocol.PunchResult, now time.Duration) effects {
 	st := &s.st
 	var fx effects
-	st.confirm.finals[r] = &ClientFinal{
+	st.confirm.finals[r] = &clientFinal{
 		OK: m.OK, Reason: m.Reason, Phase: m.Phase, Detail: m.Detail, Path: clonePath(m.Path), ExtraPaths: slices.Clone(m.ExtraPaths), Stats: m.Stats,
 		Timing: m.Timing, Traits: slices.Clone(m.Traits), Warn: slices.Clone(m.Warn),
 	}
 	if m.OK {
-		if st.state != StatePunching && st.state != StateConfirming {
+		if st.state != statePunching && st.state != stateConfirming {
 			fx.end(violation(r, detailUnexpected))
 			return fx
 		}
@@ -280,7 +280,7 @@ func (s *Session) onPunchResultLocked(r int, m *protocol.PunchResult, now time.D
 		}
 		return fx
 	}
-	if st.state == StateConfirming && !st.confirm.confirmed[r] && st.confirm.confirmed[1-r] {
+	if st.state == stateConfirming && !st.confirm.confirmed[r] && st.confirm.confirmed[1-r] {
 		return fx
 	}
 	t := &terminal{code: m.Reason, detail: trunc.String(m.Detail, protocol.MaxDetail), failed: roleOf(r)}
@@ -300,7 +300,7 @@ func (s *Session) onPunchResultLocked(r int, m *protocol.PunchResult, now time.D
 // punch_result{ok}). The first one stops the rounds, the relay and the
 // natprobe handle and waits ConfirmLinger for the other side; the second
 // waits ResultGrace for the punch_result frames.
-func (s *Session) confirmLocked(r int, path *protocol.PathInfo, now time.Duration) effects {
+func (s *session) confirmLocked(r int, path *protocol.PathInfo, now time.Duration) effects {
 	st := &s.st
 	var fx effects
 	if st.confirm.confirmed[r] {
@@ -311,13 +311,13 @@ func (s *Session) confirmLocked(r int, path *protocol.PathInfo, now time.Duratio
 	if path != nil {
 		st.confirm.paths[r] = clonePath(path)
 	}
-	ev := Event{Kind: EvConfirmed, At: s.at(now), SessionID: s.id, Role: roleOf(r), Round: st.rounds.round, Labels: s.labels}
+	ev := event{Kind: evConfirmed, At: s.at(now), SessionID: s.id, Role: roleOf(r), Round: st.rounds.round, Labels: s.labels}
 	if path != nil {
 		ev.Data = *path
 	}
 	s.c.emit(ev)
 	if !st.confirm.confirmed[1-r] {
-		st.state = StateConfirming
+		st.state = stateConfirming
 		st.plan.void() // a next round being planned is void
 		st.confirm.winRound, st.confirm.winVar = st.rounds.round, st.rounds.cur.variant
 		if path != nil {

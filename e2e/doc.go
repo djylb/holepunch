@@ -1,7 +1,7 @@
 // Package e2e is holepunch's end-to-end acceptance suite: the real
-// coordinator, a real natprobe Server and two real clients of the root
-// package, all on the in-process NAT simulator nattest, with the clients'
-// control links as nattest pipes. The package holds tests and test support
+// coord.Host pairs two root-package clients through StreamSignal over
+// nattest pipes. The host's observers and both endpoints use the same
+// in-process NAT simulator. The package holds tests and test support
 // only; nothing imports it. The command in kpiagg aggregates the kpi.json
 // files the suite writes; testdata/kpi_baseline.json is the baseline it
 // compares with.
@@ -18,8 +18,8 @@
 // wrapper that can drop packets by source or destination, fail reads and
 // record destinations, keeping every capability the library probes for.
 // On top of them the constructs silence a ladder rung, lose one direction,
-// or put other subscribers behind a NAT to work; a world can record what
-// natprobe measured by wrapping the default planner.
+// or put other subscribers behind a NAT to work. The taps capture the
+// classifications in the summaries that the endpoints actually receive.
 //
 // # Suites
 //

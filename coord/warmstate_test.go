@@ -36,11 +36,11 @@ func TestWarmStates(t *testing.T) {
 	mem.Observe(natprobe.TraitsKey{ClientKey: "vis", Family: protocol.FamilyUDP4, PublicIP: hosts[0].Addrs()[0], LocalIP: hosts[0].Addrs()[0]},
 		protocol.Traits{Family: protocol.FamilyUDP4, Mapping: protocol.MapEIM, MappingConf: protocol.ConfHigh, CrossIP: true,
 			PortAlloc: protocol.AllocPreserving, PortAllocConf: protocol.ConfHigh}, true)
-	r := newRig(t, withRegistry(reg), func(c *Config) {
+	r := newRig(t, withRegistry(reg), func(c *engineConfig) {
 		c.TraitsMemory = mem
 		c.DefaultProbe = protocol.ProbeSpec{Observers: srv.Observers(protocol.FamilyUDP4)}
 	})
-	p := r.pair(SessionOptions{ClientKeys: [2]string{"vis", "prov"}})
+	p := r.pair(sessionOptions{ClientKeys: [2]string{"vis", "prov"}})
 	var reps [2]protocol.ProbeReport
 	for i := range 2 {
 		if !p.starts[i].Probe.Warm {
@@ -52,7 +52,7 @@ func TestWarmStates(t *testing.T) {
 	testkit.WaitFor(t, "the responder found cold", func() bool {
 		p.s.mu.Lock()
 		defer p.s.mu.Unlock()
-		return p.s.st.plan.warm[1] == WarmCold && !p.s.st.plan.planning
+		return p.s.st.plan.warm[1] == warmCold && !p.s.st.plan.planning
 	})
 	p.s.mu.Lock()
 	planned := p.s.st.plan.planned
@@ -74,16 +74,16 @@ func TestWarmStates(t *testing.T) {
 		return len(p.s.st.rounds.portmap[1]) == 1
 	})
 	p.s.Abort(protocol.ReasonCanceled, "")
-	if res := r.wait(p.s); res.Warm != [2]WarmStart{WarmHit, WarmCold} {
+	if res := r.wait(p.s); res.Warm != [2]warmStart{warmHit, warmCold} {
 		t.Fatalf("warm %v", res.Warm)
 	}
 
 	cold := newRig(t)
-	q := cold.pair(SessionOptions{})
+	q := cold.pair(sessionOptions{})
 	rep := simclient.Report(*q.starts[0], 5, "quic", fam(0, simclient.OpenTraits))
 	rep.Early = true
 	send(t, q.cl[0], rep)
-	if res := cold.wait(q.s); res.Reason != protocol.ReasonProtocolViolation || res.Warm != [2]WarmStart{WarmOff, WarmOff} {
+	if res := cold.wait(q.s); res.Reason != protocol.ReasonProtocolViolation || res.Warm != [2]warmStart{warmOff, warmOff} {
 		t.Fatalf("an early report not asked for: %+v", res)
 	}
 }
@@ -122,12 +122,12 @@ func familyAfterGo(t *testing.T, warm, verified bool) {
 			protocol.Traits{Family: u4, Mapping: protocol.MapEIM, MappingConf: protocol.ConfHigh, CrossIP: true,
 				PortAlloc: protocol.AllocPreserving, PortAllocConf: protocol.ConfHigh}, true)
 	}
-	r := newRig(t, withRegistry(reg), func(c *Config) {
+	r := newRig(t, withRegistry(reg), func(c *engineConfig) {
 		c.NoWarm = !warm
 		c.TraitsMemory = mem
 		c.DefaultProbe = protocol.ProbeSpec{Observers: append(srv.Observers(u4), srv.Observers(u6)...)}
 	})
-	p := r.pair(SessionOptions{ClientKeys: keys})
+	p := r.pair(sessionOptions{ClientKeys: keys})
 	var clients [2]*udpClient
 	var reps [2]protocol.ProbeReport
 	for i := range clients {

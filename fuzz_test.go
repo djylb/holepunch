@@ -53,7 +53,7 @@ func FuzzIntercept(f *testing.F) {
 	f.Add(uint8(wiretype.Ping), []byte(`{"seq":1}`), true)
 	a, b := net.Pipe()
 	f.Cleanup(func() { _ = a.Close(); _ = b.Close() })
-	conn, err := controlwire.NewConn(a, controlwire.ConnOptions{})
+	conn, err := controlwire.NewConn(StreamSignal(a), controlwire.ConnOptions{})
 	if err != nil {
 		f.Fatal(err)
 	}

@@ -20,8 +20,8 @@ type TraitsKey = nat.TraitsKey
 
 // TraitsMemory is the cross-session traits memory. The coordinator calls
 // Apply(k, current) when it merges a client's probe_report with natprobe's
-// records, Recall(k) when it merges an early report of a warm start
-// (coord.Config.Warm), and Observe(k, final, succeeded) when a session ends,
+// records, Recall(k) when it merges the early report of a warm start, and
+// Observe(k, final, succeeded) when a session ends,
 // with the session's direct measurements. A nil TraitsMemory turns the
 // memory off.
 // Callers may provide their own implementation, for example a persistent

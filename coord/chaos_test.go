@@ -31,7 +31,7 @@ func TestChaosRandom(t *testing.T) {
 		ending := rng.IntN(3)
 		ok := t.Run("", func(t *testing.T) {
 			r := newRig(t)
-			p := r.pair(SessionOptions{ClientKeys: [2]string{"vis", "prov"}})
+			p := r.pair(sessionOptions{ClientKeys: [2]string{"vis", "prov"}})
 			cx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
 			drained := make(chan struct{}, 2)
@@ -60,7 +60,7 @@ func TestChaosRandom(t *testing.T) {
 			default:
 				for range 20 {
 					r.clk.Advance(5 * time.Second)
-					if p.s.Snapshot().State == StateClosed {
+					if p.s.Snapshot().State == stateClosed {
 						break
 					}
 				}

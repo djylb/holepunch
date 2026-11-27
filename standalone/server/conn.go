@@ -12,7 +12,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/djylb/holepunch/coord"
+	"github.com/djylb/holepunch"
 	"github.com/djylb/holepunch/protocol"
 	"github.com/djylb/holepunch/standalone/broker"
 	"github.com/djylb/holepunch/standalone/internal/life"
@@ -88,7 +88,7 @@ func (s *Server) serveOpen(st *stream, m *proto.Open) {
 		mode = protocol.ModeBackground
 	}
 	sess, err := s.cfg.Broker.Open(broker.OpenRequest{
-		Mode: mode, HostID: m.HostID, DialerID: m.DialerID, Metadata: m.Metadata, ClientKey: clientKey(st.raw),
+		Mode: mode, HostID: m.HostID, DialerID: m.DialerID, Metadata: m.Metadata, Peer: ingressPeer(st),
 	})
 	if err != nil {
 		s.refuseErr(st, err)
@@ -117,19 +117,26 @@ func (s *Server) serveJoin(st *stream, m *proto.Join) {
 func (s *Server) reply(st *stream, sess *broker.Session) bool {
 	info := sess.Info()
 	if err := proto.Write(st.conn, &info, s.cfg.WriteTimeout); err != nil {
-		sess.Abort(protocol.ReasonControlInterrupted, "session_info_write")
+		sess.Cancel()
 		s.log.Debug("session info write failed", "session", sess.ID(), "err", err)
 		return false
 	}
 	return true
 }
 
-// attach hands the stream over for good; Attach takes it even on failure.
+// attach transfers ownership once the application response has been written.
 func (s *Server) attach(st *stream, sess *broker.Session, role protocol.Role) {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		sess.Cancel()
+		return
+	}
+	delete(s.conns, st)
 	st.handedOver = true
-	s.untrack(st)
-	if err := sess.Attach(role, st.conn, coord.AttachOptions{Security: s.cfg.Security}); err != nil {
-		s.log.Debug("attach failed", "session", sess.ID(), "role", role, "err", err)
+	s.mu.Unlock()
+	if err := sess.Offer(role, holepunch.StreamSignal(st.conn)); err != nil {
+		s.log.Debug("stream offer failed", "request", sess.ID(), "role", role, "err", err)
 	}
 }
 
@@ -188,7 +195,7 @@ func (s *Server) refuseErr(st *stream, err error) {
 	detail := ""
 	var ve *protocol.ValidationError
 	if code == proto.CodeInvalidRequest && !life.IsPanic(err) && errors.As(err, &ve) {
-		detail = ve.Detail
+		detail = string(ve.Detail)
 	}
 	s.refuse(st, code, detail)
 }
@@ -206,7 +213,7 @@ func codeOf(err error) proto.Code {
 	switch {
 	case life.IsPanic(err):
 		return proto.CodeInternal
-	case errors.Is(err, broker.ErrClosed), errors.Is(err, coord.ErrClosed):
+	case errors.Is(err, broker.ErrClosed), errors.Is(err, holepunch.ErrClosed):
 		return proto.CodeShutdown
 	case errors.Is(err, broker.ErrInvalidRequest), errors.As(err, &ve) && ve.Reason == protocol.ReasonInvalidArgument:
 		return proto.CodeInvalidRequest
@@ -214,7 +221,7 @@ func codeOf(err error) proto.Code {
 		return proto.CodeHostNotFound
 	case errors.Is(err, broker.ErrHostExists):
 		return proto.CodeHostExists
-	case errors.Is(err, broker.ErrRegistryFull), errors.Is(err, coord.ErrBusy):
+	case errors.Is(err, broker.ErrRegistryFull), errors.Is(err, broker.ErrPendingFull):
 		return proto.CodeBusy
 	case errors.Is(err, broker.ErrRefused):
 		return proto.CodeUnauthorized
@@ -240,6 +247,24 @@ func sanitize(msg string) string {
 		}
 	}
 	return msg
+}
+
+// ingressPeer binds the dialer to a verified client certificate when present,
+// and otherwise to the transport source admitted by the server. Only the
+// digest is forwarded to the registered host.
+func ingressPeer(st *stream) holepunch.PeerID {
+	if tc, ok := st.conn.(*tls.Conn); ok {
+		if verified := tc.ConnectionState().VerifiedChains; len(verified) > 0 && len(verified[0]) > 0 {
+			digest := sha256.Sum256(verified[0][0].Raw)
+			return digest[:]
+		}
+	}
+	source := clientKey(st.raw)
+	if source == "" {
+		return nil
+	}
+	digest := sha256.Sum256([]byte(source))
+	return digest[:]
 }
 
 // clientKey is the dialer's key for the coordinator's per-key limits: its

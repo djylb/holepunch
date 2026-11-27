@@ -52,7 +52,7 @@ type vcase struct {
 	msg    Message
 	ok     bool
 	reason Reason // when !ok; default protocol_violation
-	detail string // when !ok and set: the expected detail (field path)
+	detail Detail // when !ok and set: the expected detail (field path)
 }
 
 func checkValidate(t *testing.T, cases []vcase) {
@@ -326,8 +326,8 @@ func TestValidateClientMessages(t *testing.T) {
 		{"progress_stage_case", prog(func(m *Progress) { m.Stage = "Fire" }), false, "", "stage"},
 		{"progress_status", prog(func(m *Progress) { m.Status = "warn" }), false, "", "status"},
 		{"progress_round_9", prog(func(m *Progress) { m.Round = 9 }), false, "", "round"},
-		{"progress_detail_128", prog(func(m *Progress) { m.Detail = strings.Repeat("d", 128) }), true, "", ""},
-		{"progress_detail_129", prog(func(m *Progress) { m.Detail = strings.Repeat("d", 129) }), false, "", "detail"},
+		{"progress_detail_128", prog(func(m *Progress) { m.Detail = Detail(strings.Repeat("d", 128)) }), true, "", ""},
+		{"progress_detail_129", prog(func(m *Progress) { m.Detail = Detail(strings.Repeat("d", 129)) }), false, "", "detail"},
 		{"progress_meta_64", prog(func(m *Progress) { m.Meta = map[string]string{"k": strings.Repeat("v", 64)} }), true, "", ""},
 		{"progress_meta_65", prog(func(m *Progress) { m.Meta = map[string]string{"k": strings.Repeat("v", 65)} }), false, "", "meta"},
 		{"progress_meta_17_keys_truncated_not_rejected", prog(func(m *Progress) {
@@ -362,8 +362,8 @@ func TestValidateAssistAbort(t *testing.T) {
 		{"abort_code_empty_ok", abort(func(m *Abort) { m.Reason = "" }), true, "", ""},
 		{"abort_code_unknown_ok", abort(func(m *Abort) { m.Reason = "future_code" }), true, "", ""},
 		{"abort_code_syntax", abort(func(m *Abort) { m.Reason = "Server Busy" }), false, "", "code"},
-		{"abort_detail_256", abort(func(m *Abort) { m.Detail = strings.Repeat("d", 256) }), true, "", ""},
-		{"abort_detail_257", abort(func(m *Abort) { m.Detail = strings.Repeat("d", 257) }), false, "", "detail"},
+		{"abort_detail_256", abort(func(m *Abort) { m.Detail = Detail(strings.Repeat("d", 256)) }), true, "", ""},
+		{"abort_detail_257", abort(func(m *Abort) { m.Detail = Detail(strings.Repeat("d", 257)) }), false, "", "detail"},
 	})
 }
 
@@ -384,7 +384,7 @@ func TestAssistDirections(t *testing.T) {
 		f(&m)
 		return m
 	}
-	relayed := func(name string, m Assist, ok bool, detail string) {
+	relayed := func(name string, m Assist, ok bool, detail Detail) {
 		t.Helper()
 		err := m.ValidateRelayed()
 		var verr *ValidationError
@@ -542,7 +542,7 @@ func TestValidateResults(t *testing.T) {
 		}), false, "", "extra_paths[0].kind"},
 		{"pr_fail", pr(func(m *PunchResult) { m.OK, m.Reason, m.Path, m.Phase = false, ReasonProbeTimeout, nil, PhaseFailed }), true, "", ""},
 		{"pr_phase", pr(func(m *PunchResult) { m.Phase = "finished" }), false, "", "phase"},
-		{"pr_detail_257", pr(func(m *PunchResult) { m.Detail = strings.Repeat("d", 257) }), false, "", "detail"},
+		{"pr_detail_257", pr(func(m *PunchResult) { m.Detail = Detail(strings.Repeat("d", 257)) }), false, "", "detail"},
 		{"pr_traits_2", pr(func(m *PunchResult) { v6 := tu; v6.Family = FamilyUDP6; m.Traits = []TraitsUpdate{tu, v6} }), true, "", ""},
 		{"pr_traits_dup", pr(func(m *PunchResult) { m.Traits = repeat(tu, 2) }), false, "", "traits[1].family"},
 		{"pr_code_unknown", pr(func(m *PunchResult) { m.OK, m.Reason, m.Phase = false, "probe_failed", PhaseFailed }), false, "", "code"},

@@ -33,8 +33,8 @@ func (rt *runtime) prepare(sum stamped[protocol.ProbeSummary]) error {
 	if rt.start.Policy != nil {
 		startBudget = rt.start.Policy.Budget
 	}
-	if rt.opts.Policy != nil {
-		localBudget = rt.opts.Policy.Budget
+	if rt.opts.Sockets.Limits != nil {
+		localBudget = rt.opts.Sockets.Limits.Budget
 	}
 	rt.sessBudget = protocol.TightenBudget(startBudget, s.Plan.Budget, localBudget)
 	rt.sender.setBudget(rt.sessBudget)
@@ -157,6 +157,6 @@ func (rt *runtime) startHairpin(w *worker) {
 		if v != protocol.TriTrue {
 			status = protocol.StatusFail
 		}
-		rt.progress(progressEvent{stage: stageHairpinResult, status: status, detail: v.String(), family: w.fam})
+		rt.progress(progressEvent{stage: stageHairpinResult, status: status, detail: protocol.Detail(v.String()), family: w.fam})
 	})
 }

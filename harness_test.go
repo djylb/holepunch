@@ -77,7 +77,7 @@ func (w *world) pipe(h *nattest.Host, delay time.Duration) (client, server *natt
 
 // clientOpts are the options of a test client on host h.
 func clientOpts(h *nattest.Host) Options {
-	return Options{ControlSecurity: protocol.ControlSecurityInsecureForTesting, Network: h, TransportMode: "quic"}
+	return Options{Env: Env{Net: h}, TransportMode: "quic"}
 }
 
 // srvLink is the server end of one control link, driven by a test script.
@@ -94,7 +94,7 @@ type srvLink struct {
 func newSrvLink(t *testing.T, nc net.Conn) *srvLink {
 	t.Helper()
 	l := &srvLink{t: t, frames: make(chan controlwire.Frame, 256), done: make(chan struct{})}
-	c, err := controlwire.NewConn(nc, controlwire.ConnOptions{Side: controlwire.SideServer, WriteTimeout: 3 * time.Second})
+	c, err := controlwire.NewConn(StreamSignal(nc), controlwire.ConnOptions{Side: controlwire.SideServer, WriteTimeout: 3 * time.Second})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -201,7 +201,7 @@ type attachResult struct {
 func runClient(ctx context.Context, nc net.Conn, o Options) <-chan attachResult {
 	ch := make(chan attachResult, 1)
 	go func() {
-		s, err := Punch(ctx, nc, o)
+		s, err := Punch(ctx, StreamSignal(nc), o)
 		ch <- attachResult{s, err, time.Now()}
 	}()
 	return ch

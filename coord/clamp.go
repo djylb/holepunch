@@ -31,7 +31,7 @@ type sideClamp struct {
 // expansion — the client stops at the grant and the audit reads the grant — and
 // admission dropping targets leaves it above, which only charges the key's
 // quota a little more.
-func (s *Session) clampSidesLocked(c sideClamp, sides []protocol.FamilySide) ([]protocol.FamilySide, bool) {
+func (s *session) clampSidesLocked(c sideClamp, sides []protocol.FamilySide) ([]protocol.FamilySide, bool) {
 	k, r, lim, caps := c.k, c.r, c.lim, c.caps
 	var out []protocol.FamilySide
 	active := false
@@ -115,7 +115,7 @@ func (s *Session) clampSidesLocked(c sideClamp, sides []protocol.FamilySide) ([]
 
 // lowTTLOK reports whether low-TTL stages are allowed for the side: the
 // host can set the TTL for the family and the policy does not forbid it.
-func (s *Session) lowTTLOK(caps protocol.ClientCaps, fam protocol.Family) bool {
+func (s *session) lowTTLOK(caps protocol.ClientCaps, fam protocol.Family) bool {
 	if p := s.starts[0].Policy; p.LowTTL != nil && !*p.LowTTL || s.ablate.NoRoleAssign {
 		return false
 	}
@@ -136,7 +136,7 @@ func (s *Session) lowTTLOK(caps protocol.ClientCaps, fam protocol.Family) bool {
 // family unverified: NoObserver mode) or 4 distinct public targets. It reports
 // whether a stage that sends is left and how many distinct targets the
 // stages aim at.
-func (s *Session) clampStagesLocked(c sideClamp, fam protocol.Family, stages []protocol.Stage, ttlOK bool) ([]protocol.Stage, bool, int) {
+func (s *session) clampStagesLocked(c sideClamp, fam protocol.Family, stages []protocol.Stage, ttlOK bool) ([]protocol.Stage, bool, int) {
 	k, p, now := c.k, 1-c.r, c.now
 	var out []protocol.Stage
 	sends := false
@@ -259,7 +259,7 @@ func (s *Session) clampStagesLocked(c sideClamp, fam protocol.Family, stages []p
 // capFreshLocked keeps a fresh stage within the sockets left beside the
 // side's own: its count is cut to room, and the stage is dropped
 // with no room at all. It reports whether a stage that sends is left.
-func (s *Session) capFreshLocked(k int, stages []protocol.Stage, room int) ([]protocol.Stage, bool) {
+func (s *session) capFreshLocked(k int, stages []protocol.Stage, room int) ([]protocol.Stage, bool) {
 	out := stages[:0]
 	sends := false
 	for _, sg := range stages {
@@ -277,7 +277,7 @@ func (s *Session) capFreshLocked(k int, stages []protocol.Stage, room int) ([]pr
 }
 
 // capU16 clamps v to hi and counts a change.
-func (s *Session) capU16(k int, field string, v uint16, hi int) uint16 {
+func (s *session) capU16(k int, field string, v uint16, hi int) uint16 {
 	if int(v) <= hi {
 		return v
 	}
@@ -288,7 +288,7 @@ func (s *Session) capU16(k int, field string, v uint16, hi int) uint16 {
 // admitDirectLocked decides whether a Direct target may be sent to side
 // 1−p, that is whether a is an address of side p it may aim at
 // (admitDirect). Refusals are counted and reported.
-func (s *Session) admitDirectLocked(p int, fam protocol.Family, a netip.AddrPort, k int, now time.Duration) admitVerdict {
+func (s *session) admitDirectLocked(p int, fam protocol.Family, a netip.AddrPort, k int, now time.Duration) admitVerdict {
 	v, rule := s.st.adm.admitDirect(p, fam, a)
 	if v == admitRejected {
 		s.rejectedLocked(k, rule, a, now)
@@ -298,7 +298,7 @@ func (s *Session) admitDirectLocked(p int, fam protocol.Family, a netip.AddrPort
 
 // admitIPLocked decides whether a predict, random, fresh or window IP of
 // side p may be aimed at (admitIP). Refusals are counted and reported.
-func (s *Session) admitIPLocked(p int, fam protocol.Family, ip netip.Addr, k int, now time.Duration) bool {
+func (s *session) admitIPLocked(p int, fam protocol.Family, ip netip.Addr, k int, now time.Duration) bool {
 	ok, rule := s.st.adm.admitIP(p, fam, ip)
 	if !ok {
 		s.rejectedLocked(k, rule, netip.AddrPortFrom(ip, 0), now)

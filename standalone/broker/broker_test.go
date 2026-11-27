@@ -1,21 +1,24 @@
 package broker
 
 import (
+	"bytes"
+	"context"
 	"errors"
-	"io"
 	"net"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/djylb/holepunch"
 	"github.com/djylb/holepunch/coord"
-	"github.com/djylb/holepunch/internal/goroutines"
+	"github.com/djylb/holepunch/holepunchtest"
 	"github.com/djylb/holepunch/protocol"
 	"github.com/djylb/holepunch/standalone/internal/life"
 	"github.com/djylb/holepunch/standalone/proto"
+	"github.com/djylb/timeshim"
 )
 
-func TestMain(m *testing.M) { goroutines.VerifyTestMain(m) }
+func TestMain(m *testing.M) { holepunchtest.VerifyTestMain(m) }
 
 // signal is a broker.Signal that records what the broker tells the host.
 type signal struct {
@@ -26,7 +29,7 @@ type signal struct {
 	panics   bool
 }
 
-func (s *signal) Notify(in proto.Incoming) error {
+func (s *signal) Notify(_ context.Context, in proto.Incoming) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.panics {
@@ -61,23 +64,27 @@ func (s *signal) revocations() int {
 	return s.revoked
 }
 
-// rig is a broker in NoObserver mode (no natprobe) with its results.
+type completed struct {
+	id  string
+	err error
+}
+
 type rig struct {
 	b       *Broker
-	results chan coord.Result
+	results chan completed
 }
 
 func newRig(t *testing.T, mutate func(*Config)) *rig {
 	t.Helper()
-	r := &rig{results: make(chan coord.Result, 16)}
-	cfg := Config{Coord: coord.Config{
-		NoObserver: true,
-		OnResult:   func(res coord.Result) { r.results <- res },
-	}}
+	r := &rig{results: make(chan completed, 1)}
+	cfg := Config{
+		Host:     coord.HostConfig{NoObserver: true, Policy: holepunchtest.AllowAll()},
+		OnResult: func(id string, _ coord.PairResult, err error) { r.results <- completed{id, err} },
+	}
 	if mutate != nil {
 		mutate(&cfg)
 	}
-	b, err := New(cfg)
+	b, err := New(t.Context(), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,15 +93,15 @@ func newRig(t *testing.T, mutate func(*Config)) *rig {
 	return r
 }
 
-func (r *rig) result(t *testing.T) coord.Result {
+func (r *rig) result(t *testing.T) completed {
 	t.Helper()
 	select {
 	case res := <-r.results:
 		return res
 	case <-time.After(5 * time.Second):
-		t.Fatal("no result")
+		t.Fatal("no pair result")
+		return completed{}
 	}
-	return coord.Result{}
 }
 
 func (r *rig) register(t *testing.T, id string) (*Host, *signal) {
@@ -107,35 +114,26 @@ func (r *rig) register(t *testing.T, id string) (*Host, *signal) {
 	return h, sig
 }
 
-// link returns the session end of a control link whose client end is
-// drained, so that the coordinator's writes never block.
-func link(t *testing.T) net.Conn {
-	t.Helper()
-	a, b := net.Pipe()
-	go func() { _, _ = io.Copy(io.Discard, b) }()
-	t.Cleanup(func() {
-		_ = a.Close()
-		_ = b.Close()
-	})
-	return a
-}
-
-var insecure = coord.AttachOptions{Security: protocol.ControlSecurityInsecureForTesting}
-
-// TestOpenJoinAttach: the dialer's open reaches the host as an Incoming with a
-// ticket; the ticket joins the same session once; both streams attach; the
-// end of the session is forgotten and still reported to OnResult.
-func TestOpenJoinAttach(t *testing.T) {
+// TestOpenJoinPair matches the two inbound signals, binds their identities and
+// reports completion under the broker request ID.
+func TestOpenJoinPair(t *testing.T) {
+	identity := holepunch.PeerID{0, 0xff, 2}
+	admitted := make(chan [2]holepunch.PeerID, 1)
 	r := newRig(t, func(c *Config) {
+		c.Host.Policy = holepunch.PolicyFuncs{Pair: func(_ context.Context, a, b holepunch.PeerID) error {
+			admitted <- [2]holepunch.PeerID{a, b}
+			return nil
+		}}
 		c.Authorize = func(req OpenRequest, h HostInfo) (proto.AccessPolicy, error) {
 			if h.HostID != "office" || h.Metadata["os"] != "linux" || req.DialerID != "laptop" {
 				return proto.AccessPolicy{}, errors.New("unexpected request")
 			}
+			req.Peer[1] = 0x42 // policy owns the ID it receives
 			return proto.AccessPolicy{Targets: []string{"DB.internal:5432"}}, nil
 		}
 	})
 	h, sig := r.register(t, "office")
-	s, err := r.b.Open(OpenRequest{HostID: "office", DialerID: "laptop", Metadata: map[string]string{"user": "ann"}, ClientKey: "ip:1.2.3.4"})
+	s, err := r.b.Open(OpenRequest{HostID: "office", DialerID: "laptop", Metadata: map[string]string{"user": "ann"}, Peer: identity})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,6 +143,11 @@ func TestOpenJoinAttach(t *testing.T) {
 		len(info.Policy.Targets) != 1 || info.Policy.Targets[0] != "db.internal:5432" {
 		t.Fatalf("info %+v", info)
 	}
+	if !bytes.Equal(info.DialerPeer, identity) {
+		t.Fatal("request identity lost")
+	}
+	identity[1] = 0
+	info.DialerPeer[1] = 0
 	info.HostMetadata["os"] = "changed"
 	if s.Info().HostMetadata["os"] != "linux" {
 		t.Fatal("Info shares its maps")
@@ -173,24 +176,36 @@ func TestOpenJoinAttach(t *testing.T) {
 	if _, err := r.b.Join(s.ID(), in.Ticket); !errors.Is(err, ErrSessionNotFound) {
 		t.Fatalf("second join: %v", err)
 	}
-	if snap := r.b.Snapshot(); snap.Pending != 0 {
-		t.Fatalf("pending %d", snap.Pending)
+	if snap := r.b.Snapshot(); snap.Pending != 1 {
+		t.Fatalf("join ticket prematurely released reservation: %+v", snap)
 	}
 
-	dial := link(t)
-	host := link(t)
-	if err := s.Attach(protocol.RoleInitiator, dial, insecure); err != nil {
+	dial, a := holepunchtest.SignalPair()
+	host, b := holepunchtest.SignalPair()
+	t.Cleanup(func() { _ = a.Close(); _ = b.Close() })
+	if err := s.Offer(protocol.RoleInitiator, dial); err != nil {
 		t.Fatal(err)
 	}
-	if err := js.Attach(protocol.RoleResponder, host, insecure); err != nil {
+	select {
+	case <-admitted:
+		t.Fatal("Host.Pair ran before both signals arrived")
+	default:
+	}
+	if err := js.Offer(protocol.RoleResponder, host); err != nil {
 		t.Fatal(err)
 	}
-	if snap := s.Coord().Snapshot(); !snap.Attached[0] || !snap.Attached[1] {
-		t.Fatalf("coord %+v", snap)
+	select {
+	case ids := <-admitted:
+		if !bytes.Equal(ids[0], []byte{0, 0xff, 2}) || string(ids[1]) != "office" {
+			t.Fatal("incorrect pair identity")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Host.Pair did not authorize matched streams")
 	}
-	s.Abort(protocol.ReasonCanceled, "test")
+	_ = a.Close()
+	_ = b.Close()
 	res := r.result(t)
-	if res.SessionID != s.ID() || res.Reason != protocol.ReasonCanceled || res.Labels["host_id"] != "office" || res.Labels["dialer_id"] != "laptop" {
+	if res.id != s.ID() || res.err == nil {
 		t.Fatalf("result %+v", res)
 	}
 	if snap := r.b.Snapshot(); snap.Sessions != 0 || snap.Hosts[0].Sessions != 0 {
@@ -201,28 +216,31 @@ func TestOpenJoinAttach(t *testing.T) {
 	}
 }
 
-// TestAttachAfterClose: once the broker is closed, Attach refuses and still
+// TestOfferAfterClose: once the broker is closed, Offer refuses and still
 // takes the stream: it is closed, never left to the caller.
-func TestAttachAfterClose(t *testing.T) {
+func TestOfferAfterClose(t *testing.T) {
 	r := newRig(t, nil)
 	r.register(t, "office")
-	s, err := r.b.Open(OpenRequest{HostID: "office"})
+	s, err := r.b.Open(OpenRequest{HostID: "office", Peer: []byte("dialer")})
 	if err != nil {
+		t.Fatal(err)
+	}
+	waiting, peer := net.Pipe()
+	defer func() { _ = peer.Close() }()
+	if err := s.Offer(protocol.RoleInitiator, holepunch.StreamSignal(waiting)); err != nil {
 		t.Fatal(err)
 	}
 	if err := r.b.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if res := r.result(t); res.Reason != protocol.ReasonServerShutdown {
-		t.Fatalf("result %+v", res)
-	}
+	assertClosed(t, peer)
 	a, b := net.Pipe()
 	defer func() { _ = b.Close() }()
-	if err := s.Attach(protocol.RoleInitiator, a, insecure); err == nil {
-		t.Fatal("attach after close accepted")
+	if err := s.Offer(protocol.RoleInitiator, holepunch.StreamSignal(a)); err == nil {
+		t.Fatal("offer after close accepted")
 	}
 	assertClosed(t, b)
-	if _, err := r.b.Open(OpenRequest{HostID: "office"}); !errors.Is(err, ErrClosed) {
+	if _, err := r.b.Open(OpenRequest{HostID: "office", Peer: []byte("dialer")}); !errors.Is(err, ErrClosed) {
 		t.Fatalf("open after close: %v", err)
 	}
 	if _, err := r.b.Register(Registration{HostID: "x"}, &signal{}); !errors.Is(err, ErrClosed) {
@@ -242,43 +260,43 @@ func assertClosed(t *testing.T, far net.Conn) {
 	}
 }
 
-// TestAttachFailureAborts: a stream the coordinator refuses (here: not
-// vouched for, insecure_control) is closed and the session aborted.
-func TestAttachFailureAborts(t *testing.T) {
+// TestDuplicateOffer checks ownership of an extra stream for a role.
+func TestDuplicateOffer(t *testing.T) {
 	r := newRig(t, nil)
 	r.register(t, "office")
-	s, err := r.b.Open(OpenRequest{HostID: "office"})
+	s, err := r.b.Open(OpenRequest{HostID: "office", Peer: []byte("dialer")})
 	if err != nil {
 		t.Fatal(err)
 	}
-	a, b := net.Pipe()
-	defer func() { _ = b.Close() }()
-	if err := s.Attach(protocol.RoleInitiator, a, coord.AttachOptions{}); !invalidArgument(err) {
-		t.Fatalf("attach: %v", err)
+	first, peer := net.Pipe()
+	defer func() { _ = peer.Close() }()
+	if err := s.Offer(protocol.RoleInitiator, holepunch.StreamSignal(first)); err != nil {
+		t.Fatal(err)
 	}
-	assertClosed(t, b)
-	if res := r.result(t); res.Reason != protocol.ReasonInvalidArgument || res.Detail != "attach_failed" {
-		t.Fatalf("result %+v", res)
+	extra, far := net.Pipe()
+	defer func() { _ = far.Close() }()
+	if err := s.Offer(protocol.RoleInitiator, holepunch.StreamSignal(extra)); err == nil {
+		t.Fatal("duplicate offer accepted")
 	}
-	if err := s.Attach(protocol.RoleResponder, nil, insecure); err == nil {
-		t.Fatal("nil conn attached")
-	}
+	assertClosed(t, far)
+	s.Cancel()
+	assertClosed(t, peer)
 }
 
 // TestTakeover: a live host ID is taken over only with its credential; the
 // old registration is revoked and its unjoined sessions aborted, while a
-// joined one runs on.
+// request with a consumed ticket but missing streams also expires.
 func TestTakeover(t *testing.T) {
 	r := newRig(t, nil)
 	old, oldSig := r.register(t, "office")
-	joined, err := r.b.Open(OpenRequest{HostID: "office"})
+	joined, err := r.b.Open(OpenRequest{HostID: "office", Peer: []byte("dialer")})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := r.b.Join(joined.ID(), oldSig.last(t).Ticket); err != nil {
 		t.Fatal(err)
 	}
-	pending, err := r.b.Open(OpenRequest{HostID: "office"})
+	pending, err := r.b.Open(OpenRequest{HostID: "office", Peer: []byte("dialer")})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -299,18 +317,17 @@ func TestTakeover(t *testing.T) {
 	if oldSig.revocations() != 1 {
 		t.Fatal("old link not revoked")
 	}
-	res := r.result(t)
-	if res.SessionID != pending.ID() || res.Reason != protocol.ReasonPeerOffline || res.Detail != "host_replaced" {
-		t.Fatalf("pending session %+v", res)
+	if joined.ID() == pending.ID() {
+		t.Fatal("duplicate request IDs")
 	}
-	if st := joined.Coord().Snapshot().State; st == coord.StateClosed {
-		t.Fatal("joined session aborted")
+	if _, err := r.b.Join(pending.ID(), oldSig.last(t).Ticket); !errors.Is(err, ErrSessionNotFound) {
+		t.Fatalf("old ticket remains usable: %v", err)
 	}
 	old.Close() // the old link ends later: the new registration stays
-	if snap := r.b.Snapshot(); len(snap.Hosts) != 1 || snap.Sessions != 1 {
+	if snap := r.b.Snapshot(); len(snap.Hosts) != 1 || snap.Sessions != 0 {
 		t.Fatalf("snapshot %+v", snap)
 	}
-	s, err := r.b.Open(OpenRequest{HostID: "office"})
+	s, err := r.b.Open(OpenRequest{HostID: "office", Peer: []byte("dialer")})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -324,19 +341,22 @@ func TestTakeover(t *testing.T) {
 func TestHostClose(t *testing.T) {
 	r := newRig(t, nil)
 	h, sig := r.register(t, "office")
-	s, err := r.b.Open(OpenRequest{HostID: "office"})
+	s, err := r.b.Open(OpenRequest{HostID: "office", Peer: []byte("dialer")})
 	if err != nil {
+		t.Fatal(err)
+	}
+	first, peer := net.Pipe()
+	defer func() { _ = peer.Close() }()
+	if err := s.Offer(protocol.RoleInitiator, holepunch.StreamSignal(first)); err != nil {
 		t.Fatal(err)
 	}
 	h.Close()
 	h.Close()
-	if res := r.result(t); res.SessionID != s.ID() || res.Reason != protocol.ReasonPeerOffline || res.Detail != "host_disconnected" {
-		t.Fatalf("result %+v", res)
-	}
+	assertClosed(t, peer)
 	if _, err := r.b.Join(s.ID(), sig.last(t).Ticket); !errors.Is(err, ErrSessionNotFound) {
 		t.Fatalf("join after host close: %v", err)
 	}
-	if _, err := r.b.Open(OpenRequest{HostID: "office"}); !errors.Is(err, ErrHostNotFound) {
+	if _, err := r.b.Open(OpenRequest{HostID: "office", Peer: []byte("dialer")}); !errors.Is(err, ErrHostNotFound) {
 		t.Fatalf("open: %v", err)
 	}
 	if sig.revocations() != 0 {
@@ -359,12 +379,9 @@ func TestNotifyFailure(t *testing.T) {
 			if _, err := r.b.Register(Registration{HostID: "office"}, sig); err != nil {
 				t.Fatal(err)
 			}
-			_, err := r.b.Open(OpenRequest{HostID: "office"})
+			_, err := r.b.Open(OpenRequest{HostID: "office", Peer: []byte("dialer")})
 			if !errors.Is(err, ErrHostNotFound) || life.IsPanic(err) != (name != "error") {
 				t.Fatalf("open: %v", err)
-			}
-			if res := r.result(t); res.Reason != protocol.ReasonPeerOffline || res.Detail != "host_unreachable" {
-				t.Fatalf("result %+v", res)
 			}
 			if snap := r.b.Snapshot(); snap.Sessions != 0 {
 				t.Fatalf("snapshot %+v", snap)
@@ -399,7 +416,7 @@ func TestAuthorize(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			r := newRig(t, func(cfg *Config) { cfg.Authorize = c.fn })
 			r.register(t, "office")
-			_, err := r.b.Open(OpenRequest{HostID: "office"})
+			_, err := r.b.Open(OpenRequest{HostID: "office", Peer: []byte("dialer")})
 			if err == nil || c.want != nil && !errors.Is(err, c.want) {
 				t.Fatalf("open: %v", err)
 			}
@@ -414,7 +431,7 @@ func TestAuthorize(t *testing.T) {
 		}
 	})
 	r.register(t, "office")
-	s, err := r.b.Open(OpenRequest{HostID: "office"})
+	s, err := r.b.Open(OpenRequest{HostID: "office", Peer: []byte("dialer")})
 	if err != nil || s.Info().Policy.Targets != nil {
 		t.Fatalf("empty policy: %v %+v", err, s)
 	}
@@ -436,34 +453,154 @@ func TestRequestValidation(t *testing.T) {
 	if _, err := r.b.Register(Registration{HostID: "h2"}, &signal{}); !errors.Is(err, ErrRegistryFull) {
 		t.Fatalf("full: %v", err)
 	}
-	for _, req := range []OpenRequest{{HostID: ""}, {HostID: "h1", DialerID: "bad id"}} {
+	for _, req := range []OpenRequest{{HostID: "", Peer: []byte("dialer")}, {HostID: "h1", DialerID: "bad id", Peer: []byte("dialer")}, {HostID: "h1"}} {
 		if _, err := r.b.Open(req); !errors.Is(err, ErrInvalidRequest) {
 			t.Fatalf("%+v: %v", req, err)
 		}
 	}
-	if _, err := r.b.Open(OpenRequest{HostID: "h2"}); !errors.Is(err, ErrHostNotFound) {
+	if _, err := r.b.Open(OpenRequest{HostID: "h2", Peer: []byte("dialer")}); !errors.Is(err, ErrHostNotFound) {
 		t.Fatalf("unknown host: %v", err)
 	}
 }
 
-// TestCoordLimits: the coordinator's refusals pass through Open.
-func TestCoordLimits(t *testing.T) {
-	r := newRig(t, func(c *Config) { c.Coord.Limits.MaxPerResponderKey = 1 })
-	r.register(t, "office")
-	if _, err := r.b.Open(OpenRequest{HostID: "office"}); err != nil {
+func TestPendingLimitAndExpiry(t *testing.T) {
+	clk := timeshim.NewFake(time.Unix(100, 0))
+	const timeout = time.Minute
+	r := newRig(t, func(c *Config) { c.Host.Env.Clock = clk; c.MaxPending = 1; c.JoinTimeout = timeout })
+	_, link := r.register(t, "office")
+	req := OpenRequest{HostID: "office", Peer: []byte("caller")}
+	first, err := r.b.Open(req)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := r.b.Open(OpenRequest{HostID: "office"}); !errors.Is(err, coord.ErrBusy) {
-		t.Fatalf("second open: %v", err)
+	a, b := net.Pipe()
+	defer func() { _ = b.Close() }()
+	if err := first.Offer(protocol.RoleInitiator, holepunch.StreamSignal(a)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.b.Join(first.ID(), link.last(t).Ticket); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.b.Open(req); !errors.Is(err, ErrPendingFull) {
+		t.Fatalf("pending limit: %v", err)
+	}
+	clk.Advance(timeout)
+	assertClosed(t, b)
+	if snap := r.b.Snapshot(); snap.Sessions != 0 || snap.Pending != 0 {
+		t.Fatalf("expired request retained: %+v", snap)
+	}
+	late, far := net.Pipe()
+	defer func() { _ = far.Close() }()
+	if err := first.Offer(protocol.RoleResponder, holepunch.StreamSignal(late)); err == nil {
+		t.Fatal("late responder accepted")
+	}
+	assertClosed(t, far)
+	next, err := r.b.Open(req)
+	if err != nil || next.ID() == first.ID() {
+		t.Fatalf("next open did not reuse capacity: %v", err)
 	}
 }
 
+// A dialer cannot bypass the rendezvous cap by stalling its authorization
+// callback. Time awaiting authorization counts against the same join budget.
+func TestPendingAdmissionDuringAuthorization(t *testing.T) {
+	clk := timeshim.NewFake(time.Unix(100, 0))
+	entered, unblock := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(unblock) })
+	r := newRig(t, func(c *Config) {
+		c.Host.Env.Clock = clk
+		c.MaxPending = 1
+		c.JoinTimeout = time.Minute
+		c.Authorize = func(OpenRequest, HostInfo) (proto.AccessPolicy, error) {
+			select {
+			case <-entered:
+				return proto.AccessPolicy{}, errors.New("second authorization admitted")
+			default:
+				close(entered)
+			}
+			<-unblock
+			return proto.AccessPolicy{}, nil
+		}
+	})
+	_, host := r.register(t, "office")
+	req := OpenRequest{HostID: "office", Peer: []byte("dialer")}
+	done := make(chan error, 1)
+	go func() { _, err := r.b.Open(req); done <- err }()
+	defer release()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("authorization did not start")
+	}
+	if _, err := r.b.Open(req); !errors.Is(err, ErrPendingFull) {
+		t.Fatalf("pending reservation: %v", err)
+	}
+	clk.Advance(time.Minute)
+	release()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expired open: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("expired open did not finish")
+	}
+	host.mu.Lock()
+	defer host.mu.Unlock()
+	if len(host.incoming) != 0 {
+		t.Fatal("expired authorization created a ticket")
+	}
+}
+
+// waitingLink has received its registration but cannot send Incoming yet.
+type waitingLink struct {
+	signal
+	entered chan struct{}
+}
+
+func (l *waitingLink) Notify(ctx context.Context, _ proto.Incoming) error {
+	close(l.entered)
+	<-ctx.Done()
+	return context.Cause(ctx)
+}
+
+func TestPendingExpiryInterruptsNotify(t *testing.T) {
+	clk := timeshim.NewFake(time.Unix(100, 0))
+	r := newRig(t, func(c *Config) { c.Host.Env.Clock = clk; c.JoinTimeout = time.Minute; c.MaxPending = 1 })
+	host := &waitingLink{entered: make(chan struct{})}
+	if _, err := r.b.Register(Registration{HostID: "office"}, host); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	req := OpenRequest{HostID: "office", Peer: []byte("caller")}
+	go func() { _, err := r.b.Open(req); done <- err }()
+	select {
+	case <-host.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("request did not reach the registration link")
+	}
+	if _, err := r.b.Open(req); !errors.Is(err, ErrPendingFull) {
+		t.Fatalf("pending writer lost its reservation: %v", err)
+	}
+	clk.Advance(time.Minute)
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expired request accepted")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("request timer did not interrupt Notify")
+	}
+	if snap := r.b.Snapshot(); snap.Pending != 0 || snap.Sessions != 0 {
+		t.Fatalf("expired notice retained: %+v", snap)
+	}
+}
 func TestNew(t *testing.T) {
-	if _, err := New(Config{MaxHosts: -1, Coord: coord.Config{NoObserver: true}}); err == nil {
+	if _, err := New(t.Context(), Config{MaxHosts: -1, Host: coord.HostConfig{NoObserver: true, Policy: holepunchtest.AllowAll()}}); err == nil {
 		t.Fatal("negative MaxHosts accepted")
 	}
-	if _, err := New(Config{}); err == nil {
-		t.Fatal("relay-only coordinator without NoObserver accepted")
+	if _, err := New(t.Context(), Config{}); err == nil {
+		t.Fatal("missing host policy accepted")
 	}
 }
 
@@ -488,9 +625,6 @@ func TestCloseRevokesAndIsIdempotent(t *testing.T) {
 	h2.Close()
 	if snap := r.b.Snapshot(); len(snap.Hosts) != 0 {
 		t.Fatalf("hosts after close: %+v", snap.Hosts)
-	}
-	if r.b.Coordinator() == nil {
-		t.Fatal("no coordinator")
 	}
 }
 
@@ -517,11 +651,9 @@ func TestSecret(t *testing.T) {
 }
 
 // BenchmarkMatch: one dialer matched with a registered host, joined and
-// ended — the broker's work per session, the coordinator's included.
+// canceled before both streams arrive.
 func BenchmarkMatch(b *testing.B) {
-	bk, err := New(Config{Coord: coord.Config{NoObserver: true, Limits: coord.Limits{
-		NewSessions: coord.Rate{PerSec: -1}, InitiatorKeyRate: coord.Rate{PerSec: -1},
-	}}})
+	bk, err := New(b.Context(), Config{Host: coord.HostConfig{NoObserver: true, Policy: holepunchtest.AllowAll()}})
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -532,7 +664,7 @@ func BenchmarkMatch(b *testing.B) {
 	}
 	b.ReportAllocs()
 	for b.Loop() {
-		s, err := bk.Open(OpenRequest{HostID: "office"})
+		s, err := bk.Open(OpenRequest{HostID: "office", Peer: []byte("dialer")})
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -543,7 +675,6 @@ func BenchmarkMatch(b *testing.B) {
 		if _, err := bk.Join(in.SessionID, in.Ticket); err != nil {
 			b.Fatal(err)
 		}
-		s.Abort(protocol.ReasonCanceled, "bench")
-		<-s.Coord().Done()
+		s.Cancel()
 	}
 }

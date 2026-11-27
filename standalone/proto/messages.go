@@ -1,6 +1,9 @@
 package proto
 
-import "maps"
+import (
+	"bytes"
+	"maps"
+)
 
 // Register opens a host's registration link (client → server).
 type Register struct {
@@ -43,10 +46,12 @@ type Join struct {
 	Ticket    string `json:"ticket"`
 }
 
-// SessionInfo answers Open and Join (server → client): the session is
-// created and holepunch's punch_start is the next frame on the stream. Both
-// sides receive the same description.
+// SessionInfo answers Open and Join (server → client). SessionID is the
+// broker request ID used on both streams and later transport reports.
+// Once both streams arrive, the punching protocol starts with its own ID.
 type SessionInfo struct {
+	// DialerPeer identifies the dialer authenticated at ingress.
+	DialerPeer     []byte            `json:"dialer_peer"`
 	SessionID      string            `json:"session_id"`
 	HostID         string            `json:"host_id"`
 	DialerID       string            `json:"dialer_id,omitempty"`
@@ -59,6 +64,7 @@ type SessionInfo struct {
 // Clone returns a deep copy of m.
 func (m *SessionInfo) Clone() SessionInfo {
 	c := *m
+	c.DialerPeer = bytes.Clone(m.DialerPeer)
 	c.HostMetadata = maps.Clone(m.HostMetadata)
 	c.DialerMetadata = maps.Clone(m.DialerMetadata)
 	c.Policy = m.Policy.Clone()
@@ -158,6 +164,7 @@ func (m *Join) validate() error {
 func (m *SessionInfo) validate() error {
 	return firstError(
 		checkSessionID("session_info.session_id", m.SessionID),
+		checkPeer(m.DialerPeer),
 		checkName("session_info.host_id", m.HostID, true),
 		checkName("session_info.dialer_id", m.DialerID, false),
 		checkMetadata("session_info.host_metadata", m.HostMetadata),

@@ -4,533 +4,583 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"net"
+	"io"
 	"net/netip"
+	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/quic-go/quic-go"
 
 	"github.com/djylb/holepunch"
-	"github.com/djylb/holepunch/nattest"
+	"github.com/djylb/holepunch/holepunchtest"
+	"github.com/djylb/holepunch/protocol"
 	"github.com/djylb/holepunch/quicpath"
 )
 
-// TestPipe: pinned peers connect on the primary path and carry a stream;
-// Close is idempotent, closes the session's sockets, and the peer sees its
-// pipe closed by the peer.
-func TestPipe(t *testing.T) {
-	p := newPinned(t)
-	dial, acc := p.connect(t, p.ids, nil)
-	if dial.err != nil || acc.err != nil {
-		t.Fatalf("dial %v, accept %v", dial.err, acc.err)
-	}
-	if dial.conn.Path().RemoteAddr != p.sess[0].Result().Path.RemoteAddr || acc.conn.Path().RemoteAddr != p.sess[1].Result().Path.RemoteAddr {
-		t.Fatalf("paths %v / %v", dial.conn.Path(), acc.conn.Path())
-	}
-	if dial.conn.Err() != nil || acc.conn.Err() != nil {
-		t.Fatalf("new pipe dead: %v / %v", dial.conn.Err(), acc.conn.Err())
-	}
-	served := make(chan error, 1)
-	go func() { served <- echo(acc.conn) }()
-	roundTrip(t, dial.conn, "over the punched path")
-	if err := <-served; err != nil {
-		t.Fatal(err)
-	}
-
-	if !p.sess[0].ConfirmTransport(dial.conn.Path()) || p.sess[0].Result().Transport.PathIndex != 0 {
-		t.Fatal("authenticated application round trip was not recorded")
-	}
-	first := dial.conn.Close()
-	if again := dial.conn.Close(); !errors.Is(again, first) {
-		t.Fatalf("second Close %v, first %v", again, first)
-	}
-	if err := dial.conn.Err(); !errors.Is(err, quicpath.ErrClosed) {
-		t.Fatalf("closed pipe: %v", err)
-	}
-	if n := p.hosts[0].OpenSockets(); n != 0 {
-		t.Fatalf("%d initiator sockets open after Close", n)
-	}
-	if err := waitDone(t, acc.conn, 5*time.Second); !errors.Is(err, quicpath.ErrPeerClosed) {
-		t.Fatalf("peer's pipe: %v", err)
-	}
-	_ = acc.conn.Close()
-	if n := p.hosts[1].OpenSockets(); n != 0 {
-		t.Fatalf("%d responder sockets open after Close", n)
+func TestConnectAcrossNAT(t *testing.T) {
+	t.Parallel()
+	for name, stream := range map[string][2]bool{"messages": {}, "streams": {true, true}, "mixed": {true, false}} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r := newRig(t, false, nil)
+			r.stream = stream
+			for i := range 2 {
+				r.opt[i].VerifyPeer = func(peer holepunch.PeerID, pin [32]byte) error {
+					if pin != r.ep[1-i].LocalPin() || !bytes.Equal(peer, r.opt[i].Peer) {
+						return errors.New("unexpected peer association")
+					}
+					clear(peer)
+					return nil
+				}
+			}
+			d := r.mustConnect(t)
+			for i, c := range d {
+				r.checkPeer(t, i, c)
+				at, ok := c.Confirmation()
+				if !at.IsZero() || ok {
+					t.Fatal("confirmed before application exchange")
+				}
+				if r.opt[i].Peer[0] != 0xff {
+					t.Fatal("peer slice escaped into VerifyPeer")
+				}
+			}
+			exchange(t, r.ctx, d[0], d[1])
+			if !d[0].Confirm() || d[0].Confirm() {
+				t.Fatal("Confirm did not record exactly one application exchange")
+			}
+			at, ok := d[0].Confirmation()
+			if at.IsZero() || !ok {
+				t.Fatal("confirmation time missing")
+			}
+			diag := d[0].Diagnostics()
+			if len(diag.Timeline) == 0 || len(diag.Rounds) == 0 || diag.Path == nil || diag.Counters.RxVerified == 0 {
+				t.Fatalf("incomplete diagnostics: %+v", diag)
+			}
+			diag.Path.Remote = netip.AddrPort{}
+			diag.Timeline[0].Event = ""
+			diag.Counters.Drops["user"] = 1
+			for range 2 {
+				if err := d[0].Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := d[0].Err(); !errors.Is(err, holepunch.ErrClosed) {
+				t.Fatal(err)
+			}
+			if err := waitDead(t, r.ctx, d[1]); !errors.Is(err, quicpath.ErrPeerClosed) {
+				t.Fatal(err)
+			}
+			snapshot := d[0].Diagnostics()
+			if stamp, confirmed := d[0].Confirmation(); stamp != at || !confirmed || d[0].Confirm() {
+				t.Fatal("unstable confirmation after Close")
+			}
+			if !snapshot.Path.Remote.IsValid() || snapshot.Timeline[0].Event == "" || snapshot.Counters.Drops["user"] != 0 {
+				t.Fatal("diagnostics escaped by reference")
+			}
+			if r.hosts[0].OpenSockets() != 0 {
+				t.Fatal("Connect's private transport set still owns a socket")
+			}
+		})
 	}
 }
 
-// TestPinMismatch: each side refuses a peer whose certificate is not the
-// one it announced; neither side gets a pipe, and the sessions stay the
-// callers'.
-func TestPinMismatch(t *testing.T) {
-	for name, impostor := range map[string]int{"initiator": 0, "responder": 1} {
-		t.Run(name, func(t *testing.T) {
-			p := newPinned(t)
-			ids := p.ids
-			ids[impostor] = identity(t)
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			defer cancel()
-			done := make(chan connected, 1)
-			go func() {
-				c, err := quicpath.Accept(ctx, p.sess[1], p.tlsConfig(t, 1, ids[1]), nil)
-				done <- connected{c, err}
-			}()
-			start := time.Now()
-			c, err := quicpath.Dial(ctx, p.sess[0], p.tlsConfig(t, 0, ids[0]), nil)
-			failed := p.sess[:]
-			if err == nil {
-				failed = p.sess[1:] // the impostor's Conn owned its session
-				// A TLS 1.3 client finishes its side of the handshake before
-				// the server checks its certificate: the impostor initiator
-				// may get a connection, which the responder then closes.
-				if impostor != 0 {
-					t.Fatal("dialed an impostor responder")
-				}
-				if err := waitDone(t, c, 2*time.Second); err == nil {
-					t.Fatal("impostor's pipe alive")
-				}
-				_ = c.Close()
-			} else if impostor == 1 && time.Since(start) > time.Second {
-				t.Fatalf("dial to an impostor took %v: %v", time.Since(start), err)
+func TestMaintainedGenerations(t *testing.T) {
+	r := newRig(t, false, nil)
+	starts := make(chan protocol.PunchStart, 4)
+	r.frame[0] = func(m protocol.Message) {
+		if s, ok := m.(*protocol.PunchStart); ok {
+			starts <- *s
+		}
+	}
+	open, peers := r.incoming()
+	path := r.ep[0].Maintain(r.ctx, open, r.opt[0])
+	defer func() { _ = path.Close() }()
+	up := func(n uint64) (*quicpath.Direct, *quicpath.Direct, protocol.PunchStart) {
+		t.Helper()
+		ev := wantEvent(t, r, path, quicpath.Up, n)
+		peer := receive(t, r.ctx, peers)
+		if peer.err != nil {
+			t.Fatal(peer.err)
+		}
+		wait, err := path.Wait(r.ctx)
+		snap := path.State()
+		if err != nil || ev.Direct == nil || wait != ev.Direct || snap.Current != wait || path.Current() != wait || snap.Generation != n {
+			t.Fatalf("Up %d, Wait %v, State %+v", n, err, snap)
+		}
+		r.checkPeer(t, 0, ev.Direct)
+		exchange(t, r.ctx, ev.Direct, peer.value)
+		return ev.Direct, peer.value, receive(t, r.ctx, starts)
+	}
+	first, peer1, s1 := up(1)
+	path.NetworkChanged()
+	second, peer2, s2 := up(2)
+	if s1.Token == s2.Token || s1.Wire.RouteID == s2.Wire.RouteID || s1.SessionID == s2.SessionID {
+		t.Fatal("replacement reused session credentials")
+	}
+	checkSessionIsolation(t, s1, s2)
+	if !first.Confirm() || first.Confirm() {
+		t.Fatal("first evidence on the draining generation lost")
+	}
+	exchange(t, r.ctx, first, peer1)
+	path.NetworkChanged()
+	blocked := wantEvent(t, r, path, quicpath.Blocked, 2)
+	if !errors.Is(blocked.Err, quicpath.ErrGenerationsBusy) || !path.State().Blocked || path.State().BlockedCount != 1 {
+		t.Fatalf("Blocked: %+v", path.State())
+	}
+	for range 8 {
+		path.NetworkChanged()
+	}
+	exchange(t, r.ctx, second, peer2)
+	reason := errors.New("application rejected the old direct")
+	first.Reject(reason)
+	down := wantEvent(t, r, path, quicpath.Down, 1)
+	if !errors.Is(down.Err, reason) || !errors.Is(first.Err(), reason) || path.State().Failures != 0 {
+		t.Fatal("old Reject changed current generation accounting")
+	}
+	third, _, s3 := up(3)
+	if s2.Token == s3.Token || s2.Wire.RouteID == s3.Wire.RouteID || s2.SessionID == s3.SessionID {
+		t.Fatal("rebuild reused the previous pair")
+	}
+	exchange(t, r.ctx, second, peer2)
+	path.NetworkChanged()
+	wantEvent(t, r, path, quicpath.Blocked, 3)
+	revoked := errors.New("authorization withdrawn")
+	path.Revoke(revoked)
+	if _, err := path.Wait(r.ctx); !errors.Is(err, revoked) || !errors.Is(err, holepunch.ErrDenied) {
+		t.Fatalf("Wait after Revoke: %v", err)
+	}
+	if err := path.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !path.State().Closed || path.Current() != nil || !errors.Is(path.Err(), revoked) || !errors.Is(path.Err(), holepunch.ErrDenied) {
+		t.Fatalf("state after Revoke: %+v", path.State())
+	}
+	for _, c := range []*quicpath.Direct{second, third} {
+		if err := waitDead(t, r.ctx, c); err == nil {
+			t.Fatal("revoke left a direct alive")
+		}
+	}
+	if path.State().BlockedCount != 2 {
+		t.Fatalf("coalesced changes: %+v", path.State())
+	}
+}
+
+func TestTwoMaintainersOpenFromQueues(t *testing.T) {
+	r := newRig(t, false, nil)
+	r.stream = [2]bool{false, true}
+	sigs, pair := r.pair()
+	var paths [2]*quicpath.Path
+	for i := range sigs {
+		queue := make(chan holepunch.Signal, 1)
+		queue <- sigs[i]
+		paths[i] = r.ep[i].Maintain(r.ctx, func(ctx context.Context, _ holepunch.AttemptInfo) (holepunch.Signal, error) {
+			select {
+			case sig := <-queue:
+				return sig, nil
+			case <-ctx.Done():
+				return nil, context.Cause(ctx)
 			}
-			a := <-done
-			if a.err == nil {
-				_ = a.conn.Close()
-				t.Fatal("responder accepted")
+		}, r.opt[i])
+		t.Cleanup(func() { _ = paths[i].Close() })
+	}
+	a := wantEvent(t, r, paths[0], quicpath.Up, 1).Direct
+	b := wantEvent(t, r, paths[1], quicpath.Up, 1).Direct
+	exchange(t, r.ctx, a, b)
+	if ret := receive(t, r.ctx, pair); ret.err != nil {
+		t.Fatal(ret.err)
+	}
+}
+
+func TestNetworkChangeBeforeDelivery(t *testing.T) {
+	for _, stage := range []string{"policy", "factory", "handshake"} {
+		t.Run(stage, func(t *testing.T) {
+			entered, resume := make(chan struct{}), make(chan struct{})
+			release := sync.OnceFunc(func() { close(resume) })
+			gate := sync.OnceFunc(func() {
+				close(entered)
+				<-resume
+			})
+			r := newRig(t, false, func(side int, cfg *quicpath.EndpointConfig) {
+				if side == 0 && stage == "policy" {
+					cfg.Policy = holepunch.PolicyFuncs{Attempt: func(context.Context, holepunch.AttemptInfo) (holepunch.AttemptDecision, error) {
+						gate()
+						return holepunch.AttemptDecision{}, nil
+					}}
+				}
+			})
+			if stage == "handshake" {
+				r.opt[0].VerifyPeer = func(holepunch.PeerID, [32]byte) error { gate(); return nil }
 			}
-			for _, failure := range []error{err, a.err} {
-				if pending, ok := errors.AsType[*quicpath.CleanupPendingError](failure); ok {
-					if err := pending.Wait(); err != nil {
-						t.Fatal(err)
+			stale, other := holepunchtest.SignalPair()
+			t.Cleanup(func() { _ = stale.Close(); _ = other.Close() })
+			first, _ := r.incoming()
+			replacement, peers := r.incoming()
+			var opens atomic.Int32
+			path := r.ep[0].Maintain(r.ctx, func(ctx context.Context, info holepunch.AttemptInfo) (holepunch.Signal, error) {
+				opens.Add(1)
+				if info.Number == 1 {
+					if stage == "factory" {
+						gate()
+						return stale, nil // a late successful return still transfers ownership
 					}
+					return first(ctx, info)
 				}
+				return replacement(ctx, info)
+			}, r.opt[0])
+			t.Cleanup(func() { release(); _ = path.Close() })
+			select {
+			case <-entered:
+			case <-r.ctx.Done():
+				t.Fatal("first attempt did not reach", stage)
 			}
-			// The failures left the sessions open.
-			for i, s := range failed {
-				if _, err := s.PacketConn().WriteTo([]byte("x"), net.UDPAddrFromAddrPort(s.Result().Path.RemoteAddr)); err != nil {
-					t.Fatalf("side %d socket after failure: %v", i, err)
+			for range 3 {
+				path.NetworkChanged()
+			}
+			if s := path.State(); s.Current != nil || s.Generation != 0 {
+				t.Fatalf("published before %s completed: %+v", stage, s)
+			}
+			release()
+			d := wantEvent(t, r, path, quicpath.Up, 2).Direct
+			peer := receive(t, r.ctx, peers)
+			if peer.err != nil {
+				t.Fatal(peer.err)
+			}
+			exchange(t, r.ctx, d, peer.value)
+			wantOpens := int32(2)
+			if stage == "policy" {
+				wantOpens = 1
+			}
+			if opens.Load() != wantOpens || path.State().Failures != 0 {
+				t.Fatalf("after %s: %d opens, state %+v", stage, opens.Load(), path.State())
+			}
+			if stage == "factory" {
+				if _, err := other.Recv(r.ctx); !errors.Is(err, io.EOF) {
+					t.Fatalf("stale signal still owned after replacement: %v", err)
 				}
 			}
 		})
 	}
 }
 
-// TestIdleTimeout: a peer that vanishes without closing — its socket
-// closed under QUIC — leaves the pipe to die of the idle timeout, which the
-// caller's quic.Config shortens; the peer's own pipe died of its closed
-// socket.
-func TestIdleTimeout(t *testing.T) {
-	p := newPinned(t)
-	conf := &quic.Config{MaxIdleTimeout: 400 * time.Millisecond, KeepAlivePeriod: 100 * time.Millisecond}
-	dial, acc := p.connect(t, p.ids, conf)
-	if dial.err != nil || acc.err != nil {
-		t.Fatalf("dial %v, accept %v", dial.err, acc.err)
+func TestRecoverVanishedSocket(t *testing.T) {
+	r := newRig(t, false, func(_ int, cfg *quicpath.EndpointConfig) {
+		cfg.QUIC = &quic.Config{MaxIdleTimeout: 500 * time.Millisecond, KeepAlivePeriod: 100 * time.Millisecond}
+	})
+	open, peers := r.incoming()
+	path := r.ep[0].Maintain(r.ctx, open, r.opt[0])
+	defer func() { _ = path.Close() }()
+	old := wantEvent(t, r, path, quicpath.Up, 1).Direct
+	peer := receive(t, r.ctx, peers)
+	if peer.err != nil {
+		t.Fatal(peer.err)
 	}
-	// Keep-alives hold the idle pipe open meanwhile.
-	time.Sleep(time.Second)
-	if dial.conn.Err() != nil || acc.conn.Err() != nil {
-		t.Fatalf("idle pipe died: %v / %v", dial.conn.Err(), acc.conn.Err())
+	exchange(t, r.ctx, old, peer.value)
+	r.hosts[1].Crash()
+	down := wantEvent(t, r, path, quicpath.Down, 1)
+	if !errors.Is(down.Err, quicpath.ErrIdleTimeout) {
+		t.Fatalf("idle path: %v", down.Err)
 	}
-	_ = p.sess[1].Close()
-	if err := waitDone(t, dial.conn, 3*time.Second); !errors.Is(err, quicpath.ErrIdleTimeout) {
-		t.Fatalf("pipe to a vanished peer: %v", err)
+	wantEvent(t, r, path, quicpath.Retrying, 1)
+	path.NetworkChanged()
+	d := wantEvent(t, r, path, quicpath.Up, 2).Direct
+	peer = receive(t, r.ctx, peers)
+	if peer.err != nil {
+		t.Fatal(peer.err)
 	}
-	if err := waitDone(t, acc.conn, time.Second); !errors.Is(err, quicpath.ErrClosed) {
-		t.Fatalf("pipe on a closed socket: %v", err)
-	}
-}
-
-// TestRoles: the initiator dials and the responder accepts; neither does
-// the other's part, and a TLS configuration without an application
-// protocol is refused. The sessions stay open.
-func TestRoles(t *testing.T) {
-	p := newPinned(t)
-	ctx := context.Background()
-	if _, err := quicpath.Accept(ctx, p.sess[0], p.tlsConfig(t, 0, p.ids[0]), nil); !errors.Is(err, quicpath.ErrRole) {
-		t.Fatalf("initiator Accept: %v", err)
-	}
-	if _, err := quicpath.Dial(ctx, p.sess[1], p.tlsConfig(t, 1, p.ids[1]), nil); !errors.Is(err, quicpath.ErrRole) {
-		t.Fatalf("responder Dial: %v", err)
-	}
-	conf := p.tlsConfig(t, 0, p.ids[0])
-	conf.NextProtos = nil
-	if _, err := quicpath.Dial(ctx, p.sess[0], conf, nil); err == nil {
-		t.Fatal("Dial without NextProtos")
-	}
-	e, err := quicpath.NewEndpoint(p.sess[0], p.tlsConfig(t, 0, p.ids[0]), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := e.Dial(ctx, len(e.Paths())); err == nil {
-		t.Fatal("Dial on a path out of range")
-	}
-	// A closed Endpoint dials nothing.
-	_ = e.Close()
-	if _, err := e.Dial(ctx, 0); !errors.Is(err, quicpath.ErrClosed) {
-		t.Fatalf("Dial after Close: %v", err)
-	}
-	if n := p.hosts[0].OpenSockets(); n != 0 {
-		t.Fatalf("%d sockets open after Endpoint.Close", n)
+	exchange(t, r.ctx, d, peer.value)
+	if d.Diagnostics().SessionID == old.Diagnostics().SessionID {
+		t.Fatal("reused dead session")
 	}
 }
 
-// TestDialStopsWhenSocketClosed: closing the session under a dial ends it
-// at once, without further attempts.
-func TestDialStopsWhenSocketClosed(t *testing.T) {
-	p := newPinned(t) // the responder never accepts
-	timer := time.AfterFunc(200*time.Millisecond, func() { _ = p.sess[0].Close() })
-	defer timer.Stop()
-	start := time.Now()
-	_, err := quicpath.Dial(context.Background(), p.sess[0], p.tlsConfig(t, 0, p.ids[0]), nil)
-	if !errors.Is(err, quicpath.ErrClosed) || time.Since(start) > 2*time.Second {
-		t.Fatalf("Dial: %v after %v", err, time.Since(start))
-	}
-}
-
-// TestAcceptBounded: an initiator that never dials leaves the responder
-// waiting the session's TransportTimeout at most.
-func TestAcceptBounded(t *testing.T) {
-	p := newPinned(t)
-	limit := p.sess[1].Result().TransportTimeout
-	start := time.Now()
-	_, err := quicpath.Accept(context.Background(), p.sess[1], p.tlsConfig(t, 1, p.ids[1]), nil)
-	if d := time.Since(start); !errors.Is(err, context.DeadlineExceeded) || d < limit-100*time.Millisecond || d > limit+time.Second {
-		t.Fatalf("Accept: %v after %v (TransportTimeout %v)", err, d, limit)
-	}
-}
-
-// TestMultiPath: an Endpoint runs one pipe per confirmed path — a LAN and
-// a public path through one hairpinning NAT, which may share a socket —
-// whatever order the two sides take them in; a pipe that died is replaced
-// on its path; and Close ends every pipe.
-func TestMultiPath(t *testing.T) {
-	w := newWorld(t)
-	cfg := nattest.PortRestricted()
-	cfg.Hairpin = true
-	nat := w.n.NAT(cfg)
-	ids := [2]*quicpath.Identity{identity(t), identity(t)}
-	hosts := [2]*nattest.Host{nat.Host(), nat.Host()}
-	sess := w.punch(t, [2]side{{hosts[0], ids[0].TransportData()}, {hosts[1], ids[1].TransportData()}}, 2)
-	var eps [2]*quicpath.Endpoint
-	for i, s := range sess {
-		conf, err := ids[i].TLSConfig(s.Result())
-		if err != nil {
-			t.Fatal(err)
-		}
-		if eps[i], err = quicpath.NewEndpoint(s, conf, nil); err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = eps[i].Close() })
-	}
-	paths := eps[0].Paths()
-	if len(paths) != 2 {
-		t.Fatalf("%d paths, want 2: %+v", len(paths), paths)
-	}
-	t.Logf("paths %s/%s, %d socket(s)", paths[0].Kind, paths[1].Kind, len(sess[0].PacketConns()))
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	// The responder accepts the paths in the reverse order of the dials:
-	// a pipe arriving for the other path waits for its Accept.
-	accepted := make(chan [2]connected, 1)
-	go func() {
-		var out [2]connected
-		for _, i := range []int{1, 0} {
-			c, err := eps[1].Accept(ctx, i)
-			out[i] = connected{c, err}
-		}
-		accepted <- out
-	}()
-	var dials [2]*quicpath.Conn
-	for i := range 2 {
-		c, err := eps[0].Dial(ctx, i)
-		if err != nil {
-			t.Fatalf("dial path %d: %v", i, err)
-		}
-		dials[i] = c
-	}
-	accs := <-accepted
-	for i := range 2 {
-		if accs[i].err != nil {
-			t.Fatalf("accept path %d: %v", i, accs[i].err)
-		}
-		if got := accs[i].conn.Path(); got.Kind != paths[i].Kind {
-			t.Fatalf("path %d: accepted on %s, dialed on %s", i, got.Kind, paths[i].Kind)
-		}
-	}
-	for i := range 2 {
-		served := make(chan error, 1)
-		go func() { served <- echo(accs[i].conn) }()
-		roundTrip(t, dials[i], "path "+string(paths[i].Kind))
-		if err := <-served; err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	// The extra path's pipe dies and is replaced; the primary one stays.
-	_ = dials[1].Close()
-	if err := waitDone(t, accs[1].conn, 5*time.Second); !errors.Is(err, quicpath.ErrPeerClosed) {
-		t.Fatalf("closed pipe: %v", err)
-	}
-	_ = accs[1].conn.Close()
-	again := make(chan connected, 1)
-	go func() {
-		c, err := eps[1].Accept(ctx, 1)
-		again <- connected{c, err}
-	}()
-	redial, err := eps[0].Dial(ctx, 1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	re := <-again
-	if re.err != nil {
-		t.Fatal(re.err)
-	}
-	served := make(chan error, 1)
-	go func() { served <- echo(re.conn) }()
-	roundTrip(t, redial, "again")
-	if err := <-served; err != nil {
-		t.Fatal(err)
-	}
-	if dials[0].Err() != nil {
-		t.Fatalf("primary pipe died: %v", dials[0].Err())
-	}
-
-	// Lose the primary and use a confirmed alternative before a new punch.
-	_ = dials[0].Close()
-	go func() {
-		c, err := eps[1].AcceptAny(ctx)
-		again <- connected{c, err}
-	}()
-	backup, err := eps[0].DialBackup(ctx, dials[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	peer := <-again
-	if peer.err != nil || backup.Path().Kind != paths[1].Kind {
-		t.Fatalf("backup %v, accept %v", backup.Path(), peer.err)
-	}
-	go func() { served <- echo(peer.conn) }()
-	roundTrip(t, backup, "backup")
-	if err := <-served; err != nil {
-		t.Fatal(err)
-	}
-
-	// Close ends every pipe on both ends.
-	if err := eps[0].Close(); err != nil {
-		t.Fatal(err)
-	}
-	for _, c := range []*quicpath.Conn{dials[0], redial, backup} {
-		if err := c.Err(); !errors.Is(err, quicpath.ErrClosed) {
-			t.Fatalf("pipe after Endpoint.Close: %v", err)
-		}
-	}
-	for _, c := range []*quicpath.Conn{accs[0].conn, re.conn, peer.conn} {
-		if err := waitDone(t, c, 5*time.Second); !errors.Is(err, quicpath.ErrPeerClosed) {
-			t.Fatalf("peer's pipe after Endpoint.Close: %v", err)
-		}
-	}
-	if _, err := eps[0].DialBackup(ctx, peer.conn); err == nil {
-		t.Fatal("accepted a previous connection from the other endpoint")
-	}
-	if err := eps[1].Close(); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := eps[1].AcceptAny(ctx); !errors.Is(err, quicpath.ErrClosed) {
-		t.Fatalf("accept on a closed endpoint: %v", err)
-	}
-	if n := hosts[0].OpenSockets(); n != 0 {
-		t.Fatalf("%d sockets open after Endpoint.Close", n)
-	}
-}
-
-func TestPanicRefusesOneHandshake(t *testing.T) {
-	p := newPinned(t)
-	var calls atomic.Int32
-	conf := &quic.Config{GetConfigForClient: func(*quic.ClientInfo) (*quic.Config, error) {
-		if calls.Add(1) == 1 {
-			panic("temporary failure")
-		}
-		return &quic.Config{}, nil
-	}}
-	dial, acc := p.connect(t, p.ids, conf)
-	if dial.err != nil || acc.err != nil || calls.Load() < 2 {
-		t.Fatalf("dial %v accept %v config calls %d", dial.err, acc.err, calls.Load())
-	}
-}
-
-func TestConnectUsesConfirmedBackup(t *testing.T) {
-	w := newWorld(t)
-	cfg := nattest.PortRestricted()
-	cfg.Hairpin = true
-	nat := w.n.NAT(cfg)
-	p := &pinned{w: w, hosts: [2]*nattest.Host{nat.Host(), nat.Host()}, ids: [2]*quicpath.Identity{identity(t), identity(t)}}
-	p.sess = w.punch(t, [2]side{{p.hosts[0], p.ids[0].TransportData()}, {p.hosts[1], p.ids[1].TransportData()}}, 2)
-	primary := p.sess[1].Result().Path.RemoteAddr
-	conf := &quic.Config{GetConfigForClient: func(info *quic.ClientInfo) (*quic.Config, error) {
-		if info.RemoteAddr.(*net.UDPAddr).AddrPort() == primary {
-			return nil, errors.New("primary unavailable")
-		}
-		return &quic.Config{}, nil
-	}}
-	dial, acc := p.connect(t, p.ids, conf)
-	if dial.err != nil || acc.err != nil {
-		t.Fatalf("dial %v accept %v", dial.err, acc.err)
-	}
-	if acc.conn.Path().RemoteAddr == primary {
-		t.Fatal("used refused primary")
-	}
-}
-
-type delayedCleanupNetwork struct {
-	holepunch.Network
-	gate *cleanupGate
-}
-
-type cleanupGate struct {
-	panicOnInterrupt bool
-	clearErr         error
-	ready            chan struct{}
-	readOnce         sync.Once
-	armed            atomic.Bool
-	entered          chan struct{}
-	resume           chan struct{}
-}
-
-func (n delayedCleanupNetwork) ListenPacket(ctx context.Context, network string, addr netip.AddrPort, purpose string) (net.PacketConn, error) {
-	c, err := n.Network.ListenPacket(ctx, network, addr, purpose)
-	if err != nil {
-		return nil, err
-	}
-	return delayedCleanupConn{PacketConn: c, gate: n.gate}, nil
-}
-
-type delayedCleanupConn struct {
-	net.PacketConn
-	gate *cleanupGate
-}
-
-func (c delayedCleanupConn) ReadFrom(b []byte) (int, net.Addr, error) {
-	if c.gate.armed.Load() {
-		c.gate.readOnce.Do(func() { close(c.gate.ready) })
-	}
-	return c.PacketConn.ReadFrom(b)
-}
-
-func (c delayedCleanupConn) SetReadDeadline(at time.Time) error {
-	if !at.IsZero() && !at.After(time.Now()) && c.gate.armed.CompareAndSwap(true, false) {
-		close(c.gate.entered)
-		<-c.gate.resume
-		if c.gate.panicOnInterrupt {
-			panic("injected cleanup failure")
-		}
-	}
-	if at.IsZero() && c.gate.clearErr != nil {
-		select {
-		case <-c.gate.entered:
-			return c.gate.clearErr
-		default:
-		}
-	}
-	return c.PacketConn.SetReadDeadline(at)
-}
-
-func TestConvenienceCancelDuringCleanup(t *testing.T) {
-	clearErr := errors.New("cannot clear read deadline")
+func TestAuthenticatedDelivery(t *testing.T) {
+	t.Parallel()
+	rejected := errors.New("pin absent from application registry")
 	for _, tc := range []struct {
-		name             string
-		side             int
-		panicOnInterrupt bool
-		clearErr         error
+		name                  string
+		side                  int
+		declaration           *string
+		panicHook, substitute bool
 	}{
-		{name: "dial"},
-		{name: "accept", side: 1},
-		{name: "interrupt panic", side: 1, panicOnInterrupt: true},
-		{name: "clear error", side: 1, clearErr: clearErr},
+		{name: "initiator compares bad certificate", declaration: new("sha256:" + strings.Repeat("0", 64))},
+		{name: "responder compares bad certificate", side: 1, declaration: new("sha256:" + strings.Repeat("0", 64))},
+		{name: "missing declaration", declaration: new("")},
+		{name: "malformed declaration", declaration: new("sha256:broken")},
+		{name: "valid substitute rejected by initiator", substitute: true},
+		{name: "valid substitute rejected by responder", side: 1, substitute: true},
+		{name: "verifier panic", panicHook: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			w := newWorld(t)
-			gate := &cleanupGate{ready: make(chan struct{}), entered: make(chan struct{}), resume: make(chan struct{}), panicOnInterrupt: tc.panicOnInterrupt, clearErr: tc.clearErr}
-			release := sync.OnceFunc(func() { close(gate.resume) })
-			defer release()
-			w.wrapNetwork = func(n holepunch.Network) holepunch.Network { return delayedCleanupNetwork{n, gate} }
-			id := identity(t)
-			sides := [2]side{{w.n.PublicHost(netip.IPv4Unspecified()), id.TransportData()}, {w.n.PublicHost(netip.IPv4Unspecified()), id.TransportData()}}
-			sessions := w.punch(t, sides, 1)
-			s := sessions[tc.side]
-			open := quicpath.Dial
-			if tc.side == 1 {
-				open = quicpath.Accept
-			}
-			tlsConf, err := id.TLSConfig(s.Result())
-			if err != nil {
-				t.Fatal(err)
-			}
-			gate.armed.Store(true)
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			returned := make(chan error, 1)
-			go func() { _, err := open(ctx, s, tlsConf, nil); returned <- err }()
-			select {
-			case <-gate.ready:
-				cancel()
-			case <-time.After(2 * time.Second):
-				t.Fatal("QUIC did not start reading")
-			}
-			select {
-			case <-gate.entered:
-			case <-time.After(2 * time.Second):
-				t.Fatal("cleanup did not reach the barrier")
-			}
-			select {
-			case err := <-returned:
-				pending, ok := errors.AsType[*quicpath.CleanupPendingError](err)
-				if !ok || !errors.Is(err, context.Canceled) {
-					t.Fatalf("unexpected cleanup error %v", err)
-				}
-				select {
-				case <-pending.Done():
-					t.Fatal("returned socket ownership while cleanup blocked")
-				default:
-				}
-				release()
-				select {
-				case <-pending.Done():
-				case <-time.After(time.Second):
-					t.Fatal("socket ownership was not returned")
-				}
-				err = pending.Wait()
-				if tc.panicOnInterrupt || tc.clearErr != nil {
-					if !errors.Is(err, quicpath.ErrCleanupFailed) || tc.clearErr != nil && !errors.Is(err, tc.clearErr) {
-						t.Fatalf("cleanup result %v", err)
+			t.Parallel()
+			r := newRig(t, false, nil)
+			side := tc.side
+			var checked atomic.Int32
+			if tc.declaration != nil {
+				r.frame[side] = func(m protocol.Message) {
+					if s, ok := m.(*protocol.ProbeSummary); ok {
+						s.Transport.PeerData = []byte(*tc.declaration)
 					}
-					if n := sides[tc.side].host.OpenSockets(); n != 0 {
-						t.Fatalf("discarded session still has %d open sockets", n)
-					}
-					return
 				}
+			}
+			// In the substitution cases the entire other endpoint (certificate
+			// and declaration) is valid but differs from a trusted identity.
+			trusted := r.ep[1-side].LocalPin()
+			if tc.substitute {
+				original, err := quicpath.NewEndpoint(quicpath.EndpointConfig{})
 				if err != nil {
 					t.Fatal(err)
 				}
-				if err := s.PacketConn().SetReadDeadline(time.Now().Add(time.Second)); err != nil {
-					t.Fatal(err)
+				trusted = original.LocalPin()
+				_ = original.Close()
+			}
+			r.opt[side].VerifyPeer = func(id holepunch.PeerID, pin [32]byte) error {
+				checked.Add(1)
+				if tc.panicHook {
+					panic("verification unavailable")
 				}
-				peer := sessions[1-tc.side]
-				msg := []byte("reused socket")
-				if _, err := peer.PacketConn().WriteTo(msg, net.UDPAddrFromAddrPort(peer.Result().Path.RemoteAddr)); err != nil {
-					t.Fatal(err)
+				if !bytes.Equal(id, r.opt[side].Peer) || pin != trusted {
+					return rejected
 				}
-				buf := make([]byte, len(msg))
-				n, _, err := s.FilterResidual(s.PacketConn()).ReadFrom(buf)
-				if err != nil || !bytes.Equal(buf[:n], msg) {
-					t.Fatalf("read after cleanup %q, %v", buf[:n], err)
+				return nil
+			}
+			ends, _ := r.connect()
+			if ends[side].value != nil {
+				t.Fatal("delivered local connection after authentication failed")
+			}
+			err := ends[side].err
+			want := quicpath.ErrPin
+			if tc.declaration != nil && len(*tc.declaration) < 64 {
+				want = quicpath.ErrNoPin
+			}
+			if !errors.Is(err, want) {
+				t.Fatalf("local comparison: got %v, want %v", err, want)
+			}
+			switch {
+			case tc.declaration != nil && checked.Load() != 0:
+				t.Fatal("called verifier without matching declaration")
+			case tc.substitute && (checked.Load() != 1 || !errors.Is(err, rejected)):
+				t.Fatalf("substitution: %d calls, %v", checked.Load(), err)
+			case tc.panicHook:
+				if _, ok := errors.AsType[*holepunch.PanicError](err); !ok {
+					t.Fatalf("lost verification panic: %v", err)
 				}
-			case <-time.After(time.Second):
-				t.Fatal("blocked socket cleanup held the caller past its deadline")
+			}
+			if c := ends[1-side].value; c != nil {
+				if e := waitDead(t, r.ctx, c); e == nil {
+					t.Fatal("peer remained connected")
+				}
 			}
 		})
 	}
+}
+
+func TestMaintainerTerminatesOnPinRefusal(t *testing.T) {
+	r := newRig(t, false, nil)
+	refusal := errors.New("expired authorization")
+	r.opt[0].VerifyPeer = func(holepunch.PeerID, [32]byte) error { return refusal }
+	open, _ := r.incoming()
+	path := r.ep[0].Maintain(r.ctx, open, r.opt[0])
+	defer func() { _ = path.Close() }()
+	select {
+	case ev, ok := <-path.Events():
+		if ok {
+			t.Fatalf("published %s after authentication failed", ev.Kind)
+		}
+	case <-r.ctx.Done():
+		t.Fatal(context.Cause(r.ctx))
+	}
+	if err := path.Err(); !errors.Is(err, refusal) || !errors.Is(err, quicpath.ErrPin) {
+		t.Fatal(err)
+	}
+}
+
+func TestLocalPortFallback(t *testing.T) {
+	const port = 23978
+	r := newRig(t, false, func(i int, cfg *quicpath.EndpointConfig) {
+		if i == 0 {
+			cfg.Sockets.LocalPort = port
+		}
+	})
+	used, err := r.hosts[0].ListenPacket(r.ctx, "udp4", netip.AddrPortFrom(netip.IPv4Unspecified(), port), "reservation")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = used.Close() }()
+	ends, _ := r.connect()
+	err = ends[0].err
+	he, ok := errors.AsType[*holepunch.Error](err)
+	if !errors.Is(err, syscall.EADDRINUSE) || !errors.Is(err, holepunch.ErrLocalPortInUse) || !errors.Is(err, holepunch.ErrLocalPortUnavailable) || !ok || he.Reason != protocol.ReasonLocalPortBindFailed {
+		t.Fatalf("fixed-port failure: %v", err)
+	}
+	diag := r.ep[0].Diagnose()
+	if !diag.PortInUse || diag.PortInUseAt.IsZero() || !errors.Is(diag.LastFailure, holepunch.ErrLocalPortInUse) || diag.FailedAt.IsZero() {
+		t.Fatalf("incomplete port diagnostics: %+v", diag)
+	}
+	fallback := r.mustConnect(t)
+	if fallback[0].Route().Local.Port() == port {
+		t.Fatal("used reserved port")
+	}
+	exchange(t, r.ctx, fallback[0], fallback[1])
+	if err := used.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.ep[0].SetLocalPort(port); err != nil {
+		t.Fatal(err)
+	}
+	if diag = r.ep[0].Diagnose(); diag.PortInUse || !diag.PortInUseAt.IsZero() {
+		t.Fatal("new config retained port downgrade")
+	}
+	again := r.mustConnect(t)
+	if again[0].Route().Local.Port() != port {
+		t.Fatalf("fixed port after reset: %+v", again[0].Route())
+	}
+}
+
+func TestTransportSet(t *testing.T) {
+	r := newRig(t, true, nil)
+	sets := r.sets(t)
+	routes := sets[0].Routes()
+	if len(routes) != 2 {
+		t.Fatalf("expected LAN and public paths, got %+v", routes)
+	}
+	routes[0].Remote = netip.AddrPort{}
+	if !sets[0].Routes()[0].Remote.IsValid() {
+		t.Fatal("route snapshot escaped")
+	}
+	if _, err := sets[0].Open(r.ctx, len(routes)); err == nil {
+		t.Fatal("accepted invalid route index")
+	}
+	var dial, acc [2]*quicpath.Direct
+	var accepted [2]error
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for _, i := range []int{1, 0} {
+			acc[i], accepted[i] = sets[1].Open(r.ctx, i)
+		}
+	})
+	for i := range dial {
+		var err error
+		dial[i], err = sets[0].Open(r.ctx, i)
+		if err != nil {
+			t.Fatalf("route %d: %v", i, err)
+		}
+	}
+	wg.Wait()
+	for i, c := range dial {
+		if accepted[i] != nil {
+			t.Fatal(accepted[i])
+		}
+		exchange(t, r.ctx, c, acc[i])
+		if c.Route().Kind != acc[i].Route().Kind {
+			t.Fatal("paired different routes")
+		}
+	}
+	if _, err := sets[0].OpenBackup(r.ctx, acc[0]); err == nil {
+		t.Fatal("accepted a previous direct from another set")
+	}
+	if err := dial[0].Close(); err != nil {
+		t.Fatal(err)
+	}
+	if r.hosts[0].OpenSockets() == 0 {
+		t.Fatal("closing a set member released shared sockets")
+	}
+	wg.Go(func() { acc[0], accepted[0] = sets[1].OpenAny(r.ctx) })
+	backup, err := sets[0].OpenBackup(r.ctx, dial[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	wg.Wait()
+	if accepted[0] != nil {
+		t.Fatal(accepted[0])
+	}
+	if backup.Route().Kind == dial[0].Route().Kind {
+		t.Fatal("backup selected the excluded route")
+	}
+	exchange(t, r.ctx, backup, acc[0])
+	if err := sets[0].Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(backup.Err(), holepunch.ErrClosed) || r.hosts[0].OpenSockets() != 0 {
+		t.Fatal("set close did not release members and sockets")
+	}
+}
+
+func TestConnectChecksRole(t *testing.T) {
+	r := newRig(t, false, nil)
+	r.opt[0].ExpectRole = protocol.RoleResponder
+	ends, _ := r.connect()
+	err := ends[0].err
+	he, ok := errors.AsType[*holepunch.Error](err)
+	if !errors.Is(err, quicpath.ErrRole) || !ok || he.Reason != protocol.ReasonProtocolViolation || r.hosts[0].Stats().PacketsSent != 0 {
+		t.Fatalf("role check after %d packets: %v", r.hosts[0].Stats().PacketsSent, err)
+	}
+}
+
+func TestRefusalBeforeSignalIO(t *testing.T) {
+	ep, err := quicpath.NewEndpoint(quicpath.EndpointConfig{Policy: holepunch.PolicyFuncs{Attempt: func(context.Context, holepunch.AttemptInfo) (holepunch.AttemptDecision, error) {
+		return holepunch.AttemptDecision{}, errors.New("expired")
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ep.Close() }()
+	a, b := holepunchtest.SignalPair()
+	defer func() { _ = b.Close() }()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if d, err := ep.Connect(ctx, a, quicpath.PathOptions{Peer: holepunch.PeerID{1}}); d != nil || !errors.Is(err, holepunch.ErrDenied) {
+		t.Fatalf("Connect: %v, %v", d, err)
+	}
+	if _, err := b.Recv(ctx); err == nil || errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal("refused signal left open")
+	}
+}
+
+func TestDeniedPathRequiresFreshAuthorization(t *testing.T) {
+	refusal := errors.New("pair authorization expired")
+	var allowed atomic.Bool
+	r := newRig(t, false, func(side int, cfg *quicpath.EndpointConfig) {
+		if side == 0 {
+			cfg.Policy = holepunch.PolicyFuncs{Attempt: func(context.Context, holepunch.AttemptInfo) (holepunch.AttemptDecision, error) {
+				if !allowed.Load() {
+					return holepunch.AttemptDecision{}, refusal
+				}
+				return holepunch.AttemptDecision{}, nil
+			}}
+		}
+	})
+	incoming, peers := r.incoming()
+	var opens atomic.Int32
+	open := func(ctx context.Context, info holepunch.AttemptInfo) (holepunch.Signal, error) {
+		opens.Add(1)
+		return incoming(ctx, info)
+	}
+	denied := r.ep[0].Maintain(r.ctx, open, r.opt[0])
+	t.Cleanup(func() { _ = denied.Close() })
+	select {
+	case ev, ok := <-denied.Events():
+		if ok {
+			t.Fatalf("denied path published %+v", ev)
+		}
+	case <-r.ctx.Done():
+		t.Fatal("authorization did not terminate the path")
+	}
+	allowed.Store(true)
+	denied.NetworkChanged()
+	_, err := denied.Wait(r.ctx)
+	if !errors.Is(err, holepunch.ErrDenied) || !errors.Is(err, refusal) || opens.Load() != 0 {
+		t.Fatalf("denied path reopened: err %v, opens %d", err, opens.Load())
+	}
+	fresh := r.ep[0].Maintain(r.ctx, open, r.opt[0])
+	t.Cleanup(func() { _ = fresh.Close() })
+	d := wantEvent(t, r, fresh, quicpath.Up, 1).Direct
+	peer := receive(t, r.ctx, peers)
+	if peer.err != nil || opens.Load() != 1 {
+		t.Fatalf("fresh authorization: peer err %v, opens %d", peer.err, opens.Load())
+	}
+	exchange(t, r.ctx, d, peer.value)
 }

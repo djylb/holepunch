@@ -11,8 +11,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/djylb/holepunch/internal/goroutines"
+	"github.com/djylb/holepunch"
+	"github.com/djylb/holepunch/holepunchtest"
 	"github.com/djylb/holepunch/nattest"
+	"github.com/djylb/holepunch/protocol"
+	"github.com/djylb/holepunch/quicpath"
 	"github.com/djylb/holepunch/standalone/broker"
 	"github.com/djylb/holepunch/standalone/client"
 	"github.com/djylb/holepunch/standalone/internal/testkit"
@@ -22,216 +25,50 @@ import (
 	"github.com/djylb/holepunch/standalone/server"
 )
 
-func TestMain(m *testing.M) { goroutines.VerifyTestMain(m) }
+func TestMain(m *testing.M) { holepunchtest.VerifyTestMain(m) }
 
-// hostRun serves "office" through hostC with h; the test's cleanup stops
-// it.
-func hostRun(t *testing.T, w *testworld.World, hostC *client.Client, reg client.Registration, h client.Handler) {
-	t.Helper()
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	reg.HostID = "office"
-	go func() {
-		defer close(done)
-		_ = hostC.Serve(ctx, reg, h)
-	}()
-	t.Cleanup(func() {
-		cancel()
-		<-done
-	})
-	testkit.WaitFor(t, "the host to register", func() bool { return len(w.Broker.Snapshot().Hosts) == 1 })
-}
-
-// TestAcceptBounded: a dialer that never dials QUIC leaves the host waiting
-// at most the session's TransportTimeout; then the listener, the transport
-// and the socket are closed, and the failure is reported.
-func TestAcceptBounded(t *testing.T) {
+// The host reports the outer request ID even when an incoming dialer starts
+// no punch. Expiry of its overall attempt also releases every acquired socket.
+func TestIncomingAttemptFailureReport(t *testing.T) {
 	reports := make(chan server.TransportReport, 1)
 	w := testworld.New(t, testworld.Options{Server: func(c *server.Config) {
 		c.OnTransport = func(r server.TransportReport) { reports <- r }
 	}})
-	hostID, err := quicforward.NewIdentity()
-	if err != nil {
-		t.Fatal(err)
-	}
-	dialID, err := quicforward.NewIdentity()
-	if err != nil {
-		t.Fatal(err)
-	}
-	hostH := w.NATHost(nattest.FullCone())
-	type outcome struct {
-		err error
-		d   time.Duration
-	}
-	served := make(chan outcome, 1)
-	hostRun(t, w, w.Client(hostH, nil), client.Registration{TransportMode: quicforward.Mode, TransportData: hostID.TransportData()},
-		func(ctx context.Context, s *client.Session) {
-			start := time.Now()
-			err := quicforward.ServeSession(ctx, s, hostID, quicforward.HostConfig{Targets: []string{"svc.test:80"}})
-			served <- outcome{err, time.Since(start)}
-		})
-	dialC := w.Client(w.NATHost(nattest.FullCone()), nil)
-	s, err := dialC.Open(context.Background(), client.OpenRequest{HostID: "office", TransportMode: quicforward.Mode, TransportData: dialID.TransportData()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = s.Close() }()
-	limit := s.Result().TransportTimeout
-	select {
-	case o := <-served:
-		if o.err == nil || o.d < limit-100*time.Millisecond || o.d > limit+2*time.Second {
-			t.Fatalf("ServeSession: %v after %v (TransportTimeout %v)", o.err, o.d, limit)
+	host := w.NATHost(nattest.FullCone())
+	cfg := quicforward.HostConfig{Targets: []string{"svc.test:80"}, Endpoint: endpointConfig(host)}
+	cfg.Endpoint.AttemptTimeout = 200 * time.Millisecond
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	served := make(chan error, 1)
+	c := w.Client(host, nil)
+	go func() { served <- quicforward.Serve(ctx, c, client.Registration{HostID: "office"}, cfg) }()
+	defer func() {
+		cancel()
+		if err := <-served; err != nil {
+			t.Errorf("Serve: %v", err)
 		}
-	case <-time.After(limit + 3*time.Second):
-		t.Fatal("ServeSession still waiting")
-	}
-	if n := hostH.OpenSockets(); n != 0 {
-		t.Fatalf("%d host sockets open", n)
-	}
-	select {
-	case r := <-reports:
-		if r.State != proto.TransportFailed || r.SessionID != s.ID() {
-			t.Fatalf("report %+v", r)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("no failure report")
-	}
-}
-
-// pair punches a quicforward-mode session whose host side only holds the
-// session open until the test ends, and returns both sides.
-func pair(t *testing.T, w *testworld.World, hostID, dialID *quicforward.Identity) (host, dial *client.Session) {
-	t.Helper()
-	sessions := make(chan *client.Session, 1)
-	hostRun(t, w, w.Client(w.NATHost(nattest.FullCone()), nil), client.Registration{TransportMode: quicforward.Mode, TransportData: hostID.TransportData()},
-		func(ctx context.Context, s *client.Session) {
-			sessions <- s
-			<-ctx.Done()
-		})
-	dialC := w.Client(w.NATHost(nattest.FullCone()), nil)
-	d, err := dialC.Open(context.Background(), client.OpenRequest{HostID: "office", TransportMode: quicforward.Mode, TransportData: dialID.TransportData()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = d.Close() })
-	return <-sessions, d
-}
-
-func identities(t *testing.T) (*quicforward.Identity, *quicforward.Identity) {
-	t.Helper()
-	a, err := quicforward.NewIdentity()
-	if err != nil {
-		t.Fatal(err)
-	}
-	b, err := quicforward.NewIdentity()
-	if err != nil {
-		t.Fatal(err)
-	}
-	return a, b
-}
-
-// TestDialStopsWhenSocketClosed: closing the session's socket ends a dial
-// at once, without further attempts.
-func TestDialStopsWhenSocketClosed(t *testing.T) {
-	w := testworld.New(t, testworld.Options{})
-	hostID, dialID := identities(t)
-	_, d := pair(t, w, hostID, dialID) // the host never listens
-	go func() {
-		time.Sleep(200 * time.Millisecond)
-		_ = d.Close()
 	}()
-	// Without the stop, the first attempt alone would wait the session's
-	// TransportTimeout (3 s).
-	start := time.Now()
-	_, err := quicforward.Dial(context.Background(), d, dialID)
-	if !errors.Is(err, net.ErrClosed) || time.Since(start) > 2*time.Second {
-		t.Fatalf("Dial: %v after %v", err, time.Since(start))
-	}
-}
-
-// TestPinMismatch: each side refuses a peer whose certificate is not the
-// one its TransportData announced. A host impostor fails the dial at the
-// first attempt; a dialer impostor finishes its side of the handshake
-// (TLS 1.3 clients do before the server checks them) and then sees the
-// connection closed, while the host never accepts it.
-func TestPinMismatch(t *testing.T) {
-	impostor := func(t *testing.T) *quicforward.Identity {
-		t.Helper()
-		id, err := quicforward.NewIdentity()
-		if err != nil {
-			t.Fatal(err)
-		}
-		return id
-	}
-	accept := func(h *client.Session, id *quicforward.Identity) chan error {
-		accepted := make(chan error, 1)
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			defer cancel()
-			c, err := quicforward.Accept(ctx, h, id)
-			if err == nil {
-				_ = c.Close()
-			}
-			accepted <- err
-		}()
-		return accepted
-	}
-	t.Run("dialer", func(t *testing.T) {
-		w := testworld.New(t, testworld.Options{})
-		hostID, dialID := identities(t)
-		h, d := pair(t, w, hostID, dialID)
-		accepted := accept(h, hostID)
-		conn, err := quicforward.Dial(context.Background(), d, impostor(t))
-		if err == nil {
-			select {
-			case <-conn.QUIC().Context().Done():
-			case <-time.After(2 * time.Second):
-				t.Fatal("impostor's connection still open")
-			}
-			_ = conn.Close()
-		}
-		if err := <-accepted; err == nil {
-			t.Fatal("host accepted the impostor")
-		}
-	})
-	t.Run("host", func(t *testing.T) {
-		w := testworld.New(t, testworld.Options{})
-		hostID, dialID := identities(t)
-		h, d := pair(t, w, hostID, dialID)
-		accepted := accept(h, impostor(t))
-		start := time.Now()
-		if _, err := quicforward.Dial(context.Background(), d, dialID); err == nil || time.Since(start) > 2*time.Second {
-			t.Fatalf("dial to an impostor: %v after %v", err, time.Since(start))
-		}
-		if err := <-accepted; err == nil {
-			t.Fatal("impostor host accepted")
-		}
-	})
-}
-
-// TestWrongTransport: a session that is not a pinned QUIC session is
-// refused before any packet is sent.
-func TestWrongTransport(t *testing.T) {
-	w := testworld.New(t, testworld.Options{})
-	id, _ := identities(t)
-	sessions := make(chan *client.Session, 1)
-	hostRun(t, w, w.Client(w.NATHost(nattest.FullCone()), nil), client.Registration{TransportMode: "udp_echo"},
-		func(ctx context.Context, s *client.Session) {
-			sessions <- s
-			<-ctx.Done()
-		})
-	dialC := w.Client(w.NATHost(nattest.FullCone()), nil)
-	d, err := dialC.Open(context.Background(), client.OpenRequest{HostID: "office", TransportMode: "udp_echo"})
+	testkit.WaitFor(t, "the host to register", func() bool { return len(w.Broker.Snapshot().Hosts) == 1 })
+	ch, err := w.Client(w.NATHost(nattest.FullCone()), nil).Open(ctx, client.OpenRequest{HostID: "office"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = d.Close() }()
-	if _, err := quicforward.Dial(context.Background(), d, id); !errors.Is(err, quicforward.ErrTransport) {
-		t.Fatalf("Dial: %v", err)
+	defer func() { _ = ch.Signal.Close() }()
+	select {
+	case report := <-reports:
+		if report.State != proto.TransportFailed || report.SessionID != ch.Info().SessionID {
+			t.Fatalf("unexpected failure report %+v", report)
+		}
+	case <-ctx.Done():
+		t.Fatal("missing failure report")
 	}
-	if _, err := quicforward.Accept(context.Background(), <-sessions, id); !errors.Is(err, quicforward.ErrTransport) {
-		t.Fatalf("Accept: %v", err)
+	if host.OpenSockets() != 0 {
+		t.Fatalf("%d host sockets open", host.OpenSockets())
 	}
+}
+
+func endpointConfig(h *nattest.Host) quicpath.EndpointConfig {
+	return quicpath.EndpointConfig{Env: holepunch.Env{Net: h}, ALPN: quicforward.ALPN}
 }
 
 // TestStreamPolicy: a stream reaches only a target the host lists and the
@@ -244,11 +81,12 @@ func TestStreamPolicy(t *testing.T) {
 	}})
 	targets := &echoTargets{}
 	ctx, cancel := context.WithCancel(context.Background())
-	hostC := w.Client(w.NATHost(nattest.FullCone()), nil)
+	hostH := w.NATHost(nattest.FullCone())
+	hostC := w.Client(hostH, nil)
 	served := make(chan error, 1)
 	go func() {
 		served <- quicforward.Serve(ctx, hostC, client.Registration{HostID: "office"},
-			quicforward.HostConfig{Targets: []string{"a.test:1", "B.test:2"}, Dial: targets.dial})
+			quicforward.HostConfig{Endpoint: endpointConfig(hostH), Targets: []string{"a.test:1", "B.test:2"}, Dial: targets.dial})
 	}()
 	defer func() {
 		cancel()
@@ -257,25 +95,25 @@ func TestStreamPolicy(t *testing.T) {
 		}
 		targets.wg.Wait()
 	}()
-	d, conn := dialForwarder(t, w)
+	conn := dialForwarder(t, w)
 	defer func() { _ = conn.Close() }()
 	if conn.QUIC() == nil {
 		t.Fatal("no QUIC connection")
 	}
 	for _, target := range []string{"", "a.test:1", "c.test:3", "bad"} {
-		if _, err := conn.OpenStream(context.Background(), target); !errors.Is(err, quicforward.ErrRefused) {
+		if _, err := quicforward.OpenStream(t.Context(), conn, target); !errors.Is(err, quicforward.ErrRefused) {
 			t.Fatalf("target %q: %v", target, err)
 		}
 	}
-	if d.Result().Transport != nil {
+	if _, ok := conn.Confirmation(); ok {
 		t.Fatal("refused stream confirmed transport")
 	}
-	st, err := conn.OpenStream(context.Background(), "b.test:2")
+	st, err := quicforward.OpenStream(t.Context(), conn, "b.test:2")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = st.Close() }()
-	if d.Result().Transport == nil {
+	if _, ok := conn.Confirmation(); !ok {
 		t.Fatal("successful application request returned without transport confirmation")
 	}
 	roundTrip(t, st, []byte("allowed"))
@@ -293,21 +131,25 @@ func TestStreamPolicy(t *testing.T) {
 	}
 }
 
-func dialForwarder(t *testing.T, w *testworld.World) (*client.Session, *quicforward.Conn) {
+func dialForwarder(t *testing.T, w *testworld.World) *quicpath.Direct {
 	t.Helper()
 	testkit.WaitFor(t, "the host to register", func() bool { return len(w.Broker.Snapshot().Hosts) == 1 })
-	id, _ := identities(t)
-	dialC := w.Client(w.NATHost(nattest.FullCone()), nil)
-	d, err := dialC.Open(context.Background(), client.OpenRequest{HostID: "office", TransportMode: quicforward.Mode, TransportData: id.TransportData()})
+	h := w.NATHost(nattest.FullCone())
+	ep, err := quicpath.NewEndpoint(endpointConfig(h))
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = d.Close() })
-	conn, err := quicforward.Dial(context.Background(), d, id)
+	t.Cleanup(func() { _ = ep.Close() })
+	c := w.Client(h, nil)
+	ch, err := c.Open(t.Context(), client.OpenRequest{HostID: "office"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	return d, conn
+	d, err := ep.Connect(t.Context(), ch.Signal, quicpath.PathOptions{Peer: []byte("office"), ExpectRole: protocol.RoleInitiator})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d
 }
 
 // TestTargetUnreachable: a target that cannot be dialed is reported to
@@ -315,11 +157,12 @@ func dialForwarder(t *testing.T, w *testworld.World) (*client.Session, *quicforw
 func TestTargetUnreachable(t *testing.T) {
 	w := testworld.New(t, testworld.Options{})
 	ctx, cancel := context.WithCancel(context.Background())
-	hostC := w.Client(w.NATHost(nattest.FullCone()), nil)
+	hostH := w.NATHost(nattest.FullCone())
+	hostC := w.Client(hostH, nil)
 	served := make(chan error, 1)
 	go func() {
 		served <- quicforward.Serve(ctx, hostC, client.Registration{HostID: "office"}, quicforward.HostConfig{
-			Targets: []string{"a.test:1"},
+			Endpoint: endpointConfig(hostH), Targets: []string{"a.test:1"},
 			Dial: func(context.Context, string) (net.Conn, error) {
 				return nil, errors.New("connection refused")
 			},
@@ -331,9 +174,9 @@ func TestTargetUnreachable(t *testing.T) {
 			t.Logf("serve returned: %v", err)
 		}
 	}()
-	_, conn := dialForwarder(t, w)
+	conn := dialForwarder(t, w)
 	defer func() { _ = conn.Close() }()
-	if _, err := conn.OpenStream(context.Background(), ""); !errors.Is(err, quicforward.ErrRefused) || !strings.Contains(err.Error(), "unreachable") {
+	if _, err := quicforward.OpenStream(t.Context(), conn, ""); !errors.Is(err, quicforward.ErrRefused) || !strings.Contains(err.Error(), "unreachable") {
 		t.Fatalf("OpenStream: %v", err)
 	}
 }
@@ -412,12 +255,13 @@ func TestReportFailureKeepsQUIC(t *testing.T) {
 	r.hostC = w.Client(hostH, func(c *client.Config) { c.Dial = rd.Dial })
 	go func() {
 		r.hostDone <- quicforward.Serve(ctx, r.hostC, client.Registration{HostID: "office"},
-			quicforward.HostConfig{Targets: []string{"svc.test:80"}, Dial: r.targets.dial})
+			quicforward.HostConfig{Endpoint: endpointConfig(hostH), Targets: []string{"svc.test:80"}, Dial: r.targets.dial})
 	}()
 	testkit.WaitFor(t, "the host to register", func() bool { return len(w.Broker.Snapshot().Hosts) == 1 })
-	dialC := w.Client(w.NATHost(nattest.PortRestricted()), nil)
+	dialH := w.NATHost(nattest.PortRestricted())
+	dialC := w.Client(dialH, nil)
 	go func() {
-		r.dialDone <- quicforward.Connect(ctx, dialC, quicforward.ConnectConfig{Open: client.OpenRequest{HostID: "office"}, Listener: r.ln})
+		r.dialDone <- quicforward.Connect(ctx, dialC, quicforward.ConnectConfig{Endpoint: endpointConfig(dialH), Open: client.OpenRequest{HostID: "office"}, Listener: r.ln})
 	}()
 	t.Cleanup(func() {
 		r.stop(t)
@@ -441,11 +285,12 @@ func TestConnectReopens(t *testing.T) {
 	defer targets.wg.Wait()
 	serveHost := func() (*client.Client, chan error) {
 		ctx := context.Background()
-		c := w.Client(w.NATHost(nattest.FullCone()), nil)
+		hostH := w.NATHost(nattest.FullCone())
+		c := w.Client(hostH, nil)
 		done := make(chan error, 1)
 		go func() {
 			done <- quicforward.Serve(ctx, c, client.Registration{HostID: "office"},
-				quicforward.HostConfig{Targets: []string{"svc.test:80"}, Dial: targets.dial})
+				quicforward.HostConfig{Endpoint: endpointConfig(hostH), Targets: []string{"svc.test:80"}, Dial: targets.dial})
 		}()
 		testkit.WaitFor(t, "the host to register", func() bool { return len(w.Broker.Snapshot().Hosts) == 1 })
 		return c, done
@@ -453,10 +298,12 @@ func TestConnectReopens(t *testing.T) {
 	host1, done1 := serveHost()
 	ln := newPipeListener()
 	ctx, cancel := context.WithCancel(context.Background())
+	dialH := w.NATHost(nattest.FullCone())
+	dialC := w.Client(dialH, nil)
 	connected := make(chan error, 1)
 	go func() {
-		connected <- quicforward.Connect(ctx, w.Client(w.NATHost(nattest.FullCone()), nil),
-			quicforward.ConnectConfig{Open: client.OpenRequest{HostID: "office"}, Listener: ln})
+		connected <- quicforward.Connect(ctx, dialC,
+			quicforward.ConnectConfig{Endpoint: endpointConfig(dialH), Open: client.OpenRequest{HostID: "office"}, Listener: ln})
 	}()
 	defer func() {
 		cancel()

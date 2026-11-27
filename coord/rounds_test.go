@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/djylb/holepunch"
 	"github.com/djylb/holepunch/coord/internal/simclient"
 	"github.com/djylb/holepunch/internal/ablation"
 	"github.com/djylb/holepunch/internal/faultconn"
@@ -53,7 +54,7 @@ func (p *pair) endRound(k uint8, out [2]simclient.Outcome) [2]*protocol.PunchGo 
 // carries its plan, and the budget class rises at most one step a round.
 func TestRoundsAdvance(t *testing.T) {
 	r := newRig(t)
-	p := r.pair(SessionOptions{})
+	p := r.pair(sessionOptions{})
 	p.punching()
 	prev := protocol.BudgetLight
 	for k := uint8(1); k < 4; k++ {
@@ -87,7 +88,7 @@ func TestRoundsAdvance(t *testing.T) {
 func TestRescueRound(t *testing.T) {
 	r := newRig(t)
 	to := protocol.Timeouts{MaxRounds: 1}
-	p := r.pair(SessionOptions{Timeouts: &to})
+	p := r.pair(sessionOptions{Timeouts: &to})
 	p.punching()
 	heard := simclient.Outcome{Family: protocol.FamilyUDP4, Sent: 3, SeenFrom: []netip.AddrPort{pubR}}
 	gos := p.endRound(1, [2]simclient.Outcome{heard, fired(3)})
@@ -99,7 +100,7 @@ func TestRescueRound(t *testing.T) {
 	}
 	p.endRound(2, [2]simclient.Outcome{heard, fired(3)})
 	res := r.wait(p.s)
-	if res.Reason != protocol.ReasonOneWayUDPOnly || res.Detail != "initiator_hears_responder" || res.Outcome != OutcomeFailed {
+	if res.Reason != protocol.ReasonOneWayUDPOnly || res.Detail != "initiator_hears_responder" || res.Outcome != outcomeFailed {
 		t.Fatalf("result %+v", res)
 	}
 	if len(res.Rounds) != 2 || !res.Rounds[1].Rescue || res.Rounds[0].Class != plan.RoundOneWay {
@@ -111,7 +112,7 @@ func TestRescueRound(t *testing.T) {
 func TestMaxRounds(t *testing.T) {
 	r := newRig(t)
 	to := protocol.Timeouts{MaxRounds: 2}
-	p := r.pair(SessionOptions{Timeouts: &to})
+	p := r.pair(sessionOptions{Timeouts: &to})
 	gos := p.punching()
 	if gos[0].Final {
 		t.Fatal("round 1 of 2 is final")
@@ -122,7 +123,7 @@ func TestMaxRounds(t *testing.T) {
 	}
 	p.endRound(2, [2]simclient.Outcome{fired(3), fired(3)})
 	res := r.wait(p.s)
-	if res.Reason != protocol.ReasonCandidateTimeout || res.Outcome != OutcomeFailed || len(res.Rounds) != 2 {
+	if res.Reason != protocol.ReasonCandidateTimeout || res.Outcome != outcomeFailed || len(res.Rounds) != 2 {
 		t.Fatalf("result %+v", res)
 	}
 	if !res.Retry.Retryable || res.Retry.After != time.Second {
@@ -134,7 +135,7 @@ func TestMaxRounds(t *testing.T) {
 // grant next round; a second violation in a row is a protocol violation.
 func TestBudgetAudit(t *testing.T) {
 	r := newRig(t)
-	p := r.pair(SessionOptions{})
+	p := r.pair(sessionOptions{})
 	p.punching()
 	g1 := grantOf(p)
 	gos := p.endRound(1, [2]simclient.Outcome{fired(uint32(g1) * 2), fired(1)})
@@ -174,7 +175,7 @@ func maxPackets(rp *protocol.RoundPlan) int {
 // TestUDPBlockedBoth: both sides reporting udp_blocked end the punch at once.
 func TestUDPBlockedBoth(t *testing.T) {
 	r := newRig(t)
-	p := r.pair(SessionOptions{})
+	p := r.pair(sessionOptions{})
 	p.punching()
 	for i := range 2 {
 		rr := simclient.RoundEnd(p.s.ID(), roleOf(i), 1, protocol.RoundFatal)
@@ -182,7 +183,7 @@ func TestUDPBlockedBoth(t *testing.T) {
 		send(t, p.cl[i], &rr)
 	}
 	res := r.wait(p.s)
-	if res.Reason != protocol.ReasonUDPBlocked || res.Outcome != OutcomeFailed || res.Retry.Retryable {
+	if res.Reason != protocol.ReasonUDPBlocked || res.Outcome != outcomeFailed || res.Retry.Retryable {
 		t.Fatalf("result %+v", res)
 	}
 }
@@ -192,7 +193,7 @@ func TestUDPBlockedBoth(t *testing.T) {
 func TestPacketBudgetExceeded(t *testing.T) {
 	r := newRig(t)
 	pol := &protocol.Policy{Budget: protocol.Budget{MaxPackets: 64}} // under 60 left after any round-1 grant
-	p := r.pair(SessionOptions{Policy: pol})
+	p := r.pair(sessionOptions{Policy: pol})
 	p.punching()
 	p.endRound(1, [2]simclient.Outcome{fired(3), fired(3)})
 	res := r.wait(p.s)
@@ -258,11 +259,11 @@ func TestRoundsShareDeadline(t *testing.T) {
 		{name: "too little left", slack: 300 * time.Millisecond},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r := newRig(t, func(c *Config) { c.TTL.PunchSlack = tc.slack })
+			r := newRig(t, func(c *engineConfig) { c.TTL.PunchSlack = tc.slack })
 			to := protocol.Timeouts{HandshakeTimeoutMs: 2000}
-			p := r.pair(SessionOptions{Timeouts: &to})
+			p := r.pair(sessionOptions{Timeouts: &to})
 			p.punching()
-			end, punchEnd, d := roundTimes(p.s)
+			end, punchEnd, d := roundTimes(t, p.s)
 			left := punchEnd - end
 			if enough := left >= minWindow+d; enough != tc.next {
 				t.Fatalf("%v left at round 1's end with D %v: the case needs another round %v", left, d, tc.next)
@@ -283,7 +284,7 @@ func TestRoundsShareDeadline(t *testing.T) {
 			// Round 2 cannot leave room for a third one, so the session ends
 			// in a timer callback and the clock can go to the punch deadline
 			// at once.
-			end2, _, d2 := roundTimes(p.s)
+			end2, _, d2 := roundTimes(t, p.s)
 			if punchEnd-min(end2, punchEnd) >= minWindow+d2 {
 				t.Fatalf("round 2 ends at %v, %v before the punch deadline", end2, punchEnd-end2)
 			}
@@ -297,7 +298,17 @@ func TestRoundsShareDeadline(t *testing.T) {
 
 // roundTimes returns, on session time, the deadline of the round under way
 // and the punch deadline, and the round's D.
-func roundTimes(s *Session) (end, punchEnd, d time.Duration) {
+func roundTimes(t *testing.T, s *session) (end, punchEnd, d time.Duration) {
+	t.Helper()
+	// Don't turn a completed pipe read into seconds of simulated write
+	// skew: plan the clock jump only after both writers and the round
+	// deadline have been recorded on the coordinator's clock.
+	testkit.WaitFor(t, "round writes and deadline", func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		k := s.st.rounds.cur.n
+		return !s.timerDirty && !s.timerApplying && s.st.links[0].markGo[k].Load() != 0 && s.st.links[1].markGo[k].Load() != 0
+	})
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.st.rounds.cur.deadline, s.st.rounds.punchDeadline, s.st.rounds.cur.align.d
@@ -335,8 +346,8 @@ func (p *recordingPlanner) round(k int) (plan.RoundInput, plan.RoundDecision) {
 // seen_from and hits.
 func TestRoundInputEvidence(t *testing.T) {
 	rp := &recordingPlanner{}
-	r := newRig(t, func(c *Config) { c.Planner = rp })
-	p := r.pair(SessionOptions{})
+	r := newRig(t, func(c *engineConfig) { c.Planner = rp })
+	p := r.pair(sessionOptions{})
 	p.punching()
 	in1, dec1 := rp.round(1)
 	if in1.FireAt < in1.D || len(in1.Mappings[0])+len(in1.Mappings[1]) != 0 {
@@ -385,7 +396,7 @@ func TestRoundInputEvidence(t *testing.T) {
 
 // A grant and a forwarded assist are insufficient evidence of a mapping.
 func TestMappedAccounting(t *testing.T) {
-	s := &Session{}
+	s := &session{}
 	f := protocol.FamilyUDP4
 	cur := &s.st.rounds.cur
 	cur.n = 1
@@ -402,7 +413,7 @@ func TestMappedAccounting(t *testing.T) {
 }
 
 func TestRecordWriteCounts(t *testing.T) {
-	var s Session
+	var s session
 	for _, f := range []protocol.FamilyOutcome{
 		{Family: protocol.FamilyUDP4, Sent: 2},
 		{Family: protocol.FamilyUDP4, Sent: 2, Attempted: 3, Reserved: 4},
@@ -439,7 +450,7 @@ func TestFireAtOrigin(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			rp := &recordingPlanner{}
 			var arm atomic.Bool
-			r := newRig(t, func(cfg *Config) {
+			r := newRig(t, func(cfg *engineConfig) {
 				cfg.Planner = rp
 				if c.reg != nil {
 					cfg.Registry, cfg.NoObserver = c.reg(cfg.Clock.(*timeshim.Fake), &arm), false
@@ -447,7 +458,7 @@ func TestFireAtOrigin(t *testing.T) {
 			})
 			r.clk.Advance(time.Second)
 			arm.Store(true)
-			p := r.pair(SessionOptions{})
+			p := r.pair(sessionOptions{})
 			if p.s.regAt != c.regAt {
 				t.Fatalf("registration at %v of session time, want %v", p.s.regAt, c.regAt)
 			}
@@ -480,7 +491,7 @@ func TestRegisteredAt(t *testing.T) {
 // newest 16, and ignores addresses without a port.
 func TestMappings(t *testing.T) {
 	r := newRig(t)
-	s := r.session(SessionOptions{})
+	s := r.session(sessionOptions{})
 	s.mu.Lock()
 	s.st.rounds.fireAt[1], s.st.rounds.fireAt[2] = time.Second, 2*time.Second
 	s.addMappingLocked(0, 1, netip.AddrPort{})
@@ -553,7 +564,7 @@ func TestNoAdmissibleTarget(t *testing.T) {
 	refused := simclient.Outcome{Family: protocol.FamilyUDP4, Rejected: 3}
 	t.Run("both refused", func(t *testing.T) {
 		r := newRig(t)
-		p := r.pair(SessionOptions{})
+		p := r.pair(sessionOptions{})
 		p.punching()
 		if gos := p.endRound(1, [2]simclient.Outcome{refused, refused}); gos[0] != nil || gos[1] != nil {
 			t.Fatal("a round followed")
@@ -564,7 +575,7 @@ func TestNoAdmissibleTarget(t *testing.T) {
 	})
 	t.Run("one side sent", func(t *testing.T) {
 		r := newRig(t)
-		p := r.pair(SessionOptions{})
+		p := r.pair(sessionOptions{})
 		p.punching()
 		sent := refused
 		sent.Sent = 4
@@ -589,7 +600,7 @@ func TestNoAdmissibleTarget(t *testing.T) {
 			defer p.s.mu.Unlock()
 			return p.s.st.deferred != nil
 		})
-		if p.s.Snapshot().State == StateClosed {
+		if p.s.Snapshot().State == stateClosed {
 			t.Fatal("ended early")
 		}
 		r.clk.Advance(time.Minute)
@@ -604,7 +615,7 @@ func TestNoAdmissibleTarget(t *testing.T) {
 // next round.
 func TestGoneAtRoundEnd(t *testing.T) {
 	r := newRig(t)
-	p := r.pair(SessionOptions{})
+	p := r.pair(sessionOptions{})
 	p.punching()
 	_ = p.cl[1].Close()
 	testkit.WaitFor(t, "gone", func() bool {
@@ -636,7 +647,7 @@ func (c armedClock) Now() time.Time {
 }
 
 // A blocked write on one link separates its queue admission from write
-// completion. The injected session clock stays frozen throughout the round.
+// completion. Advancing the injected clock at the barrier fixes the lag.
 func TestGoWriteTiming(t *testing.T) {
 	r := newRig(t)
 	p := &pair{r: r, s: r.session(readyGated())}
@@ -653,10 +664,10 @@ func TestGoWriteTiming(t *testing.T) {
 			first.Do(func() { close(blocked); <-gate })
 		}
 	})
-	if err := p.s.Attach(roleOf(1), link, AttachOptions{Security: protocol.ControlSecurityInsecureForTesting}); err != nil {
+	if err := p.s.bindSignal(roleOf(1), holepunch.StreamSignal(link)); err != nil {
 		t.Fatal(err)
 	}
-	c, err := simclient.New(cli, roleOf(1), simclient.Options{Now: r.clk.Now})
+	c, err := simclient.New(holepunch.StreamSignal(cli), roleOf(1), simclient.Options{Clock: r.clk})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -664,7 +675,7 @@ func TestGoWriteTiming(t *testing.T) {
 	p.cl[1] = c
 	p.starts[1] = expect[protocol.PunchStart](t, c)
 	sums := p.summaries()
-	beforeReady := time.Now()
+	beforeReady := r.clk.Now()
 	for i := range 2 {
 		send(t, p.cl[i], simclient.Ready(sums[i], roleOf(i), 3))
 	}
@@ -681,7 +692,8 @@ func TestGoWriteTiming(t *testing.T) {
 	if q0.Before(beforeReady) || q1.Before(q0) || w0.Before(q0) || !w1.IsZero() {
 		t.Fatalf("at barrier queued %v/%v, written %v/%v", q0, q1, w0, w1)
 	}
-	releasedAt := time.Now()
+	r.clk.Advance(13 * time.Millisecond)
+	releasedAt := r.clk.Now()
 	release()
 	expect[protocol.PunchGo](t, p.cl[1])
 	testkit.WaitFor(t, "released link completed its write", func() bool { _, at := right.Times(); return !at.IsZero() })

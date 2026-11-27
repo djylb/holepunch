@@ -4,14 +4,14 @@ package coord
 // the point (callout passes its own); the default build compiles each point
 // away.
 const (
-	fiAttach         = "coord.attach"          // Attach, before the connection is wrapped
+	fiAttach         = "coord.attach"          // binding, before the connection is wrapped
 	fiHandleReport   = "coord.handle.report"   // a probe_report is being handled
 	fiHandleReady    = "coord.handle.ready"    // a punch_ready is being handled
 	fiPlan           = "coord.plan"            // inside the planner's recover boundary
 	fiMemory         = "coord.memory"          // inside the strategy memory's recover boundary
 	fiTimer          = "coord.timer"           // the session timer callback
 	fiCallback       = "coord.callback"        // the Observer and OnResult boundaries
-	fiClose          = "coord.close"           // Coordinator.Close, once closed and before the sessions are ended
+	fiClose          = "coord.close"           // coordinator.Close, once closed and before the sessions are ended
 	fiFinishNotify   = "coord.finish.notify"   // finish: punch_abort notices
 	fiFinishConns    = "coord.finish.conns"    // finish: closing the control links
 	fiFinishRegistry = "coord.finish.registry" // finish: natprobe handle

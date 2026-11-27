@@ -31,16 +31,16 @@ func answerPings(c *controlwire.Conn, f controlwire.Frame) bool {
 
 // TestControlLinkEndToEnd wires protocol and controlwire the way the client
 // and the coordinator do: punch_start + ping#1 from the server, an immediate
-// pong, probe_report back, origin checks, then Release on the client and
+// pong, probe_report back, origin checks, then Close on the client and
 // Close on the server.
 func TestControlLinkEndToEnd(t *testing.T) {
 	cs, ss := net.Pipe()
 	defer func() { _ = cs.Close() }()
-	client, err := controlwire.NewConn(cs, controlwire.ConnOptions{Side: controlwire.SideClient, Intercept: answerPings})
+	client, err := controlwire.NewConn(controlwire.Stream(cs, nil), controlwire.ConnOptions{Side: controlwire.SideClient, Intercept: answerPings})
 	if err != nil {
 		t.Fatal(err)
 	}
-	server, err := controlwire.NewConn(ss, controlwire.ConnOptions{Side: controlwire.SideServer, WriteTimeout: 3 * time.Second})
+	server, err := controlwire.NewConn(controlwire.Stream(ss, nil), controlwire.ConnOptions{Side: controlwire.SideServer, WriteTimeout: 3 * time.Second})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -104,13 +104,13 @@ func TestControlLinkEndToEnd(t *testing.T) {
 		t.Fatalf("client sending punch_abort: %v", err)
 	}
 
-	if err := client.Release(); err != nil {
+	if err := client.Close(); err != nil {
 		t.Fatal(err)
 	}
 	if err := server.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := client.Err(); err != nil && !errors.Is(err, controlwire.ErrReleased) {
-		t.Fatalf("a clean Release ends with %v", err)
+	if err := client.Err(); err != nil && !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("a clean Close ends with %v", err)
 	}
 }

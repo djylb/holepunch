@@ -34,7 +34,7 @@ type decision struct {
 // decide runs the planner's Round outside the lock. A panicking planner is
 // replaced by the default one (which classifies the pair again from the same
 // input); a panicking default planner fails the decision.
-func (s *Session) decide(p plan.Planner, cin plan.ClassifyInput, in plan.RoundInput) decision {
+func (s *session) decide(p plan.Planner, cin plan.ClassifyInput, in plan.RoundInput) decision {
 	d := decision{planner: p, cls: in.Class}
 	d.planner, d.switched, d.ok = s.callPlanner(p, func(p plan.Planner) { d.dec = p.Round(in) }, func(def plan.Planner) {
 		d.cls = def.Classify(cin)
@@ -48,7 +48,7 @@ func (s *Session) decide(p plan.Planner, cin plan.ClassifyInput, in plan.RoundIn
 }
 
 // takeDecisionLocked adopts the planner switch of a decision.
-func (s *Session) takeDecisionLocked(d decision) bool {
+func (s *session) takeDecisionLocked(d decision) bool {
 	if !d.ok {
 		return false
 	}
@@ -61,7 +61,7 @@ func (s *Session) takeDecisionLocked(d decision) bool {
 }
 
 // roundInputLocked is the planner input of round k at session time now.
-func (s *Session) roundInputLocked(k int, now time.Duration) plan.RoundInput {
+func (s *session) roundInputLocked(k int, now time.Duration) plan.RoundInput {
 	st := &s.st
 	a := align([2]*rttEstimator{&st.rtt[0], &st.rtt[1]}, s.ablate.NoRTTAlign)
 	in := plan.RoundInput{
@@ -102,7 +102,7 @@ func (s *Session) roundInputLocked(k int, now time.Duration) plan.RoundInput {
 // reach both sides and their ready to come back, about one round trip of the
 // slower side — what is left of it once the summaries are out (an anchor
 // refresh plans round 1 again then).
-func (s *Session) fireAtLocked(a alignment, now time.Duration) time.Duration {
+func (s *session) fireAtLocked(a alignment, now time.Duration) time.Duration {
 	at := now + a.d - s.regAt
 	if st := &s.st; st.rounds.round == 0 {
 		wait := max(a.rtt[0], a.rtt[1])
@@ -118,7 +118,7 @@ func (s *Session) fireAtLocked(a alignment, now time.Duration) time.Duration {
 // by its peer in round k, at that round's fire time on the FireAt axis (the
 // planner's estimate). A mapping keeps its first sighting; past
 // maxMappings the oldest goes.
-func (s *Session) addMappingLocked(r, k int, addr netip.AddrPort) {
+func (s *session) addMappingLocked(r, k int, addr netip.AddrPort) {
 	if !addr.IsValid() || addr.Port() == 0 {
 		return
 	}
@@ -134,7 +134,7 @@ func (s *Session) addMappingLocked(r, k int, addr netip.AddrPort) {
 
 // remainingLocked is punchDeadline − now; before the first go the whole
 // handshake budget is ahead.
-func (s *Session) remainingLocked(now time.Duration) time.Duration {
+func (s *session) remainingLocked(now time.Duration) time.Duration {
 	if s.st.rounds.round == 0 {
 		return ms(s.to.HandshakeTimeoutMs) + s.ttl.punchSlack
 	}
@@ -143,7 +143,7 @@ func (s *Session) remainingLocked(now time.Duration) time.Duration {
 
 // budgetLeftLocked is how many packets side r may still be granted: the
 // session budget minus the grants, and the client key's quota.
-func (s *Session) budgetLeftLocked(r int, now time.Duration) int {
+func (s *session) budgetLeftLocked(r int, now time.Duration) int {
 	left := int(s.budget.MaxPackets) - s.st.audit.granted[r]
 	if k := s.c.limiter.packetsLeft(s.at(now), r, s.keys[r]); k >= 0 {
 		left = min(left, k)
@@ -153,7 +153,7 @@ func (s *Session) budgetLeftLocked(r int, now time.Duration) int {
 
 // recentDistinctLocked sums the distinct ports granted to each side in the
 // rounds started within the last 10 s (a sliding window).
-func (s *Session) recentDistinctLocked(now time.Duration) [2]int {
+func (s *session) recentDistinctLocked(now time.Duration) [2]int {
 	var out [2]int
 	for _, rr := range s.st.rounds.records {
 		if s.since(rr.StartedAt) < now-recentWindow {
@@ -169,7 +169,7 @@ func (s *Session) recentDistinctLocked(now time.Duration) [2]int {
 // startRoundLocked writes the go frames of the prepared round to both sides
 // in one critical section, each with its own delay so that both fire D after
 // the write, and arms the round deadline.
-func (s *Session) startRoundLocked(now time.Duration) effects {
+func (s *session) startRoundLocked(now time.Duration) effects {
 	st := &s.st
 	cur := &st.rounds.cur
 	var fx effects
@@ -179,7 +179,7 @@ func (s *Session) startRoundLocked(now time.Duration) effects {
 	st.rounds.round = cur.n
 	st.rounds.fireAt[cur.n] = now + a.d
 	if cur.n == 1 {
-		st.state = StatePunching
+		st.state = statePunching
 		st.rounds.firstGoAt = now
 		st.rounds.punchDeadline = now + ms(s.to.HandshakeTimeoutMs) + s.ttl.punchSlack
 	}
@@ -211,7 +211,7 @@ func (s *Session) startRoundLocked(now time.Duration) effects {
 		if v := st.plan.lateFamily[r]; v.Family.Valid() && slices.ContainsFunc(pl.Sides, func(side protocol.FamilySide) bool { return side.Family == v.Family }) {
 			g.AddFamily = &protocol.FamilyAddition{Self: v, Peer: st.plan.lateFamily[1-r]}
 		}
-		fx.merge(s.sendMarkedLocked(r, g, &l.markGo[cur.n], &l.goTiming[cur.n]))
+		fx.merge(s.sendMarkedLocked(r, g, &l.markGo[cur.n], &l.goTiming[cur.n], s.at(now)))
 	}
 	cur.deadline = now + a.d + cur.window + max(a.rtt[0], a.rtt[1]) + roundTailSlack
 	st.deadline = min(cur.deadline, st.rounds.punchDeadline)
@@ -225,7 +225,7 @@ func (s *Session) startRoundLocked(now time.Duration) effects {
 		}
 	}
 	s.rearmLocked(now)
-	s.c.emit(Event{Kind: EvGo, At: s.at(now), SessionID: s.id, Round: cur.n, Labels: s.labels, Data: GoData{
+	s.c.emit(event{Kind: evGo, At: s.at(now), SessionID: s.id, Round: cur.n, Labels: s.labels, Data: goData{
 		Delay: a.delay, RTT: a.rtt, Variant: cur.name, Budget: cur.class, Granted: cur.granted,
 		Rescue: cur.rescue, Sandwich: sandwichFamilies(cur), Eager: cur.n == 1 && (!st.ready[0] || !st.ready[1]),
 	}})
@@ -239,7 +239,7 @@ func (s *Session) startRoundLocked(now time.Duration) effects {
 // still to report — so the readies would only cost a round trip.
 // They are still taken when they come (onReadyLocked): an RTT sample, and
 // a late port mapping queued for the next go.
-func (s *Session) eagerGoLocked() bool {
+func (s *session) eagerGoLocked() bool {
 	st := &s.st
 	if s.ablate.NoEagerGo {
 		return false
@@ -275,7 +275,7 @@ func portMapPending(rep *protocol.ProbeReport, f protocol.Family) bool {
 // upstream-LAN candidates, every round while both sides leave through the
 // same public IP, then the port mappings and the drifted
 // mappings queued since the last go.
-func (s *Session) goPushLocked() [2][]protocol.Assist {
+func (s *session) goPushLocked() [2][]protocol.Assist {
 	st := &s.st
 	var push [2][]protocol.Assist
 	for r := range push {
@@ -295,12 +295,12 @@ func (s *Session) goPushLocked() [2][]protocol.Assist {
 // current round (once per side) they end the round when both are in, a late
 // one (the previous round, or the current one after its deadline) only adds
 // evidence. Every result is audited against the grant.
-func (s *Session) onRoundResultLocked(r int, m *protocol.RoundResult, now time.Duration) effects {
+func (s *session) onRoundResultLocked(r int, m *protocol.RoundResult, now time.Duration) effects {
 	st := &s.st
 	var fx effects
 	switch st.state {
-	case StatePunching:
-	case StateConfirming:
+	case statePunching:
+	case stateConfirming:
 		cur := &st.rounds.cur
 		if int(m.Round) == cur.n && cur.results[r] == nil {
 			cur.results[r] = m
@@ -367,7 +367,7 @@ func (s *Session) onRoundResultLocked(r int, m *protocol.RoundResult, now time.D
 }
 
 // addEvidenceLocked accumulates a round result into the cross-round evidence.
-func (s *Session) addEvidenceLocked(r int, m *protocol.RoundResult) {
+func (s *session) addEvidenceLocked(r int, m *protocol.RoundResult) {
 	ev := &s.st.rounds.ev
 	var bindFailed uint16
 	for _, f := range m.Families {
@@ -418,7 +418,7 @@ func sentOf(m *protocol.RoundResult) int {
 // side's push credit, whichever round the client sent them in; more
 // than granted × 1.1 beyond that halves the side's later grants, twice in a
 // row is a protocol violation.
-func (s *Session) auditLocked(r int, m *protocol.RoundResult) *terminal {
+func (s *session) auditLocked(r int, m *protocol.RoundResult) *terminal {
 	st := &s.st
 	violated, fatal := st.audit.check(r, st.rounds.cur.granted[r], sentOf(m))
 	if violated {
@@ -510,9 +510,9 @@ func familyHeard(res [2]*protocol.RoundResult, fam protocol.Family) [2]bool {
 func (c *roundState) classNow() plan.RoundClass { return roundClass(c.results) }
 
 // recordLocked describes the round under way, ended now with class.
-func (s *Session) recordLocked(class plan.RoundClass, now time.Time) RoundRecord {
+func (s *session) recordLocked(class plan.RoundClass, now time.Time) roundRecord {
 	cur := &s.st.rounds.cur
-	rec := RoundRecord{
+	rec := roundRecord{
 		Round:     cur.n,
 		Variant:   cur.variant,
 		Budget:    cur.class,
@@ -549,7 +549,7 @@ func (s *Session) recordLocked(class plan.RoundClass, now time.Time) RoundRecord
 // endRoundLocked ends the round under way (both results in, or its deadline)
 // and applies the coordinator's stop rules before the planner is asked for
 // the next round on the session goroutine.
-func (s *Session) endRoundLocked(now time.Duration) effects {
+func (s *session) endRoundLocked(now time.Duration) effects {
 	st := &s.st
 	cur := &st.rounds.cur
 	var fx effects
@@ -558,8 +558,8 @@ func (s *Session) endRoundLocked(now time.Duration) effects {
 	st.rounds.records = append(st.rounds.records, s.recordLocked(class, s.at(now)))
 	st.rounds.prev = append(st.rounds.prev, s.outcomeLocked(class))
 	rec := st.rounds.records[len(st.rounds.records)-1]
-	s.c.emit(Event{Kind: EvRoundEnded, At: s.at(now), SessionID: s.id, Round: cur.n, Labels: s.labels,
-		Data: RoundEndedData{Class: class, Sent: rec.Sent, Hit: st.rounds.ev.Hit}})
+	s.c.emit(event{Kind: evRoundEnded, At: s.at(now), SessionID: s.id, Round: cur.n, Labels: s.labels,
+		Data: roundEndedData{Class: class, Sent: rec.Sent, Hit: st.rounds.ev.Hit}})
 	if noAdmissibleTarget(cur.results) {
 		// Neither client may send to anything the round aimed at: later
 		// rounds aim at the same addresses.
@@ -604,7 +604,7 @@ func noAdmissibleTarget(res [2]*protocol.RoundResult) bool {
 // each side made in them (mappedLocked), whether they saw any
 // contact and which side heard the other, and the round's
 // own seen_from and hits, not the cumulative evidence.
-func (s *Session) outcomeLocked(class plan.RoundClass) plan.RoundOutcome {
+func (s *session) outcomeLocked(class plan.RoundClass) plan.RoundOutcome {
 	cur := &s.st.rounds.cur
 	out := plan.RoundOutcome{Round: cur.n, Variant: cur.variant, Class: class, Rescue: cur.rescue, Budget: cur.class,
 		Families: slices.Clone(cur.families)}
@@ -645,7 +645,7 @@ func sandwichFamilies(cur *roundState) [2][]protocol.Family {
 
 // mappedLocked estimates new endpoint-dependent mappings from completed
 // public writes and from the probe packets that produced observations.
-func (s *Session) mappedLocked(r int, fam protocol.Family) int {
+func (s *session) mappedLocked(r int, fam protocol.Family) int {
 	st := &s.st
 	cur := &st.rounds.cur
 	fi := fam.Index()
@@ -682,7 +682,7 @@ func (s *Session) mappedLocked(r int, fam protocol.Family) int {
 // planner: a lost control link, too little time left, the last round
 // (announced final, or max_rounds reached with no rescue to come), or too
 // little budget.
-func (s *Session) stopRulesLocked(class plan.RoundClass, now time.Duration) *terminal {
+func (s *session) stopRulesLocked(class plan.RoundClass, now time.Duration) *terminal {
 	st := &s.st
 	for r, g := range st.gone {
 		if g {
@@ -710,7 +710,7 @@ func (s *Session) stopRulesLocked(class plan.RoundClass, now time.Duration) *ter
 // hard_symmetric_random only when both sides are RND, or when natprobe
 // measured the pair as one only the two cheap rounds can open and they ran
 // — whether the planner ended the ladder or max_rounds did).
-func (s *Session) stopTermLocked(reason protocol.Reason, stopDetail string) *terminal {
+func (s *session) stopTermLocked(reason protocol.Reason, stopDetail protocol.Detail) *terminal {
 	st := &s.st
 	code, detail := engine.AttributeDetail(st.rounds.ev)
 	if reason == "" {
@@ -745,12 +745,12 @@ func (st *sessionState) hopelessFamilies() bool {
 // nextRound runs on the session goroutine after a round ended: it asks the
 // planner for the next round outside the lock and starts it if the session
 // is still waiting for it.
-func (s *Session) nextRound() {
+func (s *session) nextRound() {
 	s.activateLateFamily()
 	drift := s.observeDrift()
 	offLock(s, func(now time.Duration) (planTicket, roundJob, bool) {
 		st := &s.st
-		if st.state != StatePunching || !st.rounds.cur.evaluating || !st.plan.planning {
+		if st.state != statePunching || !st.rounds.cur.evaluating || !st.plan.planning {
 			return planTicket{}, roundJob{}, false
 		}
 		s.takeDriftLocked(drift)
@@ -766,7 +766,7 @@ func (s *Session) nextRound() {
 
 // applyRoundLocked starts round k with decision d, or ends the session as
 // d says.
-func (s *Session) applyRoundLocked(k int, d decision, nowT time.Time) effects {
+func (s *session) applyRoundLocked(k int, d decision, nowT time.Time) effects {
 	st := &s.st
 	var fx effects
 	st.plan.end()

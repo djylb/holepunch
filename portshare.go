@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"os"
@@ -21,14 +22,14 @@ import (
 	"github.com/djylb/timeshim"
 )
 
-// ErrLocalPortUnavailable is reached through Error.Err (errors.Is) when the
-// port Options.LocalPort pins cannot carry the session: another socket holds
-// it or the system refuses it to this process, or — with SharedPorts — a
-// confirmed path would run between the same two endpoints as a path another
-// session handed over on the shared socket. The session fails with Reason
-// local_port_bind_failed; the caller falls back by punching again with
-// LocalPort 0.
+// ErrLocalPortUnavailable identifies a fixed-port or shared-tuple conflict.
 var ErrLocalPortUnavailable = errors.New("holepunch: local port unavailable")
+
+// ErrLocalPortInUse means that the operating system reported a port conflict.
+var ErrLocalPortInUse = fmt.Errorf("%w: port in use", ErrLocalPortUnavailable)
+
+// ErrLocalPathInUse means a live session owns the same shared local/remote tuple.
+var ErrLocalPathInUse = fmt.Errorf("%w: path in use", ErrLocalPortUnavailable)
 
 // Port-share limits.
 const (
@@ -36,7 +37,7 @@ const (
 	shareMaxWrites = 4096 // remotes a member remembers having written to
 )
 
-// SharedPorts lets concurrent sessions that pin the same Options.LocalPort
+// SharedPorts lets concurrent sessions that pin the same Options.Sockets.LocalPort
 // share one socket per family and local address instead of each binding the
 // port. Every session that names the same SharedPorts and the same Network
 // joins the socket the first one bound; the socket closes when the last
@@ -117,12 +118,12 @@ type shareKey struct {
 // compares with == without panicking.
 func shareable(netw Network) bool { return reflect.ValueOf(netw).Comparable() }
 
-// portShare is one shared socket: its group owns the conn and runs the
-// reader; its members are the sessions' views of it. It is in the registry
+// portShare owns one shared socket; its group runs the sole reader and its members are the sessions' views of it. It is in the registry
 // from its creation until its conn is closed (retire), so a session never
 // binds the port while the library still holds it.
 type portShare struct {
 	sp        *SharedPorts
+	clock     timeshim.Clock // retained for the lifetime of this physical reader
 	key       shareKey
 	conn      net.PacketConn // set by bind on success, before bound closes
 	local     net.Addr       // conn's local address, read once by bind
@@ -147,6 +148,7 @@ type portShare struct {
 	readDone chan struct{} // closed when the reader returns
 	dead     chan struct{} // closed when the reader stopped on an error: readErr is set
 	readErr  error
+	closeErr error // published by retire before gone closes
 
 	// the reader's own
 	cursor int // next member to try when a classification burst is exhausted
@@ -160,14 +162,17 @@ type portShare struct {
 // is being bound wait for that bind; when it fails they bind themselves, so
 // each gets its own error. A socket being closed is waited for, then bound
 // anew.
-func (sp *SharedPorts) join(ctx context.Context, netw Network, network string, laddr netip.AddrPort, accept packetDecoder, envelopes bool) (*sharedConn, error) {
-	key := shareKey{netw: netw, network: network, laddr: laddr}
+func (sp *SharedPorts) join(ctx context.Context, env Env, network string, laddr netip.AddrPort, accept packetDecoder, envelopes bool) (*sharedConn, error) {
+	key := shareKey{netw: env.Net, network: network, laddr: laddr}
 	for {
+		if err := life.Cause(ctx); err != nil {
+			return nil, err
+		}
 		sp.mu.Lock()
 		sh := sp.ports[key]
 		creator := sh == nil
 		if creator {
-			sh = &portShare{sp: sp, key: key, bound: make(chan struct{}), gone: make(chan struct{})}
+			sh = &portShare{sp: sp, key: key, clock: timeshim.Or(env.Clock), bound: make(chan struct{}), gone: make(chan struct{})}
 			if sp.ports == nil {
 				sp.ports = map[shareKey]*portShare{}
 			}
@@ -210,17 +215,9 @@ func waitFor(ctx context.Context, ch <-chan struct{}) bool {
 // conn set only on success. It calls the Network outside every lock.
 func (sh *portShare) bind(ctx context.Context) error {
 	defer close(sh.bound)
-	var conn net.PacketConn
-	var err error
-	listen := func() { conn, err = sh.key.netw.ListenPacket(ctx, sh.key.network, sh.key.laddr, PurposeProbe) }
-	if pe := life.Safe("network.listenpacket", listen); pe != nil {
-		return pe
-	}
+	conn, err := listenPacket(ctx, sh.key.netw, sh.key.network, sh.key.laddr, PurposeProbe)
 	if err != nil {
 		return err
-	}
-	if life.IsNil(conn) {
-		return errNilConn
 	}
 	_ = life.Safe("localaddr", func() { sh.local = conn.LocalAddr() })
 	if sb, ok := conn.(interface{ SetReadBuffer(int) error }); ok {
@@ -233,7 +230,6 @@ func (sh *portShare) bind(ctx context.Context) error {
 	sh.dead = make(chan struct{})
 	sh.classify = newBucket(preRatePerSec, preRateBurst)
 	sh.hop = newHopCtl(conn, &sh.panics)
-	sh.g.Own("shared", &connOwner{conn: conn})
 	sh.conn = conn
 	if !sh.g.Go("udp-read:shared", func(context.Context) { sh.readLoop() }) {
 		close(sh.readDone)
@@ -287,7 +283,7 @@ func (sh *portShare) leavePunching(c *sharedConn) {
 }
 
 // remove takes c out of the members; the last one retires the socket.
-func (sh *portShare) remove(c *sharedConn) {
+func (sh *portShare) remove(c *sharedConn) error {
 	sh.mu.Lock()
 	sh.members = slices.DeleteFunc(slices.Clone(sh.members), func(x *sharedConn) bool { return x == c })
 	sh.leavePunching(c)
@@ -301,13 +297,15 @@ func (sh *portShare) remove(c *sharedConn) {
 	sh.mu.Unlock()
 	if last {
 		sh.retire(false)
-		_ = sh.g.Close(joinBound) // after a reader retire: the group's own bookkeeping
+		_ = sh.g.Close(-1) // also joins a reader that retired the socket itself
+		<-sh.gone
+		return sh.closeErr
 	}
+	return nil
 }
 
 // retire takes the socket out of service once: no member joins any more,
-// the conn is closed — by the group, joining the reader, or by the reader
-// itself after a read error — and only then is it forgotten, so that the
+// the retiring caller closes the conn, and only then forgets it, so the
 // next session binds the port anew. A second call returns at once: the
 // reader must never wait for a retire that joins it.
 func (sh *portShare) retire(fromReader bool) {
@@ -317,10 +315,18 @@ func (sh *portShare) retire(fromReader bool) {
 	sh.mu.Lock()
 	sh.closing = true
 	sh.mu.Unlock()
-	if fromReader {
-		_ = life.Safe("socket.close", func() { _ = sh.conn.Close() })
-	} else {
-		_ = sh.g.Close(joinBound)
+	// Only the retiring owner closes the physical socket. A reader
+	// retirement cannot join itself. The last member joins it in remove.
+	pe := life.Safe("socket.close", func() {
+		if err := sh.conn.Close(); !errors.Is(err, net.ErrClosed) {
+			sh.closeErr = err
+		}
+	})
+	if pe != nil {
+		sh.closeErr = pe
+	}
+	if !fromReader {
+		_ = sh.g.Close(-1)
 	}
 	sh.sp.forget(sh)
 	close(sh.gone)
@@ -332,6 +338,21 @@ func (sh *portShare) retire(fromReader bool) {
 // it, every member's reads and the socket.
 func (sh *portShare) readLoop() {
 	defer close(sh.readDone)
+	var err error
+	if pe := life.Safe("shared.read", func() { err = sh.readDatagrams() }); pe != nil {
+		err = pe
+	}
+	if !sh.retired.Load() {
+		sh.mu.Lock()
+		sh.closing = true
+		sh.mu.Unlock()
+		sh.readErr = err
+		close(sh.dead)
+		sh.retire(true)
+	}
+}
+
+func (sh *portShare) readDatagrams() error {
 	buf := make([]byte, netaddr.MaxUDPPayload)
 	for {
 		n, from, err := readDatagram(sh.conn, buf)
@@ -347,15 +368,7 @@ func (sh *portShare) readLoop() {
 			case udpsock.IsTruncated(err):
 				continue
 			}
-			if !sh.retired.Load() {
-				sh.mu.Lock()
-				sh.closing = true
-				sh.mu.Unlock()
-				sh.readErr = err
-				close(sh.dead)
-				sh.retire(true)
-			}
-			return
+			return err
 		}
 		sh.route(buf[:n], from)
 	}
@@ -399,7 +412,7 @@ func (sh *portShare) route(pkt []byte, from netip.AddrPort) {
 
 	if len(candidates) > 0 && (owner == nil || len(writers) > 0) {
 		if inner, d := peerPayload(pkt, true); d == udpwire.OK {
-			start := time.Now()
+			start := sh.clock.Now()
 			opened = &openedPacket{err: udpwire.ErrAuth}
 			for range candidates {
 				i := sh.cursor % len(candidates)
@@ -419,7 +432,7 @@ func (sh *portShare) route(pkt []byte, from netip.AddrPort) {
 				if opened.err == udpwire.OK || opened.err == udpwire.ErrPayload {
 					identified = start
 					sh.sp.stats.authenticated.Add(1)
-					sh.sp.stats.elapsed.Add(uint64(time.Since(start)))
+					sh.sp.stats.elapsed.Add(uint64(max(sh.clock.Now().Sub(start), 0)))
 					owner = c
 					break
 				}
@@ -655,8 +668,12 @@ func (c *sharedConn) receive() receivedDatagram {
 			}
 		}
 		if !d.identified.IsZero() {
+			var latency time.Duration
+			if pe := life.Safe("shared.clock", func() { latency = c.sh.clock.Now().Sub(d.identified) }); pe != nil {
+				return receivedDatagram{err: pe}
+			}
 			c.sh.sp.stats.reads.Add(1)
-			c.sh.sp.stats.delivery.Add(uint64(time.Since(d.identified)))
+			c.sh.sp.stats.delivery.Add(uint64(max(latency, 0)))
 		}
 		return d
 	}
@@ -728,14 +745,14 @@ func (c *sharedConn) Close() error {
 	c.wdMu.Lock()
 	c.wdWait.Stop()
 	c.wd = aLongTimeAgo
-	err := c.applyDeadlineLocked()
-	c.sh.remove(c)
+	deadlineErr := c.applyDeadlineLocked()
+	closeErr := c.sh.remove(c)
 	c.deliveryMu.Lock()
 	close(c.q)
 	for range c.q {
 	}
 	c.deliveryMu.Unlock()
-	return err
+	return errors.Join(deadlineErr, closeErr)
 }
 
 // LocalAddr returns the shared socket's local address.

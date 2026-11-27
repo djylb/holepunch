@@ -3,6 +3,7 @@ package holepunch
 import (
 	"net"
 	"net/netip"
+	"slices"
 
 	"github.com/djylb/holepunch/hostaddr"
 	"github.com/djylb/holepunch/internal/life"
@@ -20,7 +21,7 @@ type hostAddr struct {
 	live bool
 	// overlay: on a tunnel or overlay interface, or in 100.64/10. Such an
 	// address is never a LAN candidate; it is an overlay candidate unless
-	// Options.ExcludeOverlay.
+	// Options.Sockets.ExcludeOverlay.
 	overlay bool
 }
 
@@ -55,19 +56,25 @@ func (rt *runtime) interfaceAddrs() []hostAddr {
 
 // readHosts reads the host's interfaces once, at punch_start: every address
 // is one of this host's (admission refuses them as targets), and
-// Options.LocalInterface picks the primary sockets' addresses by name.
+// Options.Sockets.LocalInterface picks the primary sockets' addresses by name.
 // A refused interface table and a missing interface look the same: either
 // way the session runs without the preference and says so, once.
-func (rt *runtime) readHosts() {
+func (rt *runtime) readHosts() error {
 	rt.hosts = rt.interfaceAddrs()
 	for _, h := range rt.hosts {
 		rt.localIPs[h.addr] = struct{}{}
 	}
-	if name := rt.opts.LocalInterface; name != "" {
+	if name := rt.opts.Sockets.LocalInterface; name != "" {
 		if rt.ifacePrefer = ifaceAddrs(rt.hosts, name); len(rt.ifacePrefer) == 0 && rt.hosts != nil {
 			rt.addWarn(protocol.WarnInterfaceListUnavailable)
 		}
+		for _, a := range rt.opts.Sockets.LocalAddrs {
+			if a.Zone() != "" && a.Zone() != name || !a.IsUnspecified() && !slices.Contains(rt.ifacePrefer, a.WithZone("")) {
+				return fail(protocol.ReasonInvalidArgument, "local_interface", nil)
+			}
+		}
 	}
+	return nil
 }
 
 // lanAddr reports whether h may stand for this host on a LAN: a live
@@ -94,7 +101,7 @@ func localAddrs(f protocol.Family, hosts []hostAddr) []netip.Addr {
 // family's primary socket is bound to one address and so does not listen
 // on them.
 func (rt *runtime) overlayAddrs(fs *famState) []netip.Addr {
-	if rt.opts.ExcludeOverlay || rt.preferredAddr(fs.fam).IsValid() {
+	if rt.opts.Sockets.ExcludeOverlay || rt.preferredAddr(fs.fam).IsValid() {
 		return nil
 	}
 	var out []netip.Addr

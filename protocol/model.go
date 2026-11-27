@@ -246,7 +246,7 @@ type PairFacts struct {
 // PlanSpec is probe_summary.plan.
 type PlanSpec struct {
 	ID        string    `json:"id"`               // 1..64 B of [A-Za-z0-9_-]
-	PairClass string    `json:"pair_class"`       // diagnostic name, e.g. "pdf_x_seq"
+	PairClass PairClass `json:"pair_class"`       // diagnostic name, e.g. "pdf_x_seq"
 	Ladder    []string  `json:"ladder,omitempty"` // informative; <= 16 names
 	Budget    Budget    `json:"budget"`           // this side's session budget
 	Round1    RoundPlan `json:"round1"`           // the first round, for pre-binding
@@ -566,23 +566,16 @@ type Warning string
 
 // Warnings.
 const (
-	WarnClockSkew                 Warning = "clock_skew"                   // the client clock is far from the server's (diagnostic only)
-	WarnGoroutineJoinTimeout      Warning = "goroutine_join_timeout"       // cleanup gave up waiting for a goroutine stuck in user code
-	WarnLowTTLUnsupported         Warning = "low_ttl_unsupported"          // the sockets cannot send with a low TTL
-	WarnPeerResultMissing         Warning = "peer_result_missing"          // a client's punch_result never arrived
-	WarnUnverifiedTargets         Warning = "unverified_targets"           // some targets were self-reported, not verified by the server
-	WarnInsecureControlForTesting Warning = "insecure_control_for_testing" // a control link ran with ControlSecurityInsecureForTesting
-	WarnInterfaceListUnavailable  Warning = "interface_list_unavailable"   // no LAN or overlay addresses this session
+	WarnClockSkew                Warning = "clock_skew"                 // the client clock is far from the server's (diagnostic only)
+	WarnGoroutineJoinTimeout     Warning = "goroutine_join_timeout"     // cleanup gave up waiting for a goroutine stuck in user code
+	WarnLowTTLUnsupported        Warning = "low_ttl_unsupported"        // the sockets cannot send with a low TTL
+	WarnPeerResultMissing        Warning = "peer_result_missing"        // a client's punch_result never arrived
+	WarnUnverifiedTargets        Warning = "unverified_targets"         // some targets were self-reported, not verified by the server
+	WarnInterfaceListUnavailable Warning = "interface_list_unavailable" // no LAN or overlay addresses this session
 	// WarnLANObserved means the server saw a client only at private addresses
 	// (Traits.LANObserved), a deployment where clients reach the server
 	// over a LAN route or a hairpin without source NAT.
 	WarnLANObserved Warning = "lan_observed"
-	// WarnControlUnreturnable means the control connection could not be
-	// handed back clean after the session — its reader did not stop within
-	// its bound — and its state is unknown. The usual cause is a stream
-	// whose SetReadDeadline does not interrupt a blocked Read (a deadline
-	// in the past must make it return a timeout at once).
-	WarnControlUnreturnable Warning = "control_unreturnable"
 	// WarnAbortAfterConfirm means a punch_abort arrived after this side had
 	// confirmed the path; the path was kept.
 	WarnAbortAfterConfirm Warning = "abort_after_confirm"

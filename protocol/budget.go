@@ -7,9 +7,9 @@ import (
 )
 
 // Policy is a side's session policy: punch_start.policy from the server and
-// holepunch.Options.Policy locally. Policies only ever tighten:
+// holepunch.Options.Sockets.Limits locally. Policies only ever tighten:
 // CeilingBudget ≥ punch_start.policy ≥ summary.plan.budget ≥ each round's
-// FamilySide ≥ Options.Policy. See Tighten.
+// FamilySide ≥ Options.Sockets.Limits. See Tighten.
 type Policy struct {
 	Budget      Budget            `json:"budget"`
 	PortMapping PortMappingPolicy `json:"port_mapping"`
@@ -89,7 +89,7 @@ func SessionBudgetLimit(allowExtreme bool) Budget {
 }
 
 // TightenBudget merges budget levels from the outermost (levels[0], usually
-// punch_start.policy.budget) to the innermost (for example Options.Policy).
+// punch_start.policy.budget) to the innermost (for example Options.Sockets.Limits).
 // Each field of the result is the minimum over the levels, so a level can
 // only tighten what is above it:
 //
@@ -151,7 +151,7 @@ func MinSet[T ~uint8 | ~uint16 | ~uint32](a, b T) T {
 }
 
 // Tighten merges the server's policy (punch_start.policy) with the local one
-// (Options.Policy); either may be nil. The local policy can only tighten:
+// (Options.Sockets.Limits); either may be nil. The local policy can only tighten:
 //
 //   - Budget: TightenBudget(server.Budget, local.Budget);
 //   - LowTTL and the port-mapping switches: AND, nil inherits the other side,

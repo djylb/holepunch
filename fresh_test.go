@@ -63,8 +63,8 @@ func TestFreshSockets(t *testing.T) {
 		var fail *failFresh
 		pr := runPair(t, w, [2]*nattest.NATConfig{prc(), new(nattest.SymmetricPreserveRandom())}, ps, func(i int, o *Options) {
 			if i == 1 {
-				fail = &failFresh{Network: o.Network, n: failures}
-				o.Network = fail
+				fail = &failFresh{Network: o.Env.Net, n: failures}
+				o.Env.Net = fail
 			}
 		})
 		wantSuccess(t, pr)

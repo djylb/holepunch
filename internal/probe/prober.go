@@ -66,7 +66,7 @@ type Result struct {
 	Clock   protocol.ClockSample // minimum-RTT sample; the offset is diagnostic only
 	Sent    Counters             // what was sent and received
 	Failure protocol.Reason      // "", probe_timeout, udp_blocked, no_probe_endpoint, internal, or the ctx cause
-	Detail  string               // send_failed, icmp_unreachable, panic:probe/<family>, ...
+	Detail  protocol.Detail      // send_failed, icmp_unreachable, panic:probe/<family>, ...
 	// Panic is the panic Run recovered inside the prober, which failed the
 	// family with internal (Detail panic:probe/<family>); nil otherwise. The
 	// runtime makes it the session's Error.Err when no family survives.
@@ -87,8 +87,8 @@ type Prober struct {
 	openSecond  func() (SocketHandle, error)
 	table       *nat.ObsTable
 	observers   []nat.Observer
-	stunServers []stunServer // the family's STUN servers; read-only after New
-	setupErr    string       // internal detail when New got an unusable argument
+	stunServers []stunServer    // the family's STUN servers; read-only after New
+	setupErr    protocol.Detail // internal detail when New got an unusable argument
 
 	inbox chan inbound
 	wake  chan struct{}
@@ -280,7 +280,7 @@ func (p *Prober) Run(ctx context.Context) (res Result) {
 	err := life.Safe(where, func() { res = p.run(ctx) })
 	p.active.Store(false)
 	if err != nil {
-		res = Result{Table: p.table, Traits: protocol.Traits{Family: p.spec.Family}, Failure: protocol.ReasonInternal, Detail: "panic:" + where}
+		res = Result{Table: p.table, Traits: protocol.Traits{Family: p.spec.Family}, Failure: protocol.ReasonInternal, Detail: protocol.Detail("panic:" + where)}
 		// Safe returns a *life.PanicError. errors.As matches that outermost
 		// value before it would call an Unwrap or As method, so no caller
 		// code runs here.
@@ -361,9 +361,9 @@ func (p *Prober) run(ctx context.Context) Result {
 // ctxReason maps the cause of the session context to a Reason: a panic
 // elsewhere in the session → internal; anything else → canceled, the session
 // reporting its own failure.
-func ctxReason(ctx context.Context) (protocol.Reason, string) {
+func ctxReason(ctx context.Context) (protocol.Reason, protocol.Detail) {
 	if pe, ok := errors.AsType[*life.PanicError](context.Cause(ctx)); ok {
-		return protocol.ReasonInternal, "panic:" + pe.Where()
+		return protocol.ReasonInternal, protocol.Detail("panic:" + pe.Where())
 	}
 	return protocol.ReasonCanceled, ""
 }

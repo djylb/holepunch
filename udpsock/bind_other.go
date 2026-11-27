@@ -8,5 +8,7 @@ import (
 )
 
 func portUnavailableErrno(e syscall.Errno) bool {
-	return errors.Is(e, syscall.EADDRINUSE) || errors.Is(e, syscall.EACCES)
+	return portInUseErrno(e) || errors.Is(e, syscall.EACCES)
 }
+
+func portInUseErrno(e syscall.Errno) bool { return errors.Is(e, syscall.EADDRINUSE) }

@@ -12,6 +12,7 @@ import (
 
 	"github.com/quic-go/quic-go"
 
+	"github.com/djylb/holepunch/quicpath"
 	"github.com/djylb/holepunch/standalone/internal/life"
 	"github.com/djylb/holepunch/standalone/proto"
 )
@@ -53,8 +54,11 @@ func readFrame(r io.Reader, v any) error { return proto.ReadJSON(r, v, maxStream
 // OpenStream opens a forward stream to target ("" for the host's default
 // target) and returns it once the host has connected the target. A refusal
 // wraps ErrRefused. ctx bounds the whole setup, within streamSetupTimeout.
-func (c *Conn) OpenStream(ctx context.Context, target string) (net.Conn, error) {
-	sc, _, err := c.openStream(ctx, target)
+func OpenStream(ctx context.Context, d *quicpath.Direct, target string) (net.Conn, error) {
+	if ctx == nil || d.QUIC() == nil {
+		return nil, errors.New("quicforward: a context and a direct connection are required")
+	}
+	sc, _, err := openStream(ctx, d, target)
 	return sc, err
 }
 
@@ -62,14 +66,14 @@ func (c *Conn) OpenStream(ctx context.Context, target string) (net.Conn, error) 
 // was opened and before the host answered, which a connection that still
 // works does not produce; waiting for a stream that the peer's stream limit
 // does not grant yet is no such failure.
-func (c *Conn) openStream(ctx context.Context, target string) (_ net.Conn, unanswered bool, _ error) {
+func openStream(ctx context.Context, d *quicpath.Direct, target string) (_ net.Conn, unanswered bool, _ error) {
 	ctx, cancel := context.WithTimeout(ctx, streamSetupTimeout)
 	defer cancel()
-	st, err := c.qc.OpenStreamSync(ctx)
+	st, err := d.QUIC().OpenStreamSync(ctx)
 	if err != nil {
 		return nil, false, err
 	}
-	sc := newStreamConn(st, c.qc)
+	sc := newStreamConn(st, d.QUIC())
 	ans, err := request(ctx, st, target)
 	if err != nil {
 		_ = sc.Close()
@@ -79,7 +83,7 @@ func (c *Conn) openStream(ctx context.Context, target string) (_ net.Conn, unans
 		_ = sc.Close()
 		return nil, false, fmt.Errorf("%w: %s", ErrRefused, ans.Error)
 	}
-	c.confirm()
+	d.Confirm()
 	return sc, false, nil
 }
 

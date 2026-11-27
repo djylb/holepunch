@@ -5,6 +5,7 @@ import (
 	"flag"
 	"os"
 
+	"github.com/djylb/holepunch/quicpath"
 	"github.com/djylb/holepunch/standalone"
 	"github.com/djylb/holepunch/standalone/client"
 	"github.com/djylb/holepunch/standalone/cmd/internal/cli"
@@ -49,7 +50,9 @@ func runHost(args []string) error {
 	ctx, stop := cli.SignalContext()
 	defer stop()
 	log.Info("serving", "id", id, "targets", targets)
-	return quicforward.Serve(ctx, c.Client, client.Registration{HostID: id}, quicforward.HostConfig{Targets: targets, Logger: log})
+	return quicforward.Serve(ctx, c.Client, client.Registration{HostID: id}, quicforward.HostConfig{
+		Targets: targets, Endpoint: quicpath.EndpointConfig{Env: c.Env, Sockets: c.Sockets}, InteractiveOnly: c.InteractiveOnly,
+	})
 }
 
 func runConnect(args []string) error {
@@ -83,6 +86,7 @@ func runConnect(args []string) error {
 	defer stop()
 	log.Info("forwarding", "listen", l.Addr(), "host", id, "target", tgt)
 	return quicforward.Connect(ctx, c.Client, quicforward.ConnectConfig{
-		Open: client.OpenRequest{HostID: id, DialerID: dialerID}, Listener: l, Target: tgt, Logger: log,
+		Open: client.OpenRequest{HostID: id, DialerID: dialerID}, Listener: l, Target: tgt,
+		Endpoint: quicpath.EndpointConfig{Env: c.Env, Sockets: c.Sockets}, InteractiveOnly: c.InteractiveOnly,
 	})
 }

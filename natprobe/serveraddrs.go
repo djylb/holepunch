@@ -57,18 +57,20 @@ type ServerAddrsConfig struct {
 // addresses. The methods are safe for concurrent use; a nil *ServerAddrs
 // holds no address.
 type ServerAddrs struct {
-	cfg ServerAddrsConfig
-	r   refresher
-	mu  sync.Mutex // serializes Refresh, which builds on the current snapshot
-	cur atomic.Pointer[addrSnapshot]
+	cfg      ServerAddrsConfig
+	r        refresher
+	mu       sync.Mutex // commits completed refreshes; user callbacks run outside it
+	sequence atomic.Uint64
+	cur      atomic.Pointer[addrSnapshot]
 }
 
 // addrSnapshot is the result of one refresh: each name's addresses, the
 // host's, and every address in order.
 type addrSnapshot struct {
-	names [][]netip.Addr
-	host  []netip.Addr
-	all   []netip.Addr
+	sequence uint64
+	names    [][]netip.Addr
+	host     []netip.Addr
+	all      []netip.Addr
 }
 
 // NewServerAddrs returns the addresses of cfg. The Public addresses are
@@ -115,31 +117,39 @@ func (a *ServerAddrs) Refresh(ctx context.Context) error {
 	if a == nil {
 		return nil
 	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	prev := a.cur.Load()
-	next := &addrSnapshot{names: slices.Clone(prev.names), host: prev.host}
+	sequence := a.sequence.Add(1)
 	var errs []error
-	addrs, lerrs := lookupHosts(ctx, a.cfg.Lookup, a.cfg.Names)
+	addrs, lerrs := lookupHosts(ctx, a.r.clk, a.cfg.Lookup, a.cfg.Names)
 	for i, name := range a.cfg.Names {
 		switch {
 		case lerrs[i] != nil:
 			errs = append(errs, fmt.Errorf("natprobe: server name %q: %w", name, lerrs[i]))
 		case len(addrs[i]) == 0:
 			errs = append(errs, fmt.Errorf("natprobe: server name %q: no address", name))
-		default:
-			next.names[i] = addrs[i]
 		}
 	}
+	var host []netip.Addr
+	var hostErr error
 	if a.cfg.HostPublic {
-		host, err := a.hostPublic()
-		if err != nil {
-			errs = append(errs, fmt.Errorf("natprobe: host interfaces: %w", err))
-		} else {
+		host, hostErr = a.hostPublic()
+		if hostErr != nil {
+			errs = append(errs, fmt.Errorf("natprobe: host interfaces: %w", hostErr))
+		}
+	}
+	a.mu.Lock()
+	if prev := a.cur.Load(); sequence > prev.sequence {
+		next := &addrSnapshot{sequence: sequence, names: slices.Clone(prev.names), host: prev.host}
+		for i, l := range addrs {
+			if lerrs[i] == nil && len(l) != 0 {
+				next.names[i] = slices.Clone(l)
+			}
+		}
+		if a.cfg.HostPublic && hostErr == nil {
 			next.host = host
 		}
+		a.store(next)
 	}
-	a.store(next)
+	a.mu.Unlock()
 	a.r.done.Store(true)
 	err := errors.Join(errs...)
 	if err != nil {

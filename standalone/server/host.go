@@ -1,9 +1,9 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"net"
-	"sync"
 	"time"
 
 	"github.com/djylb/holepunch/standalone/broker"
@@ -17,75 +17,65 @@ type hostLink struct {
 	conn net.Conn // the TLS stream
 	raw  net.Conn // closing it fails a blocked write at once, unlike a TLS close
 
-	mu sync.Mutex // serialises writes: Incoming from dialers' goroutines, heartbeats from the reader
-	// A dialer can open a session as soon as the broker has registered the
-	// host: until Registered is written, its Incoming waits in queued.
-	registered bool
-	queued     []proto.Incoming
+	// ready opens after the registration response. An early notice waits
+	// in its already admitted request, subject to that request's deadline.
+	ready chan struct{}
+	turn  chan struct{} // exclusive writer for complete frames
 }
 
-// errLinkLost is Notify's error. What failed concerns the host's
-// connection, and the dialer whose open fails is told no more.
+func newHostLink(s *Server, conn, raw net.Conn) *hostLink {
+	return &hostLink{s: s, conn: conn, raw: raw, ready: make(chan struct{}), turn: make(chan struct{}, 1)}
+}
+
+// errLinkLost is all the dialer learns about a failed registration link.
 var errLinkLost = errors.New("server: registration link lost")
 
-// Notify writes the Incoming, or queues it until Registered is written; a
-// failed write closes the link, whose reader then unregisters the host.
-func (l *hostLink) Notify(in proto.Incoming) error {
-	if err := l.deliver(&in); err != nil {
-		l.s.log.Debug("incoming write failed", "session", in.SessionID, "err", err)
+// Notify waits for Registered and delivers the notice while its request
+// remains live. Waiting senders hold their broker admission.
+func (l *hostLink) Notify(ctx context.Context, in proto.Incoming) error {
+	select {
+	case <-ctx.Done():
+		return context.Cause(ctx)
+	case <-l.ready:
+	}
+	if err := l.write(ctx, &in); err != nil {
+		l.s.log.Debug("incoming write failed", "request", in.SessionID, "err", err)
 		return errLinkLost
 	}
 	return nil
 }
 
-// deliver writes or queues in. The write runs the connection's methods,
-// which may panic on this dialer's goroutine: the deferred unlock leaves
-// the lock free for the link's reader and the other dialers.
-func (l *hostLink) deliver(in *proto.Incoming) error {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if !l.registered {
-		l.queued = append(l.queued, *in)
-		return nil
-	}
-	return l.writeLocked(in)
-}
-
-// welcome writes Registered, then the Incoming notices queued before it.
 func (l *hostLink) welcome(m *proto.Registered) error {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.registered = true
-	queued := l.queued
-	l.queued = nil
-	err := l.writeLocked(m)
-	for i := 0; err == nil && i < len(queued); i++ {
-		err = l.writeLocked(&queued[i])
+	err := l.write(l.s.group.Context(), m)
+	if err == nil {
+		close(l.ready)
 	}
 	return err
 }
 
-// Revoke closes the link: the broker gave the host ID to a new
-// registration, or is closing.
+// Revoke interrupts the reader and any writer on this registration.
 func (l *hostLink) Revoke() { _ = l.raw.Close() }
 
-func (l *hostLink) write(m proto.Message) error {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.writeLocked(m)
-}
-
-// writeLocked writes m with l.mu held. A write that fails or panics closes
-// the link: the stream may end in part of a frame.
-func (l *hostLink) writeLocked(m proto.Message) error {
-	written := false
+// write serializes complete frames. A partial write makes the stream
+// unusable; close it before granting the next writer its turn.
+func (l *hostLink) write(ctx context.Context, m proto.Message) error {
+	select {
+	case <-ctx.Done():
+		return context.Cause(ctx)
+	case l.turn <- struct{}{}:
+	}
+	defer func() { <-l.turn }()
+	if ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
+	complete := false
 	defer func() {
-		if !written {
+		if !complete {
 			_ = l.raw.Close()
 		}
 	}()
 	err := proto.Write(l.conn, m, l.s.cfg.WriteTimeout)
-	written = err == nil
+	complete = err == nil
 	return err
 }
 
@@ -97,7 +87,7 @@ func (s *Server) serveHost(st *stream, m *proto.Register) {
 		s.refuse(st, proto.CodeUnauthorized, "")
 		return
 	}
-	link := &hostLink{s: s, conn: st.conn, raw: st.raw}
+	link := newHostLink(s, st.conn, st.raw)
 	h, err := s.cfg.Broker.Register(broker.Registration{HostID: m.HostID, Credential: m.Credential, Metadata: m.Metadata}, link)
 	if err != nil {
 		s.refuseErr(st, err)
@@ -122,7 +112,7 @@ func (s *Server) serveHost(st *stream, m *proto.Register) {
 		}
 		switch m := m.(type) {
 		case *proto.Heartbeat:
-			if link.write(&proto.Heartbeat{}) != nil {
+			if link.write(s.group.Context(), &proto.Heartbeat{}) != nil {
 				return
 			}
 		case *proto.Transport:

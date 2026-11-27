@@ -9,9 +9,10 @@ import (
 // Field limits. They keep every valid message, JSON escaping included, well
 // below MaxPayload.
 const (
-	MaxNameLen      = 64  // host and dialer IDs, session IDs, metadata keys
-	MaxSecretLen    = 128 // auth tokens, credentials, tickets
-	MaxMetadata     = 16  // metadata entries per map
+	MaxPeerBytes    = 4096 // authenticated ingress identifier in SessionInfo
+	MaxNameLen      = 64   // host and dialer IDs, session IDs, metadata keys
+	MaxSecretLen    = 128  // auth tokens, credentials, tickets
+	MaxMetadata     = 16   // metadata entries per map
 	MaxMetaValueLen = 256
 	MaxTextLen      = 256 // Fail.Message, Transport.Detail
 	MaxTargets      = 32  // AccessPolicy.Targets
@@ -63,7 +64,7 @@ func checkName(field, s string, required bool) error {
 	return nil
 }
 
-// checkSessionID applies holepunch's session ID syntax, [A-Za-z0-9_-]{1,64}.
+// checkSessionID checks a broker request identifier, [A-Za-z0-9_-]{1,64}.
 func checkSessionID(field, s string) error {
 	if s == "" || len(s) > MaxNameLen {
 		return invalid(field, "want 1..%d bytes", MaxNameLen)
@@ -149,6 +150,13 @@ func checkCode(field string, c Code) error {
 		if ch := s[i]; (ch < 'a' || ch > 'z') && (ch < '0' || ch > '9') && ch != '_' {
 			return invalid(field, "want [a-z][a-z0-9_]{0,31}")
 		}
+	}
+	return nil
+}
+
+func checkPeer(id []byte) error {
+	if len(id) == 0 || len(id) > MaxPeerBytes {
+		return invalid("session_info.dialer_peer", "want 1..%d bytes", MaxPeerBytes)
 	}
 	return nil
 }

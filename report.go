@@ -172,7 +172,7 @@ func (rt *runtime) strategy(w *worker) string {
 	if w.lowTTLOff.Load() || !w.lowTTL {
 		lowTTL = ";lowttl=unavailable"
 	}
-	return rt.summary.Plan.PairClass + variant + lowTTL
+	return string(rt.summary.Plan.PairClass) + variant + lowTTL
 }
 
 // addWarn records a warning once (at most eight are kept).

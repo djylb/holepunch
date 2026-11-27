@@ -12,6 +12,7 @@ import (
 
 	"github.com/djylb/holepunch"
 	"github.com/djylb/holepunch/coord"
+	"github.com/djylb/holepunch/holepunchtest"
 	"github.com/djylb/holepunch/internal/plan"
 	"github.com/djylb/holepunch/natprobe"
 	"github.com/djylb/holepunch/nattest"
@@ -92,6 +93,15 @@ func (d *dualConn) SetDeadline(time.Time) error      { return nil }
 func (d *dualConn) SetReadDeadline(time.Time) error  { return nil }
 func (d *dualConn) SetWriteDeadline(time.Time) error { return nil }
 
+type lanServerNetwork struct {
+	holepunch.Network
+	listen func(string, netip.AddrPort) (net.PacketConn, error)
+}
+
+func (n lanServerNetwork) ListenPacket(_ context.Context, network string, local netip.AddrPort, _ string) (net.PacketConn, error) {
+	return n.listen(network, local)
+}
+
 // lanServerCase is a pair of clients around a server that sits in a
 // router's LAN as well as on the Internet.
 type lanServerCase struct {
@@ -101,7 +111,7 @@ type lanServerCase struct {
 	targets    coord.TargetPolicy
 	lanPrefix  string
 	wantKind   protocol.PathKind // "" expects a failure
-	wantDetail string            // the failure's detail, when it matters
+	wantDetail protocol.Detail   // the failure's detail, when it matters
 	wantHint   holepunch.Hint    // a hint the LAN client's diagnostics carry
 }
 
@@ -167,74 +177,49 @@ func runLANServerCase(t *testing.T, c lanServerCase) {
 	defer func() { _ = stunConn.Close() }()
 	helpers.Go(func() { _ = stun.Serve(stunConn) })
 
-	reg := natprobe.NewRegistry(natprobe.RegistryConfig{})
-	probe, err := natprobe.NewServer(natprobe.ServerConfig{Registry: reg, Groups: []natprobe.ObserverGroup{{Bind: lanServerAddr}},
-		Listen: listen, SourceRate: natprobe.Rate{PerSec: -1}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := probe.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = probe.Close() }()
-	spec := probe.ProbeSpec()
-	spec.STUN = []netip.AddrPort{stunAddr}
-	res := make(chan coord.Result, 1)
-	co, err := coord.New(coord.Config{
-		Registry: reg, DefaultProbe: spec, Targets: c.targets,
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	co, err := coord.NewHost(ctx, coord.HostConfig{
+		Env:    holepunch.Env{Net: lanServerNetwork{Network: core, listen: listen}},
+		Policy: holepunchtest.AllowAll(), Groups: []natprobe.ObserverGroup{{Bind: lanServerAddr}},
+		STUN: []string{stunAddr.String()}, Targets: c.targets,
 		Timeouts: protocol.Timeouts{HandshakeTimeoutMs: 4000, MaxRounds: 2},
-		OnResult: func(r coord.Result) { res <- r },
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = co.Close() }()
-
 	hosts := c.clients(n, router)
 	if hosts[1] == nil {
 		hosts[1] = n.NAT(nattest.PortRestricted()).Host()
 	}
-	sess, err := co.NewSession(coord.SessionOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var (
-		wg   sync.WaitGroup
-		ends [2]net.Conn
-		out  [2]*holepunch.Session
-		errs [2]error
-	)
-	defer func() {
-		for _, c := range ends {
-			if c != nil {
-				_ = c.Close()
-			}
-		}
-	}()
+	var wg sync.WaitGroup
+	var out [2]*holepunch.Session
+	var errs [2]error
+	var peers [2]coord.Peer
 	for i, role := range []protocol.Role{protocol.RoleInitiator, protocol.RoleResponder} {
 		ce, se := n.Pipe(nattest.PipeConfig{A: hosts[i], B: core})
-		ends[i] = ce
-		if err := sess.Attach(role, se, coord.AttachOptions{Security: protocol.ControlSecurityInsecureForTesting}); err != nil {
-			t.Fatal(err)
-		}
+		peers[i] = coord.Peer{ID: holepunch.PeerID{byte(i + 1)}, Signal: holepunch.StreamSignal(se)}
 		wg.Go(func() {
-			out[i], errs[i] = holepunch.Punch(context.Background(), ce, holepunch.Options{
-				ThirdPartySTUN:  true,
-				ControlSecurity: protocol.ControlSecurityInsecureForTesting, Network: hosts[i],
+			out[i], errs[i] = holepunch.Punch(ctx, holepunch.StreamSignal(ce), holepunch.Options{
+				Env: holepunch.Env{Net: hosts[i]}, ExpectRole: role, Sockets: holepunch.SocketOptions{ThirdPartySTUN: true},
 			})
 		})
 	}
+	_, pairErr := co.Pair(ctx, peers[0], peers[1], coord.PairOptions{})
 	wg.Wait()
-	r := <-res
-	if !slices.Contains(r.Warn, protocol.WarnLANObserved) {
-		t.Errorf("coordinator warnings %v, want %s", r.Warn, protocol.WarnLANObserved)
-	}
-
+	defer func() {
+		for _, sess := range out {
+			if sess != nil {
+				_ = sess.Close()
+			}
+		}
+	}()
 	var diag holepunch.Diagnostics
 	if c.wantKind != "" {
 		for i := range 2 {
-			if errs[i] != nil {
-				t.Fatalf("client %d: %v (coordinator: %s %s %s)", i, errs[i], r.Outcome, r.Reason, r.Detail)
+			if errs[i] != nil || pairErr != nil {
+				t.Fatalf("client %d: %v (coordinator: %v)", i, errs[i], pairErr)
 			}
 			if kind := out[i].Result().Path.Kind; kind != c.wantKind {
 				t.Fatalf("client %d: %s path, want %s", i, kind, c.wantKind)
@@ -246,8 +231,14 @@ func runLANServerCase(t *testing.T, c lanServerCase) {
 		if !errors.As(errs[0], &herr) || errs[1] == nil {
 			t.Fatalf("sessions %v / %v, want both to fail", errs[0], errs[1])
 		}
-		if c.wantDetail != "" && (r.Detail != c.wantDetail || herr.Detail != c.wantDetail) {
-			t.Fatalf("detail %q (client %q), want %q", r.Detail, herr.Detail, c.wantDetail)
+		if pairErr == nil {
+			t.Fatal("coordinator accepted a failed pair")
+		}
+		if c.wantDetail != "" {
+			var ce *holepunch.Error
+			if !errors.As(pairErr, &ce) || ce.Detail != c.wantDetail || herr.Detail != c.wantDetail {
+				t.Fatalf("coordinator error %v, client detail %q, want %q", pairErr, herr.Detail, c.wantDetail)
+			}
 		}
 		if herr.Diagnostics != nil {
 			diag = *herr.Diagnostics

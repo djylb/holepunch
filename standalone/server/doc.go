@@ -1,7 +1,7 @@
 // Package server is the network front end of the standalone deployment: it
 // accepts the clients' TLS streams, authenticates them, keeps the hosts'
-// registration links and hands every session stream to the broker, whose
-// coordinator runs the session.
+// registration links and hands every session stream to the broker, which
+// transfers both dedicated signals together to its pairing host.
 //
 // # Streams
 //
@@ -15,22 +15,19 @@
 //     reports to Config.OnTransport, and drops the link after three silent
 //     heartbeat intervals.
 //   - Open: after the same checks the broker matches the dialer with the
-//     host; the server answers SessionInfo and attaches the stream to the
-//     session as the initiator.
-//   - Join: the ticket from Incoming is the credential; the server answers
-//     SessionInfo and attaches the stream as the responder.
+//     host. The server replies with SessionInfo and transfers the dedicated
+//     initiator signal to the broker.
+//   - Join: a one-time ticket from Incoming authorizes the responder. The
+//     server replies with SessionInfo and transfers the responder signal.
+//     Once both signals arrive the broker can submit the pair to its host.
 //
 // A refused request gets a proto.Fail and the stream is closed.
 //
 // # Concurrency
 //
-// Each connection is served by one goroutine of the server's life.Group,
-// inside a recover boundary: a panic ends that connection only. A connection
-// that is handed to a session has no server goroutine any more; the
-// coordinator's two per link take over. A registration link keeps its
-// goroutine, which reads the link; writes to it are serialised by a mutex
-// and bounded by Config.WriteTimeout. User hooks (Authorize, OnTransport) run
-// outside every lock, inside a recover boundary.
+// A registration link retains its reader. Writes to it are serialized and
+// bounded by Config.WriteTimeout. User hooks (Authorize, OnTransport) run
+// outside locks inside a recover boundary.
 //
 // # Ownership
 //

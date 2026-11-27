@@ -14,13 +14,13 @@ import (
 // plan) and whether it plans that round again after its anchor refresh.
 type planTicket struct {
 	gen     uint64
-	state   State
+	state   sessionStage
 	k       int
 	refresh bool
 }
 
 // ticketLocked is the ticket of a step beginning now that plans round k.
-func (s *Session) ticketLocked(k int, refresh bool) planTicket {
+func (s *session) ticketLocked(k int, refresh bool) planTicket {
 	return planTicket{gen: s.st.plan.gen, state: s.st.state, k: k, refresh: refresh}
 }
 
@@ -28,14 +28,14 @@ func (s *Session) ticketLocked(k int, refresh bool) planTicket {
 // generation — no end, confirmation or lost link since — and its state;
 // punching, it still plans round t.k, the one after the current round; and
 // a refresh step's anchor refresh is still the one ready.
-func (s *Session) validLocked(t planTicket) bool {
+func (s *session) validLocked(t planTicket) bool {
 	st := &s.st
 	switch {
 	case st.plan.gen != t.gen || st.state != t.state:
 		return false
 	case t.refresh && (!st.refresh.ready || st.refresh.gen != t.gen || st.refresh.k != t.k):
 		return false
-	case t.state == StatePunching:
+	case t.state == statePunching:
 		return st.plan.planning && st.rounds.cur.n+1 == t.k
 	}
 	return true
@@ -62,7 +62,7 @@ func (ps *planState) end() { ps.planning = false }
 // the ticket is still valid. apply's effects are carried out once the lock
 // is released. take gets the session time before it, apply the clock reading
 // after work.
-func offLock[In, Out any](s *Session, take func(now time.Duration) (planTicket, In, bool),
+func offLock[In, Out any](s *session, take func(now time.Duration) (planTicket, In, bool),
 	work func(In) Out, apply func(t planTicket, in In, out Out, now time.Time) effects) {
 	var (
 		t  planTicket
@@ -102,7 +102,7 @@ type roundJob struct {
 }
 
 // decideJob is j's decision: the one kept, or the planner's (decide).
-func (s *Session) decideJob(j roundJob) decision {
+func (s *session) decideJob(j roundJob) decision {
 	if j.keep != nil {
 		return *j.keep
 	}
@@ -117,7 +117,7 @@ func (s *Session) decideJob(j roundJob) decision {
 // it is the fallback, and whether any answered.
 //
 //holepunch:callback
-func (s *Session) callPlanner(p plan.Planner, fn, fallback func(plan.Planner)) (answered plan.Planner, fellBack, ok bool) {
+func (s *session) callPlanner(p plan.Planner, fn, fallback func(plan.Planner)) (answered plan.Planner, fellBack, ok bool) {
 	if s.callout("coord.plan", fiPlan, func() { fn(p) }) {
 		return p, false, true
 	}
@@ -154,7 +154,7 @@ func callout(where, fi string, fn func()) error {
 // none). It reports whether fn returned.
 //
 //holepunch:callback
-func (c *Coordinator) callout(sessionID, where, fi string, fn func()) bool {
+func (c *coordinator) callout(sessionID, where, fi string, fn func()) bool {
 	err := callout(where, fi, fn)
 	if err != nil {
 		c.noteCallbackPanic(sessionID, err)
@@ -162,9 +162,9 @@ func (c *Coordinator) callout(sessionID, where, fi string, fn func()) bool {
 	return err == nil
 }
 
-// callout is Coordinator.callout for the session's own work.
+// callout is coordinator.callout for the session's own work.
 //
 //holepunch:callback
-func (s *Session) callout(where, fi string, fn func()) bool {
+func (s *session) callout(where, fi string, fn func()) bool {
 	return s.c.callout(s.id, where, fi, fn)
 }

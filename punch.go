@@ -2,10 +2,9 @@ package holepunch
 
 import (
 	"context"
-	"crypto/tls"
 	"log/slog"
-	"net"
 	"net/netip"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -16,6 +15,7 @@ import (
 	"github.com/djylb/holepunch/internal/life"
 	"github.com/djylb/holepunch/internal/msgframe"
 	"github.com/djylb/holepunch/internal/netaddr"
+	"github.com/djylb/holepunch/internal/socketconfig"
 	"github.com/djylb/holepunch/internal/udpwire"
 	"github.com/djylb/holepunch/protocol"
 	"github.com/djylb/timeshim"
@@ -39,252 +39,134 @@ const (
 	fiWaitGo          = "wait.go"
 )
 
-// Options configures Punch. The zero value is usable when the control
-// connection is TLS (see ControlSecurity). Its fields keep their public order.
-//
-//goland:noinspection GoStructLayout
-type Options struct {
-	// ThirdPartySTUN permits plaintext mapping queries to the STUN servers
-	// explicitly listed by the coordinator.
-	ThirdPartySTUN bool
-	// AcceptSTUNEnvelope accepts authenticated packets from older peers and
-	// observers that enclose ciphertext in a STUN flow opener. All outgoing
-	// holepunch packets use native encryption, including replies.
-	AcceptSTUNEnvelope bool
-	// LocalAddr is the preferred local IP of its family's primary socket;
-	// the zero value binds every address.
-	LocalAddr netip.Addr
-	// LocalInterface is the preferred network interface of the primary
-	// sockets ("" = any), looked up by name in Network.InterfaceAddrs.
-	LocalInterface string
-	// TransportMode is the upper-layer transport this side offers ("quic",
-	// "kcp", ...; at most 16 bytes of printable ASCII, see
-	// protocol.CheckTransportMode); the server's decision is
-	// Result.TransportMode.
-	TransportMode string
-	// TransportData is opaque bytes for the peer, at most 8 KiB (a QUIC
-	// caller may put its certificate digest here), delivered unchanged as
-	// the peer's Result.PeerTransportData.
-	TransportData []byte
-	// Policy is this side's local policy. It only tightens the server's
-	// (protocol.Tighten).
-	Policy *protocol.Policy
-	// ExcludeOverlay leaves the host's overlay addresses out of the
-	// session. Addresses classified by hostaddr.IsOverlay, including
-	// addresses in 100.64.0.0/10, are neither reported to the peer
-	// nor aimed at. The zero value includes them below public and LAN paths:
-	// an overlay path wins only when nothing else answers or when its RTT is
-	// at most 0.8 × the best other one, and Result.Path.Kind says so.
-	// Measurements that must not go through a tunnel exclude them.
-	ExcludeOverlay bool
-	// ControlSecurity says how the control connection is protected. The
-	// default, ControlSecurityAuto, lets the library judge the connection:
-	// it accepts one that shows it is secure (ConnectionState, as *tls.Conn
-	// has) and completes a handshake that has not run yet; Declared
-	// vouches for a channel the library cannot judge (an encrypted bridge, a
-	// QUIC stream);
-	// InsecureForTesting is for tests and loopback only and is marked in
-	// Diagnostics.Warn and every progress meta.
-	ControlSecurity protocol.ControlSecurity
-	// AcceptBackground accepts a Background session when the server offers
-	// one (coord.SessionOptions.Mode): the caller already relays its
-	// traffic and nobody waits for this one, so a pair of hard NATs may run
-	// the slow birthday — up to about a minute, many sockets opened slowly.
-	// Without it every session runs interactive.
-	AcceptBackground bool
-	// LocalPort pins the local port of the primary sockets, one per family,
-	// on LocalAddr or the preferred interface; 0 lets the system choose.
-	// The other sockets — the second probe socket among them — keep
-	// system-chosen or drawn ports. A port another socket holds, or that the
-	// system refuses, fails the session with Reason local_port_bind_failed
-	// and an Err that matches ErrLocalPortUnavailable: punch again with 0 to
-	// fall back. Concurrent sessions pinning one port share it through
-	// SharedPorts; without it each session binds the port itself. A shared
-	// socket gets no port mapping (PortMapper), and a session whose
-	// confirmed path would run between the same two endpoints as one
-	// already handed over on it fails the same way. Error.Detail tells
-	// them apart: local_port for the bind, local_port_path for the path.
-	LocalPort uint16
-	// SharedPorts, optional, is where the sessions of the process that pin
-	// the same LocalPort share one socket per family and address (see
-	// SharedPorts). nil shares nothing.
-	SharedPorts *SharedPorts
-	// OnProgress receives a copy of every progress event, in order, on one
-	// library goroutine (queue of 256, the oldest dropped when full). It must
-	// not block for long; a panic is recovered and counted. It is never
-	// called after Punch returns.
-	OnProgress func(protocol.Progress) //holepunch:callback
-	// Network is the network access of the session; nil is SystemNetwork().
-	Network Network
-	// PortMapper creates port mappings; nil disables them.
-	PortMapper PortMapper
-	// Clock is the session's time source; nil is the system clock.
-	Clock timeshim.Clock
-	// MaxPaths is how many confirmed paths the Session hands over: the
-	// primary path, chosen exactly as with one, and up to MaxPaths-1 extra
-	// paths that already carried the peer's packets, each confirmed on its
-	// own pair within the handover. Paths differ
-	// in family, in the kind of network (Path.Kind; a port mapping counts
-	// as public) or in the sockets at both ends; two paths of different
-	// kinds may share a socket. The session keeps as many as both sides
-	// allow and found, waiting at most about 150 ms more before the
-	// handover for them. 0 means 1; negative values and more than
-	// protocol.MaxPaths are an error.
-	MaxPaths int
-	// Logger, optional, receives the session's milestones: punch_start at
-	// Info, every phase transition at Debug, the progress events (the
-	// summary, each round's go and end, the confirmation and the handover
-	// at Info, the others at Debug) and how the session ended — the path at
-	// Info, the failure with its reason, phase, detail and advice at Warn.
-	// It never logs the token, the route or transport data. Its handler
-	// runs inline on library goroutines and must not block; a panic in it
-	// is recovered and counted. nil logs nothing. OnProgress is independent
-	// of it.
+// Env selects the clock, network and logger used by the library. Nil fields
+// select the real clock, system network and silent logging.
+type Env struct {
+	Clock  timeshim.Clock
+	Net    Network
 	Logger *slog.Logger
 }
 
-// Punch runs one hole-punching session over an established control
-// connection and returns the winning UDP socket.
-//
-// control must be a reliable stream the caller has authenticated and
-// encrypted (Options.ControlSecurity) and that supports read and write
-// deadlines (else invalid_argument, detail deadline_unsupported) with
-// net.Conn's semantics: a deadline in the past makes a blocked Read or Write
-// return a timeout error at once, and the zero time means none. The library
-// hands control back by moving its read deadline into the past; a stream
-// that only records the deadline delays Punch's return by about half a
-// second and leaves Diagnostics.Warn with control_unreturnable. The first
-// frame the library reads must be punch_start; bytes before it belong to the
-// caller.
-//
-// When Punch returns:
-//   - every library goroutine has exited, but for the reader of a socket
-//     shared through Options.SharedPorts, which runs until the socket's
-//     last member closes;
-//   - the library no longer reads or writes control, and has cleared its
-//     deadlines; control always stays the caller's and is never closed;
-//   - on success the Session owns the winning socket, which the library no
-//     longer reads or writes and whose deadlines and TTL are back to normal;
-//   - on failure the error is an *Error and every resource the library
-//     created is released;
-//   - even with context.Background() it returns within the session cap T (71 s
-//     by default, at most 150 s), plus the TLS handshake when it ran one (at
-//     most 15 s).
-//
-// Punch does not panic: a panic inside the library becomes an
-// *Error with Reason internal. Closing control while the session runs stops
-// it with Reason canceled (Err ErrClosed).
-func Punch(ctx context.Context, control net.Conn, opts Options) (*Session, error) {
-	if ctx == nil {
-		ctx = context.Background()
+// SocketOptions controls local UDP sockets and tightens the negotiated
+// probing budget. Each address family can have one preferred local address.
+// The zero value binds wildcard addresses on ephemeral ports for one path.
+type SocketOptions struct {
+	// LocalAddrs may name one preferred address per family. Omitted families
+	// still use their usual binding.
+	LocalAddrs []netip.Addr
+	// LocalInterface selects the primary sockets' interface by name.
+	LocalInterface string
+	// LocalPort pins the primary port of each family. Zero chooses an ephemeral port.
+	LocalPort uint16
+	// MaxPaths is the maximum number of confirmed paths to retain. Zero selects
+	// one. Explicit values range from one through protocol.MaxPaths.
+	MaxPaths int
+	// ThirdPartySTUN permits queries to STUN servers announced by the coordinator.
+	ThirdPartySTUN bool
+	// AcceptSTUNEnvelope accepts authenticated ciphertext in an older STUN envelope.
+	AcceptSTUNEnvelope bool
+	// ExcludeOverlay omits overlay candidates from announcements and attempts.
+	ExcludeOverlay bool
+	// PortMapper enables external mappings. Each successful session owns its releases.
+	PortMapper PortMapper
+	// Limits tightens the coordinator's protocol probing policy.
+	Limits *protocol.Policy
+}
+
+// Options configures one UDP attempt. Set ExpectRole to bind it to a role
+// assigned by the application. Only a background offer and a local background
+// request permit the longer background probe.
+type Options struct {
+	Env           Env
+	Sockets       SocketOptions
+	SharedPorts   *SharedPorts
+	ExpectRole    protocol.Role
+	Mode          protocol.SessionMode
+	TransportMode string
+	TransportData []byte
+	OnProgress    func(protocol.Progress) //holepunch:callback
+}
+
+// Punch consumes an authenticated Signal and attempts one UDP handover.
+// The returned Session owns the confirmed sockets and their port mappings.
+// It remains usable after ctx ends. Punch closes the supplied Signal on
+// every outcome, including cancellation and invalid options.
+func Punch(ctx context.Context, sig Signal, opts Options) (*Session, error) {
+	if life.IsNil(sig) {
+		return nil, argError("nil_signal", nil)
 	}
 	var sess *Session
 	var err error
-	if pe := life.Safe("attach", func() { sess, err = attach(ctx, control, opts) }); pe != nil {
-		return nil, &Error{Reason: protocol.ReasonInternal, Phase: protocol.PhaseCreated, Detail: "panic:attach", Err: pe}
+	if pe := life.Safe("punch", func() { sess, err = punch(ctx, sig, opts) }); pe != nil {
+		return nil, &Error{Reason: protocol.ReasonInternal, Phase: protocol.PhaseCreated, Detail: "panic:punch", Err: pe}
 	}
 	return sess, err
 }
 
-func attach(ctx context.Context, control net.Conn, opts Options) (*Session, error) {
-	if life.IsNil(control) {
-		return nil, argError("nil_control", nil)
+func punch(ctx context.Context, sig Signal, opts Options) (*Session, error) {
+	// Until the dispatcher accepts the signal this call still owns it.
+	owned := true
+	defer func() {
+		if owned {
+			_ = life.Safe("signal.close", func() { _ = sig.Close() })
+		}
+	}()
+	if life.IsNil(ctx) {
+		return nil, argError("nil_context", nil)
 	}
-	if e := validateOptions(control, &opts); e != nil {
+	if ctx.Err() != nil {
+		return nil, &Error{Reason: protocol.ReasonCanceled, Phase: protocol.PhaseCreated, Err: life.Cause(ctx)}
+	}
+	if e := validateOptions(&opts); e != nil {
 		return nil, e
 	}
-	if opts.ControlSecurity == protocol.ControlSecurityAuto {
-		if e := completeTLS(ctx, control); e != nil {
-			return nil, e
-		}
-	}
 	rt := newRuntime(ctx, opts)
-	if err := rt.ctl.open(control); err != nil {
-		_ = rt.g.Close(joinBound)
+	defer func() { _ = rt.g.Close(-1) }()
+	if err := rt.ctl.open(sig); err != nil {
 		r, d := msgframe.ReasonOr(err, protocol.ReasonInvalidArgument, "control")
 		return nil, &Error{Reason: r, Phase: protocol.PhaseCreated, Detail: d, Err: err}
 	}
+	owned = false
+	defer func() { _ = rt.ctl.conn.Close() }()
 	if rt.sink != nil {
 		rt.g.Go("progress", rt.sink.run)
 	}
 	var win *candidate.Action
 	var cause error
-	if pe := life.Safe("attach", func() { win, cause = rt.run() }); pe != nil {
+	if pe := life.Safe("punch", func() { win, cause = rt.run() }); pe != nil {
 		win, cause = nil, pe
 	}
 	return rt.finish(win, cause)
 }
 
-func argError(detail string, err error) *Error {
+func argError(detail protocol.Detail, err error) *Error {
 	return &Error{Reason: protocol.ReasonInvalidArgument, Phase: protocol.PhaseCreated, Detail: detail, Err: err}
 }
 
-// tlsState is the TLS check of ControlSecurityAuto.
-type tlsState interface {
-	ConnectionState() tls.ConnectionState
-}
-
-// completeTLS runs the handshake of a ControlSecurityAuto control connection
-// that has not completed it, within ctx and startWait, and checks that it
-// completed. It never closes control: a failed handshake leaves it unusable
-// but the caller's.
-func completeTLS(ctx context.Context, control net.Conn) *Error {
-	ts := control.(tlsState) // validateOptions checked it
-	if ts.ConnectionState().HandshakeComplete {
-		return nil
-	}
-	h, ok := control.(life.TLSConn)
-	if !ok {
-		return argError("insecure_control", nil)
-	}
-	if err := life.Handshake(ctx, h, startWait); err != nil {
-		if ctx.Err() != nil {
-			return &Error{Reason: protocol.ReasonCanceled, Phase: protocol.PhaseCreated, Detail: "tls_handshake", Err: context.Cause(ctx)}
-		}
-		return argError("tls_handshake", err)
-	}
-	if !ts.ConnectionState().HandshakeComplete {
-		return argError("insecure_control", nil)
-	}
-	return nil
-}
-
-// validateOptions checks the options and the control connection's security
-// before anything is read or written.
-func validateOptions(control net.Conn, o *Options) *Error {
-	switch o.ControlSecurity {
-	case protocol.ControlSecurityAuto:
-		if _, ok := control.(tlsState); !ok {
-			return argError("insecure_control", nil)
-		}
-	case protocol.ControlSecurityDeclared, protocol.ControlSecurityInsecureForTesting:
-	default:
-		return argError("control_security", nil)
-	}
+// validateOptions checks and snapshots every mutable input before doing I/O.
+func validateOptions(o *Options) *Error {
 	switch {
 	case protocol.CheckTransportMode(o.TransportMode) != nil:
 		return argError("transport_mode", nil)
 	case len(o.TransportData) > protocol.MaxTransportData:
 		return argError("transport_data", nil)
-	case o.Network != nil && life.IsNil(o.Network):
+	case o.Env.Net != nil && life.IsNil(o.Env.Net):
 		return argError("nil_network", nil)
-	case o.PortMapper != nil && life.IsNil(o.PortMapper):
+	case o.Sockets.PortMapper != nil && life.IsNil(o.Sockets.PortMapper):
 		return argError("nil_port_mapper", nil)
-	case o.Clock != nil && life.IsNil(o.Clock):
+	case o.Env.Clock != nil && life.IsNil(o.Env.Clock):
 		return argError("nil_clock", nil)
-	case o.LocalAddr.IsValid() && o.LocalAddr.IsMulticast():
-		return argError("local_addr", nil)
-	case o.MaxPaths < 0 || o.MaxPaths > protocol.MaxPaths:
-		return argError("max_paths", nil)
+	case o.ExpectRole != "" && !o.ExpectRole.IsPunch():
+		return argError("expect_role", nil)
+	case !o.Mode.Valid():
+		return argError("mode", nil)
 	}
-	if p := o.Policy; p != nil {
-		if len(p.LowTTLHops) > protocol.MaxLowTTLHops {
-			return argError("policy.low_ttl_hops", nil)
-		}
-		if b := p.Budget.Birthday; b != "" && !b.Valid() {
-			return argError("policy.budget.birthday", nil)
-		}
+	addrs, limits, err := socketconfig.Copy(o.Sockets.LocalAddrs, o.Sockets.MaxPaths, o.Sockets.Limits)
+	if err != nil {
+		return argError(protocol.Detail(err.Error()), err)
 	}
+	o.Sockets.LocalAddrs, o.Sockets.Limits = addrs, limits
+	o.TransportData = slices.Clone(o.TransportData)
 	return nil
 }
 
@@ -315,7 +197,6 @@ type runtime struct {
 	netw      Network
 	mapper    PortMapper
 	abl       ablation.Set
-	insecure  bool
 	// started is set when punch_start is read and read-only afterwards;
 	// fired and birthdayRan are orchestrator state.
 	started     bool
@@ -386,9 +267,9 @@ type runtime struct {
 
 func newRuntime(ctx context.Context, o Options) *runtime {
 	rt := &runtime{
-		callerCtx: ctx, opts: o, clk: o.Clock, netw: o.Network, mapper: o.PortMapper,
-		abl: ablation.From(ctx), insecure: o.ControlSecurity == protocol.ControlSecurityInsecureForTesting,
-		g: life.New(ctx), phases: newPhaseTracker(), followUps: make(chan struct{}, maxFollowUps),
+		callerCtx: ctx, opts: o, clk: o.Env.Clock, netw: o.Env.Net, mapper: o.Sockets.PortMapper,
+		abl: ablation.From(ctx),
+		g:   life.New(ctx), phases: newPhaseTracker(), followUps: make(chan struct{}, maxFollowUps),
 		localIPs: map[netip.Addr]struct{}{}, punch: newPunchState(),
 	}
 	rt.clk = timeshim.Or(rt.clk)
@@ -402,14 +283,11 @@ func newRuntime(ctx context.Context, o Options) *runtime {
 		rt.fams[i] = &famState{fam: f}
 	}
 	rt.ctl = newControl(rt)
-	if o.Logger != nil {
+	if o.Env.Logger != nil {
 		rt.phases.onMove = rt.logPhase
 	}
 	if o.OnProgress != nil {
 		rt.sink = newProgressSink(rt, o.OnProgress)
-	}
-	if rt.insecure {
-		rt.addWarn(protocol.WarnInsecureControlForTesting)
 	}
 	return rt
 }
@@ -475,11 +353,16 @@ func (rt *runtime) acceptStart(s startMsg) error {
 		}
 		return fail(r, d, s.err)
 	}
+	if rt.opts.ExpectRole != "" && m.Role != rt.opts.ExpectRole {
+		return fail(protocol.ReasonProtocolViolation, "role", msgframe.ErrRole)
+	}
 	m, _ = m.Normalize()
 	if err := rt.setupSession(m, s.at); err != nil {
 		return err
 	}
-	rt.readHosts()
+	if err := rt.readHosts(); err != nil {
+		return err
+	}
 	rt.ctl.accept(m.SessionID)
 	rt.logStart(rt.start)
 	deadline := rt.waits.total
@@ -496,7 +379,7 @@ func (rt *runtime) acceptStart(s startMsg) error {
 // timeouts and waits, merged policy, accepted features, pacer,
 // send gate, socket pool and the natprobe observers.
 func (rt *runtime) setupSession(m protocol.PunchStart, at time.Time) error {
-	if !rt.opts.ThirdPartySTUN {
+	if !rt.opts.Sockets.ThirdPartySTUN {
 		m.Probe.STUN = nil
 	}
 	rt.start, rt.role, rt.startAt, rt.started = m, m.Role, at, true
@@ -509,7 +392,7 @@ func (rt *runtime) setupSession(m protocol.PunchStart, at time.Time) error {
 	rt.codec = codec
 	rt.timeouts = m.Timeouts.Normalize()
 	rt.computeWaits()
-	rt.policy = protocol.Tighten(m.Policy, rt.opts.Policy)
+	rt.policy = protocol.Tighten(m.Policy, rt.opts.Sockets.Limits)
 	rt.features = protocol.AcceptFeatures(m.Control.Features, protocol.SupportedFeatures())
 	rt.pace = newPacer(m.Token, m.Wire.RouteID, codec.Role())
 	rt.initCounters()
@@ -532,7 +415,7 @@ func (rt *runtime) initCounters() {
 	if limit == 0 {
 		limit = int(protocol.DefaultBudget().MaxSockets)
 	}
-	pin := pinSpec{port: rt.opts.LocalPort, shared: rt.opts.SharedPorts, codec: rt.codec, acceptSTUNEnvelope: rt.opts.AcceptSTUNEnvelope}
+	pin := pinSpec{clock: rt.clk, port: rt.opts.Sockets.LocalPort, shared: rt.opts.SharedPorts, codec: rt.codec, acceptSTUNEnvelope: rt.opts.Sockets.AcceptSTUNEnvelope}
 	rt.socks = newSocketPool(poolDeps{g: rt.g, netw: rt.netw, pace: rt.pace, cnt: cnt,
 		panics: &rt.cnt.callbackPanics, sink: rt, pin: pin}, limit)
 }

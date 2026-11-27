@@ -25,7 +25,7 @@ import (
 // on different IPs is not.
 func TestRefreshEvents(t *testing.T) {
 	r := newRig(t)
-	s := r.session(SessionOptions{})
+	s := r.session(sessionOptions{})
 	epoch := s.epoch
 	ip := netip.MustParseAddr("198.51.100.20")
 	ev := func(role protocol.Role, round, phase uint8, port uint16, after time.Duration) nat.SandwichEvent {
@@ -80,7 +80,7 @@ func TestRefreshEvents(t *testing.T) {
 // a family without a probe holds it until the cap.
 func TestRefreshWaitBound(t *testing.T) {
 	r := newRig(t)
-	s := r.session(SessionOptions{})
+	s := r.session(sessionOptions{})
 	epoch := s.epoch
 	ip := netip.MustParseAddr("198.51.100.20")
 	ev := func(role protocol.Role, phase uint8, port uint16, after time.Duration) nat.SandwichEvent {
@@ -211,7 +211,7 @@ func TestRefreshRound1Go(t *testing.T) {
 		return st.ready[0] && st.ready[1]
 	})
 	p.s.mu.Lock()
-	if st.state != StateSummarized {
+	if st.state != stateSummarized {
 		p.s.mu.Unlock()
 		t.Fatalf("state %s: the go left before the refresh", st.state)
 	}
@@ -284,7 +284,7 @@ func TestReanchored(t *testing.T) {
 // the round they were asked for.
 func TestRefreshMapped(t *testing.T) {
 	f := protocol.FamilyUDP4
-	s := &Session{}
+	s := &session{}
 	cur := &s.st.rounds.cur
 	cur.n = 2
 	cur.plans[1].Sides = []protocol.FamilySide{{Family: f, Role: protocol.SideReplyOnly, Sockets: 1, Stages: []protocol.Stage{{Kind: protocol.StageReplyOnly}}}}
@@ -310,7 +310,7 @@ func TestRefreshKeepsPlannerSwitch(t *testing.T) {
 			Endpoints: []protocol.Endpoint{{Addr: pub, Source: protocol.EndpointServer, Verified: true}}}}}
 	}
 	r := newRig(t, withRegistry(natprobe.NewRegistry(natprobe.RegistryConfig{})))
-	p := r.pair(SessionOptions{})
+	p := r.pair(sessionOptions{})
 	var def engine.DefaultPlanner
 	views := [2]protocol.PeerView{view(pubI), view(pubR)}
 	policy := protocol.Policy{Budget: protocol.DefaultBudget()}
@@ -331,7 +331,7 @@ func TestRefreshKeepsPlannerSwitch(t *testing.T) {
 		t.Fatalf("planner %T, refresh planner %T", st.plan.planner, st.refresh.p)
 	}
 
-	st.plan.planner, st.state = panicPlanner{where: "round"}, StateSummarized
+	st.plan.planner, st.state = panicPlanner{where: "round"}, stateSummarized
 	p.s.reanchorRound1Locked(switched, true, r.clk.Now())
 	if !isDefault(st.plan.planner) {
 		t.Fatalf("planner %T after round 1 was planned again by the default one", st.plan.planner)

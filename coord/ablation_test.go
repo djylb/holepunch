@@ -15,13 +15,13 @@ import (
 	"github.com/djylb/holepunch/protocol"
 )
 
-func ablated(s ablation.Set) SessionOptions {
-	return SessionOptions{Parent: ablation.With(context.Background(), s)}
+func ablated(s ablation.Set) sessionOptions {
+	return sessionOptions{Parent: ablation.With(context.Background(), s)}
 }
 
 // readyGated is a session whose round 1 waits for both readies
 // (NoEagerGo), for the tests of that wait.
-func readyGated() SessionOptions { return ablated(ablation.Set{NoEagerGo: true}) }
+func readyGated() sessionOptions { return ablated(ablation.Set{NoEagerGo: true}) }
 
 // TestAblationSwitches: each ablation switch turns its mechanism off.
 func TestAblationSwitches(t *testing.T) {
@@ -41,7 +41,7 @@ func TestAblationSwitches(t *testing.T) {
 		p := r.pair(ablated(ablation.Set{NoAssistRelay: true}))
 		p.punching()
 		send(t, p.cl[0], peerSeen(p, 0, 1, pubR))
-		p.waitCounters(func(c Counters) bool { return c.AssistDropped == 1 })
+		p.waitCounters(func(c sessionCounters) bool { return c.AssistDropped == 1 })
 		p.s.Abort(protocol.ReasonCanceled, "")
 		if res := r.wait(p.s); res.Counters.AssistForwarded != 0 {
 			t.Fatalf("forwarded %d", res.Counters.AssistForwarded)
@@ -73,8 +73,8 @@ func TestAblationSwitches(t *testing.T) {
 		}
 	})
 	t.Run("NoMemory", func(t *testing.T) {
-		m, _ := newMem(t, StrategyMemoryConfig{})
-		r := newRig(t, func(c *Config) { c.Memory = m })
+		m, _ := newMem(t, strategyMemoryConfig{})
+		r := newRig(t, func(c *engineConfig) { c.Memory = m })
 		p := r.pair(ablated(ablation.Set{NoMemory: true}))
 		p.summaries()
 		p.s.Abort(protocol.ReasonCanceled, "")
@@ -89,7 +89,7 @@ func TestAblationSwitches(t *testing.T) {
 		send(t, p.cl[1], simclient.Failure(p.s.ID(), protocol.RoleResponder, protocol.ReasonProbeTimeout, protocol.PhaseProbing))
 		p.report(0)
 		testkit.WaitFor(t, "report", func() bool { return p.s.Snapshot().Reported[0] })
-		if p.s.Snapshot().State == StateClosed {
+		if p.s.Snapshot().State == stateClosed {
 			t.Fatal("ended early")
 		}
 		r.clk.Advance(5 * time.Second)
@@ -115,7 +115,7 @@ func TestAblationSwitches(t *testing.T) {
 	t.Run("NoEarlyAbort stop", func(t *testing.T) {
 		// A planner's stop after round 1 waits for the punching deadline
 		// as well, and no round follows it.
-		r := newRig(t, func(c *Config) { c.Planner = stopAfterFirst{} })
+		r := newRig(t, func(c *engineConfig) { c.Planner = stopAfterFirst{} })
 		p := r.pair(ablated(ablation.Set{NoEarlyAbort: true}))
 		p.punching()
 		for i := range 2 {
@@ -132,7 +132,7 @@ func TestAblationSwitches(t *testing.T) {
 				t.Fatalf("a round followed the stop: %T", m)
 			}
 		}
-		if p.s.Snapshot().State == StateClosed {
+		if p.s.Snapshot().State == stateClosed {
 			t.Fatal("ended early")
 		}
 		r.clk.Advance(time.Minute)
@@ -165,7 +165,7 @@ func TestAblationSwitches(t *testing.T) {
 				{ID: 0, Addr: mustAP("192.0.2.9:3000")}, {ID: 1, Addr: mustAP("192.0.2.9:3001")},
 				{ID: 8, Addr: mustAP("192.0.2.10:3000"), Group: 1, Alt: true}, {ID: 16, Addr: mustAP("[2001:db8::9]:3000"), Group: 2},
 			}}
-		r := newRig(t, func(c *Config) { c.DefaultProbe = spec })
+		r := newRig(t, func(c *engineConfig) { c.DefaultProbe = spec })
 		s := r.session(ablated(ablation.Set{SinglePortProbe: true}))
 		got := s.PunchStart(protocol.RoleInitiator).Probe
 		if len(got.Observers) != 2 || got.ExtraReply || got.SecondSocket || got.Siblings != 0 || got.STUN != nil {
@@ -176,14 +176,14 @@ func TestAblationSwitches(t *testing.T) {
 	})
 }
 
-// TestProbeSpecSources: the options' spec wins over Config.Probe, which wins
-// over Config.DefaultProbe; a failing Probe fails NewSession.
+// TestProbeSpecSources: the options' spec wins over engineConfig.Probe, which wins
+// over engineConfig.DefaultProbe; a failing Probe fails createSession.
 func TestProbeSpecSources(t *testing.T) {
 	def := protocol.ProbeSpec{Observers: []protocol.ObserverSpec{{ID: 0, Addr: mustAP("192.0.2.9:3000")}}}
 	calls := 0
-	r := newRig(t, func(c *Config) {
+	r := newRig(t, func(c *engineConfig) {
 		c.DefaultProbe = def
-		c.Probe = func(_ protocol.Role, opts *SessionOptions) (protocol.ProbeSpec, error) {
+		c.Probe = func(_ protocol.Role, opts *sessionOptions) (protocol.ProbeSpec, error) {
 			calls++
 			switch opts.Labels["probe"] {
 			case "fail":
@@ -195,21 +195,21 @@ func TestProbeSpecSources(t *testing.T) {
 		}
 	})
 	over := protocol.ProbeSpec{Siblings: 2}
-	s := r.session(SessionOptions{ResponderProbe: &over, InitiatorProbe: &over})
+	s := r.session(sessionOptions{ResponderProbe: &over, InitiatorProbe: &over})
 	if s.PunchStart(protocol.RoleResponder).Probe.Siblings != 2 || s.PunchStart(protocol.RoleInitiator).Probe.V != protocol.ProbeSpecVersion {
 		t.Fatal("options' spec ignored")
 	}
-	s2 := r.session(SessionOptions{})
+	s2 := r.session(sessionOptions{})
 	if s2.PunchStart(protocol.RoleInitiator).Probe.Siblings != 1 || calls != 2 {
-		t.Fatalf("Config.Probe not used (%d calls)", calls)
+		t.Fatalf("engineConfig.Probe not used (%d calls)", calls)
 	}
 	for _, mode := range []string{"fail", "panic"} {
-		if _, err := r.c.NewSession(SessionOptions{Labels: map[string]string{"probe": mode}}); err == nil {
-			t.Fatalf("%s: NewSession succeeded", mode)
+		if _, err := r.c.createSession(sessionOptions{Labels: map[string]string{"probe": mode}}); err == nil {
+			t.Fatalf("%s: createSession succeeded", mode)
 		}
 	}
 	bad := protocol.ProbeSpec{V: 9}
-	if _, err := r.c.NewSession(SessionOptions{InitiatorProbe: &bad}); err == nil {
+	if _, err := r.c.createSession(sessionOptions{InitiatorProbe: &bad}); err == nil {
 		t.Fatal("invalid probe spec accepted")
 	}
 }

@@ -135,13 +135,14 @@ func startForward(t *testing.T, w *testworld.World, hostH, dialH *nattest.Host, 
 	if hcfg.Dial == nil {
 		hcfg.Dial = r.targets.dial
 	}
+	hcfg.Endpoint = endpointConfig(hostH)
 	r.hostC = w.Client(hostH, nil)
 	go func() { r.hostDone <- quicforward.Serve(ctx, r.hostC, client.Registration{HostID: "office"}, hcfg) }()
 	testkit.WaitFor(t, "the host to register", func() bool { return len(w.Broker.Snapshot().Hosts) == 1 })
 	dialC := w.Client(dialH, nil)
 	go func() {
 		r.dialDone <- quicforward.Connect(ctx, dialC, quicforward.ConnectConfig{
-			Open: client.OpenRequest{HostID: "office", DialerID: "laptop"}, Listener: r.ln,
+			Endpoint: endpointConfig(dialH), Open: client.OpenRequest{HostID: "office", DialerID: "laptop"}, Listener: r.ln,
 		})
 	}()
 	t.Cleanup(func() {
@@ -246,7 +247,7 @@ func TestTransportReport(t *testing.T) {
 		t.Helper()
 		select {
 		case rep := <-reports:
-			if rep.State != state || rep.HostID != "office" || rep.Detail != quicforward.Mode {
+			if rep.State != state || rep.HostID != "office" || rep.Detail != "quic" {
 				t.Fatalf("report %+v, want %s", rep, state)
 			}
 		case <-time.After(5 * time.Second):

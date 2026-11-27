@@ -5,17 +5,21 @@ package e2e
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"runtime"
 	"slices"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/djylb/holepunch"
 	"github.com/djylb/holepunch/coord"
+	"github.com/djylb/holepunch/holepunchtest"
 	"github.com/djylb/holepunch/internal/ablation"
 	"github.com/djylb/holepunch/internal/controlwire"
 	"github.com/djylb/holepunch/internal/goroutines"
@@ -130,7 +134,7 @@ type scripted struct {
 
 func newScripted(nc net.Conn, role protocol.Role, pub, local netip.AddrPort) (*scripted, error) {
 	s := &scripted{role: role, pub: pub, local: local}
-	cw, err := controlwire.NewConn(nc, controlwire.ConnOptions{Side: controlwire.SideClient, Intercept: s.intercept})
+	cw, err := controlwire.NewConn(holepunch.StreamSignal(nc), controlwire.ConnOptions{Side: controlwire.SideClient, Intercept: s.intercept})
 	if err != nil {
 		return nil, err
 	}
@@ -180,7 +184,7 @@ func (s *scripted) send(ctx context.Context, m protocol.Message) error {
 
 // run plays one session; park holds the client in summarized (before
 // ready) until it is closed.
-func (s *scripted) run(ctx context.Context, peer netip.AddrPort, park <-chan struct{}) error {
+func (s *scripted) run(ctx context.Context, peer netip.AddrPort, summarized chan<- struct{}, park <-chan struct{}) error {
 	defer func() { _ = s.conn.Close() }()
 	f, err := s.next(ctx, wiretype.PunchStart)
 	if err != nil {
@@ -195,8 +199,12 @@ func (s *scripted) run(ctx context.Context, peer netip.AddrPort, park <-chan str
 		PublicIP: s.pub.Addr(), Observed: s.pub, Samples: 3}
 	rep := protocol.ProbeReport{
 		SessionID: start.SessionID, Role: s.role,
-		Control:   protocol.ControlSpec{Version: wiretype.Version, Features: protocol.AcceptFeatures(start.Control.Features, protocol.SupportedFeatures())},
-		Caps:      protocol.ClientCaps{Impl: "e2e-load", MaxSockets: 8, Families: []protocol.FamilyCaps{{Family: protocol.FamilyUDP4, LowTTL: true}}},
+		Control: protocol.ControlSpec{Version: wiretype.Version, Features: protocol.AcceptFeatures(start.Control.Features, protocol.SupportedFeatures())},
+		// An outstanding mapping makes the coordinator wait for both ready
+		// frames. This is the protocol state in which the idle window and
+		// the dispatch latency from the second ready can be measured.
+		Caps: protocol.ClientCaps{Impl: "e2e-load", MaxSockets: 8, PortMap: []protocol.PortMapMethod{protocol.PortMapPCP},
+			Families: []protocol.FamilyCaps{{Family: protocol.FamilyUDP4, LowTTL: true}}},
 		ElapsedMs: 5, Transport: protocol.Transport{Mode: "quic"},
 		Families: []protocol.FamilyReport{{Family: protocol.FamilyUDP4, Traits: tr, LocalAddrs: []netip.Addr{s.local.Addr()},
 			Sockets: []protocol.SocketReport{{ID: nat.SocketID(protocol.FamilyUDP4, nat.IndexPrimary), Kind: protocol.SocketPrimary, Local: s.local,
@@ -211,6 +219,11 @@ func (s *scripted) run(ctx context.Context, peer netip.AddrPort, park <-chan str
 	sum, err := msgframe.Unmarshal[protocol.ProbeSummary](f)
 	if err != nil {
 		return err
+	}
+	select {
+	case summarized <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 	select {
 	case <-park:
@@ -265,40 +278,75 @@ const (
 	ctlLoadGoroutinesPerSess  = 5
 	ctlLoadGoroutineSlack     = 16
 	ctlLoadDispatchP99        = 5 * time.Millisecond
-	ctlLoadNewSessionRate     = 500
+	ctlLoadPairStartRate      = 500
 	ctlLoadScriptedGoroutines = 3 // per scripted client: controlwire reader and writer, the script
 )
 
-// TestLoadControlPlane drives 1000 sessions of scripted clients through the
-// coordinator (NoObserver mode, so that no UDP is involved) over 2000 nattest
-// pipes, 100 new sessions a second: goroutines per session, resident memory,
-// dispatch latency of summary and go, NewSession throughput, zero wakeups
-// of idle sessions, and nothing left at the end.
+// loadPeer identifies each scripted role independently of its test address.
+func loadPeer(index int, sig holepunch.Signal) coord.Peer {
+	return coord.Peer{ID: strconv.AppendInt(nil, int64(index), 10), Signal: sig}
+}
+
+// pairStartRate times admission and delivery of punch_start to both peers.
+// In-memory signaling isolates the host from the delayed transport used below.
+func pairStartRate(ctx context.Context, h *coord.Host, n int) (float64, error) {
+	ctx, stop := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	var clients []holepunch.Signal
+	defer func() {
+		stop()
+		for _, sig := range clients {
+			_ = sig.Close()
+		}
+		wg.Wait()
+	}()
+	start := time.Now()
+	for i := range n {
+		a, x := holepunchtest.SignalPair()
+		b, y := holepunchtest.SignalPair()
+		clients = append(clients, a, b)
+		done := make(chan error, 1)
+		wg.Go(func() {
+			_, err := h.Pair(ctx, loadPeer(2*i, x), loadPeer(2*i+1, y), coord.PairOptions{})
+			done <- err
+		})
+		for _, sig := range []holepunch.Signal{a, b} {
+			msg, err := sig.Recv(ctx)
+			if err != nil {
+				select {
+				case err = <-done:
+				default:
+				}
+				return 0, fmt.Errorf("pair %d did not start: %w", i, err)
+			}
+			f, err := controlwire.ParseMessage(msg, nil)
+			if err != nil || f.Type != wiretype.PunchStart {
+				return 0, fmt.Errorf("pair %d: expected punch_start, got %v (%v)", i, f.Type, err)
+			}
+		}
+	}
+	return float64(n) / time.Since(start).Seconds(), nil
+}
+
+// TestLoadControlPlane drives scripted clients through Host.Pair in NoObserver
+// mode. It measures admission throughput, goroutines and heap per active pair,
+// dispatch latency and frame activity on idle links.
 func TestLoadControlPlane(t *testing.T) {
 	n := loadN(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
+	defer cancel()
 	net0 := nattest.NewNetwork(nattest.WithEventLog(0))
 	defer func() { _ = net0.Close() }()
-	co, err := coord.New(coord.Config{NoObserver: true, Timeouts: e2eTimeouts(),
+	h, err := coord.NewHost(ctx, coord.HostConfig{Policy: holepunchtest.AllowAll(), NoObserver: true, Timeouts: e2eTimeouts(),
 		TTL:    coord.TTLConfig{BindTimeout: 30 * time.Second, ReadyTimeout: 15 * time.Second},
 		Limits: coord.Limits{NewSessions: coord.Rate{PerSec: 1000, Burst: 1000}, MaxPending: 4096}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = co.Close() }()
-
-	// NewSession throughput.
-	t0 := time.Now()
-	var probe []*coord.Session
-	for range n {
-		s, err := co.NewSession(coord.SessionOptions{})
-		if err != nil {
-			t.Fatalf("NewSession: %v", err)
-		}
-		probe = append(probe, s)
-	}
-	rate := float64(n) / time.Since(t0).Seconds()
-	for _, s := range probe {
-		s.Abort(protocol.ReasonCanceled, "")
+	defer func() { _ = h.Close() }()
+	rate, err := pairStartRate(ctx, h, n)
+	if err != nil {
+		t.Fatal(err)
 	}
 
 	runtime.GC()
@@ -306,122 +354,110 @@ func TestLoadControlPlane(t *testing.T) {
 	smp := startSampler()
 	defer smp.end()
 	park := make(chan struct{})
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	defer cancel()
-	type sess struct {
-		s    *coord.Session
-		taps [2]*tap
-	}
-	sessions := make([]sess, n)
+	sessions := make([][2]*tap, n)
+	summarized := make(chan struct{}, 2*n)
 	var wg sync.WaitGroup
-	var failed atomic.Int64
+	defer func() { cancel(); wg.Wait() }()
+	var okPairs, failed atomic.Int64
 	var firstErr error
-	tick := time.NewTicker(time.Second / ctlLoadStartRate)
-	for i := range n {
-		<-tick.C
-		s, err := co.NewSession(coord.SessionOptions{})
-		if err != nil {
-			t.Fatalf("session %d: %v", i, err)
+	record := func(err error) {
+		if err != nil && failed.Add(1) == 1 {
+			firstErr = err
+			cancel()
 		}
-		sessions[i].s = s
-		for r := range 2 {
+	}
+	tick := time.NewTicker(time.Second / ctlLoadStartRate)
+	defer tick.Stop()
+	for i := range n {
+		select {
+		case <-tick.C:
+		case <-ctx.Done():
+			wg.Wait()
+			t.Fatalf("pair %d: %v", i, firstErr)
+		}
+		var peers [2]coord.Peer
+		for r := range peers {
 			a, b := net0.Pipe(nattest.PipeConfig{DelayAB: 10 * time.Millisecond, DelayBA: 10 * time.Millisecond})
 			tp := newTap(b)
 			tp.light = true
-			sessions[i].taps[r] = tp
-			if err := s.Attach(roles[r], tp, coord.AttachOptions{Security: protocol.ControlSecurityInsecureForTesting}); err != nil {
-				t.Fatalf("attach: %v", err)
-			}
+			sessions[i][r] = tp
+			peers[r] = loadPeer(2*i+r, holepunch.StreamSignal(tp))
 			pub, local := loadAddr(2*i + r)
 			peer, _ := loadAddr(2*i + 1 - r)
 			cl, err := newScripted(a, roles[r], pub, local)
 			if err != nil {
 				t.Fatal(err)
 			}
-			wg.Go(func() {
-				if err := cl.run(ctx, peer, park); err != nil && failed.Add(1) == 1 {
-					firstErr = err
-				}
-			})
+			wg.Go(func() { record(cl.run(ctx, peer, summarized, park)) })
 		}
-	}
-	tick.Stop()
-
-	// Park: every session in summarized; wait for the pings of the phase,
-	// then count frames over an idle second.
-	waitSummarized := time.Now().Add(30 * time.Second)
-	for time.Now().Before(waitSummarized) {
-		parked := 0
-		for _, s := range sessions {
-			if s.s.Snapshot().State == coord.StateSummarized {
-				parked++
+		wg.Go(func() {
+			_, err := h.Pair(ctx, peers[0], peers[1], coord.PairOptions{})
+			if err == nil {
+				okPairs.Add(1)
 			}
-		}
-		if parked == n {
-			break
-		}
-		time.Sleep(100 * time.Millisecond)
+			record(err)
+		})
 	}
-	time.Sleep(2 * time.Second)
+
+	// Wait for both summaries on every pair before observing an idle second.
+	for range 2 * n {
+		select {
+		case <-summarized:
+		case <-ctx.Done():
+			wg.Wait()
+			t.Fatalf("waiting for summaries: %v (%v)", ctx.Err(), firstErr)
+		}
+	}
+	time.Sleep(2 * time.Second) // allow the final scheduled pings to arrive
 	runtime.GC()
 	gPark, heapPark := runtime.NumGoroutine(), heapInuse()
-	var f0 int64
-	for _, s := range sessions {
-		f0 += s.taps[0].frames.Load() + s.taps[1].frames.Load()
+	frameCount := func() int64 {
+		var frames int64
+		for _, taps := range sessions {
+			frames += taps[0].frames.Load() + taps[1].frames.Load()
+		}
+		return frames
 	}
+	f0 := frameCount()
 	time.Sleep(time.Second)
-	var f1 int64
-	for _, s := range sessions {
-		f1 += s.taps[0].frames.Load() + s.taps[1].frames.Load()
-	}
+	f1 := frameCount()
 	close(park)
 	wg.Wait()
-	for i, s := range sessions {
-		select {
-		case <-s.s.Done():
-		case <-ctx.Done():
-			t.Fatalf("session %d did not end: %v", i, ctx.Err())
-		}
-	}
 	smp.end()
 	u1 := processUsage()
 
-	// Dispatch latency: the go of a round goes out with the second ready.
 	var lat []float64
-	for _, s := range sessions {
-		lastReady, goAt := readyToGo(s.taps)
+	for _, taps := range sessions {
+		lastReady, goAt := readyToGo(taps)
 		if !lastReady.IsZero() && !goAt.IsZero() {
 			lat = append(lat, ms(goAt.Sub(lastReady)))
 		}
 	}
 	q := quant(lat)
-	serverG := float64(gPark-g0-ctlLoadScriptedGoroutines*2*n) / float64(n)
+	// Each blocking Pair call accounts for one caller in addition to both scripts.
+	serverG := float64(gPark-g0-(1+ctlLoadScriptedGoroutines*2)*n) / float64(n)
 	perSession := float64(int64(heapPark)-int64(heap0)) / float64(n)
-	st := co.Stats()
-	t.Logf("control plane: %d sessions, NewSession %.0f/s, server goroutines %.2f/session (park), heap %.1f KiB/session (park, clients and pipes included), "+
+	t.Logf("control plane: %d pairs, admission %.0f/s, server goroutines %.2f/pair (park), heap %.1f KiB/pair (park, clients and pipes included), "+
 		"dispatch p50 %.2f ms p99 %.2f ms (n=%d), idle frames %d in 1 s, CPU %v, max RSS %.1f MiB, peak goroutines %d, peak heap %.1f MiB, ok %d, failed %d (%v)",
 		n, rate, serverG, perSession/1024, q.P50, pctl(lat, 0.99), q.N, f1-f0, u1.cpu-u0.cpu, u1.maxRSS/(1<<20),
-		smp.goroutines.Load(), float64(smp.heapInuse.Load())/(1<<20), st.ByOutcome[0], failed.Load(), firstErr)
-	if failed.Load() != 0 {
-		t.Errorf("%d scripted clients failed: %v", failed.Load(), firstErr)
+		smp.goroutines.Load(), float64(smp.heapInuse.Load())/(1<<20), okPairs.Load(), failed.Load(), firstErr)
+	if failed.Load() != 0 || okPairs.Load() != int64(n) || len(lat) != n {
+		t.Errorf("%d/%d pairs succeeded, %d dispatch samples, %d failures: %v", okPairs.Load(), n, len(lat), failed.Load(), firstErr)
 	}
 	if serverG > ctlLoadGoroutinesPerSess+float64(ctlLoadGoroutineSlack)/float64(n) {
-		t.Errorf("%.2f server goroutines per session, bound %d", serverG, ctlLoadGoroutinesPerSess)
+		t.Errorf("%.2f server goroutines per pair, bound %d", serverG, ctlLoadGoroutinesPerSess)
 	}
 	if p := pctl(lat, 0.99); p > ms(scaled(ctlLoadDispatchP99)) {
 		t.Errorf("go dispatch p99 %.2f ms, bound %v", p, scaled(ctlLoadDispatchP99))
 	}
-	if rate < ctlLoadNewSessionRate {
-		t.Errorf("NewSession %.0f/s, want ≥ %d/s", rate, ctlLoadNewSessionRate)
+	if rate < ctlLoadPairStartRate {
+		t.Errorf("admission %.0f pairs/s, want ≥ %d/s", rate, ctlLoadPairStartRate)
 	}
 	if f1 != f0 {
 		t.Errorf("%d frames on idle links within a second", f1-f0)
 	}
-	if co.Len() != 0 || st.ActiveByKey != 0 {
-		t.Errorf("coordinator holds %d sessions, %d keys", co.Len(), st.ActiveByKey)
-	}
-	if err := co.Close(); err != nil {
-		t.Errorf("coordinator close: %v", err)
+	if err := h.Close(); err != nil {
+		t.Errorf("host close: %v", err)
 	}
 	if err := net0.Close(); err != nil {
 		t.Errorf("network close: %v", err)
@@ -502,10 +538,7 @@ func TestLoadClients(t *testing.T) {
 		c := byName[m.cell]
 		for range n * m.share / 1000 {
 			sides := c.build(w)
-			r, err := newRun(w, sides, sessionSpec{lightTaps: true})
-			if err != nil {
-				t.Fatalf("session: %v", err)
-			}
+			r := newRun(w, sides, sessionSpec{lightTaps: true})
 			runs = append(runs, r)
 			kinds = append(kinds, m.cell)
 		}

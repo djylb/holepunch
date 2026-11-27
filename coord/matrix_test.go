@@ -2,11 +2,12 @@ package coord
 
 import (
 	"errors"
-	"io"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/djylb/holepunch"
 	"github.com/djylb/holepunch/coord/internal/simclient"
 	"github.com/djylb/holepunch/internal/faultconn"
 	"github.com/djylb/holepunch/internal/life"
@@ -15,53 +16,45 @@ import (
 )
 
 // attachFault attaches role over a pipe whose server end is a faultconn.
-func (r *rig) attachFault(s *Session, role protocol.Role) (*simclient.Client, *faultconn.Conn) {
+func (r *rig) attachFault(s *session, role protocol.Role) (*simclient.Client, *faultconn.Conn, net.Conn) {
 	r.t.Helper()
 	srv, cli := net.Pipe()
 	fc := faultconn.Wrap(srv)
-	if err := s.Attach(role, fc, AttachOptions{Security: protocol.ControlSecurityInsecureForTesting}); err != nil {
+	if err := s.bindSignal(role, holepunch.StreamSignal(fc)); err != nil {
 		r.t.Fatal(err)
 	}
-	// No pong: a Release of the client must not race its own writes.
-	c, err := simclient.New(cli, role, simclient.Options{Now: r.clk.Now, NoPong: true})
+	// The test may inject malformed bytes directly without racing a pong.
+	c, err := simclient.New(holepunch.StreamSignal(cli), role, simclient.Options{Clock: r.clk, NoPong: true})
 	if err != nil {
 		r.t.Fatal(err)
 	}
 	r.t.Cleanup(func() { _ = c.Close() })
-	return c, fc
-}
-
-// releaseIdle releases the client's link once the ping sent with
-// punch_start has been read: a Release in the middle of that frame fails.
-func releaseIdle(t *testing.T, c *simclient.Client) (net.Conn, error) {
-	t.Helper()
-	testkit.WaitFor(t, "ping #1 read", func() bool { return c.Pings() >= 1 })
-	return c.Release()
+	return c, fc, cli
 }
 
 // matrixPair builds a session in state st with the initiator on a faultconn.
-func (r *rig) matrixPair(st State) (*pair, *faultconn.Conn) {
+func (r *rig) matrixPair(st sessionStage) (*pair, *faultconn.Conn) {
 	r.t.Helper()
 	opts := readyGated()
 	opts.ClientKeys = [2]string{"vis", "prov"}
 	p := &pair{r: r, s: r.session(opts)}
 	var fc *faultconn.Conn
-	p.cl[0], fc = r.attachFault(p.s, protocol.RoleInitiator)
+	p.cl[0], fc, p.inject = r.attachFault(p.s, protocol.RoleInitiator)
 	p.starts[0] = expect[protocol.PunchStart](r.t, p.cl[0])
-	if st == StateBinding {
+	if st == stateBinding {
 		return p, fc
 	}
 	p.cl[1] = r.attach(p.s, protocol.RoleResponder)
 	p.starts[1] = expect[protocol.PunchStart](r.t, p.cl[1])
 	switch st {
-	case StateSummarized:
+	case stateSummarized:
 		p.summaries()
-	case StatePunching:
+	case statePunching:
 		p.punching()
-	case StateConfirming:
+	case stateConfirming:
 		p.punching()
 		p.confirm(1, 1)
-		p.state(StateConfirming)
+		p.state(stateConfirming)
 	}
 	return p, fc
 }
@@ -79,79 +72,71 @@ func TestServerFaultMatrix(t *testing.T) {
 	faults := []struct {
 		name  string
 		apply func(r *rig, p *pair, fc *faultconn.Conn)
-		want  map[State]cell
+		want  map[sessionStage]cell
 	}{
-		{"disconnect", func(_ *rig, p *pair, _ *faultconn.Conn) { _ = p.cl[0].Close() }, map[State]cell{
-			StateBinding:    {code: protocol.ReasonPeerOffline},
-			StateProbing:    {code: protocol.ReasonPeerOffline, abort: true},
-			StateSummarized: {code: protocol.ReasonPeerOffline, abort: true},
-			StatePunching:   {code: protocol.ReasonControlInterrupted, abort: true},
-			StateConfirming: {success: true},
+		{"disconnect", func(_ *rig, p *pair, _ *faultconn.Conn) { _ = p.cl[0].Close() }, map[sessionStage]cell{
+			stateBinding:    {code: protocol.ReasonPeerOffline},
+			stateProbing:    {code: protocol.ReasonPeerOffline, abort: true},
+			stateSummarized: {code: protocol.ReasonPeerOffline, abort: true},
+			statePunching:   {code: protocol.ReasonControlInterrupted, abort: true},
+			stateConfirming: {success: true},
 		}},
 		{"write error", func(r *rig, p *pair, fc *faultconn.Conn) {
 			fc.FailWrites(errors.New("broken"))
 			pingNow(r, p)
-		}, map[State]cell{
-			StateBinding:    {code: protocol.ReasonPeerOffline},
-			StateProbing:    {code: protocol.ReasonPeerOffline, abort: true},
-			StateSummarized: {code: protocol.ReasonPeerOffline, abort: true},
-			StatePunching:   {code: protocol.ReasonControlInterrupted, abort: true},
-			StateConfirming: {success: true},
+		}, map[sessionStage]cell{
+			stateBinding:    {code: protocol.ReasonPeerOffline},
+			stateProbing:    {code: protocol.ReasonPeerOffline, abort: true},
+			stateSummarized: {code: protocol.ReasonPeerOffline, abort: true},
+			statePunching:   {code: protocol.ReasonControlInterrupted, abort: true},
+			stateConfirming: {success: true},
 		}},
-		{"malformed", func(r *rig, p *pair, _ *faultconn.Conn) {
-			nc, err := releaseIdle(r.t, p.cl[0])
-			if err != nil {
-				r.t.Fatal(err)
-			}
-			go func() { _, _ = io.Copy(io.Discard, nc) }()
+		{"malformed", func(_ *rig, p *pair, _ *faultconn.Conn) {
+			nc := p.inject
 			_, _ = nc.Write([]byte{'h', 'p', 1, 2, 0, 0, 0, 2, '{'})
 			_ = nc.Close()
-		}, map[State]cell{
-			StateBinding:    {code: protocol.ReasonPeerOffline},
-			StateProbing:    {code: protocol.ReasonPeerOffline, abort: true},
-			StateSummarized: {code: protocol.ReasonPeerOffline, abort: true},
-			StatePunching:   {code: protocol.ReasonControlInterrupted, abort: true},
-			StateConfirming: {success: true},
+		}, map[sessionStage]cell{
+			stateBinding:    {code: protocol.ReasonPeerOffline},
+			stateProbing:    {code: protocol.ReasonPeerOffline, abort: true},
+			stateSummarized: {code: protocol.ReasonPeerOffline, abort: true},
+			statePunching:   {code: protocol.ReasonControlInterrupted, abort: true},
+			stateConfirming: {success: true},
 		}},
-		{"garbage", func(r *rig, p *pair, _ *faultconn.Conn) {
-			nc, err := releaseIdle(r.t, p.cl[0])
-			if err != nil {
-				r.t.Fatal(err)
-			}
-			go func() { _, _ = io.Copy(io.Discard, nc) }()
+		{"garbage", func(_ *rig, p *pair, _ *faultconn.Conn) {
+			nc := p.inject
 			_, _ = nc.Write([]byte("GET / HTTP/1.0\r\n\r\n"))
-		}, map[State]cell{
-			StateBinding:    {code: protocol.ReasonProtocolViolation},
-			StateProbing:    {code: protocol.ReasonProtocolViolation, abort: true},
-			StateSummarized: {code: protocol.ReasonProtocolViolation, abort: true},
-			StatePunching:   {code: protocol.ReasonProtocolViolation, abort: true},
-			StateConfirming: {success: true},
+		}, map[sessionStage]cell{
+			stateBinding:    {code: protocol.ReasonProtocolViolation},
+			stateProbing:    {code: protocol.ReasonProtocolViolation, abort: true},
+			stateSummarized: {code: protocol.ReasonProtocolViolation, abort: true},
+			statePunching:   {code: protocol.ReasonProtocolViolation, abort: true},
+			stateConfirming: {success: true},
 		}},
 		{"bad origin", func(r *rig, p *pair, _ *faultconn.Conn) {
 			send(r.t, p.cl[0], protocol.Progress{SessionID: "someone-else", Role: protocol.RoleInitiator, Stage: "x"})
-		}, map[State]cell{
-			StateBinding:    {code: protocol.ReasonProtocolViolation},
-			StateProbing:    {code: protocol.ReasonProtocolViolation, abort: true},
-			StateSummarized: {code: protocol.ReasonProtocolViolation, abort: true},
-			StatePunching:   {code: protocol.ReasonProtocolViolation, abort: true},
-			StateConfirming: {success: true},
+		}, map[sessionStage]cell{
+			stateBinding:    {code: protocol.ReasonProtocolViolation},
+			stateProbing:    {code: protocol.ReasonProtocolViolation, abort: true},
+			stateSummarized: {code: protocol.ReasonProtocolViolation, abort: true},
+			statePunching:   {code: protocol.ReasonProtocolViolation, abort: true},
+			stateConfirming: {success: true},
 		}},
-		{"close", func(r *rig, _ *pair, _ *faultconn.Conn) { _ = r.c.Close() }, map[State]cell{
-			StateBinding:    {code: protocol.ReasonServerShutdown},
-			StateProbing:    {code: protocol.ReasonServerShutdown, abort: true},
-			StateSummarized: {code: protocol.ReasonServerShutdown, abort: true},
-			StatePunching:   {code: protocol.ReasonServerShutdown},
-			StateConfirming: {success: true},
+		{"close", func(r *rig, _ *pair, _ *faultconn.Conn) { _ = r.c.Close() }, map[sessionStage]cell{
+			stateBinding:    {code: protocol.ReasonServerShutdown},
+			stateProbing:    {code: protocol.ReasonServerShutdown, abort: true},
+			stateSummarized: {code: protocol.ReasonServerShutdown, abort: true},
+			statePunching:   {code: protocol.ReasonServerShutdown},
+			stateConfirming: {success: true},
 		}},
-		{"abort", func(_ *rig, p *pair, _ *faultconn.Conn) { p.s.Abort(protocol.ReasonCanceled, "x") }, map[State]cell{
-			StateBinding:    {code: protocol.ReasonCanceled},
-			StateProbing:    {code: protocol.ReasonCanceled, abort: true},
-			StateSummarized: {code: protocol.ReasonCanceled, abort: true},
-			StatePunching:   {code: protocol.ReasonCanceled, abort: true},
-			StateConfirming: {code: protocol.ReasonCanceled},
+		{"abort", func(_ *rig, p *pair, _ *faultconn.Conn) { p.s.Abort(protocol.ReasonCanceled, "x") }, map[sessionStage]cell{
+			stateBinding:    {code: protocol.ReasonCanceled},
+			stateProbing:    {code: protocol.ReasonCanceled, abort: true},
+			stateSummarized: {code: protocol.ReasonCanceled, abort: true},
+			statePunching:   {code: protocol.ReasonCanceled, abort: true},
+			stateConfirming: {code: protocol.ReasonCanceled},
 		}},
 	}
-	states := []State{StateBinding, StateProbing, StateSummarized, StatePunching, StateConfirming}
+	states := []sessionStage{stateBinding, stateProbing, stateSummarized, statePunching, stateConfirming}
 	for _, f := range faults {
 		for _, st := range states {
 			want := f.want[st]
@@ -159,7 +144,7 @@ func TestServerFaultMatrix(t *testing.T) {
 				r := newRig(t)
 				p, fc := r.matrixPair(st)
 				f.apply(r, p, fc)
-				if st == StatePunching && want.code == protocol.ReasonControlInterrupted {
+				if st == statePunching && want.code == protocol.ReasonControlInterrupted {
 					testkit.WaitFor(t, "gone", func() bool {
 						p.s.mu.Lock()
 						defer p.s.mu.Unlock()
@@ -177,7 +162,7 @@ func TestServerFaultMatrix(t *testing.T) {
 					}
 				}
 				res := r.wait(p.s)
-				if want.success != (res.Outcome == OutcomeSucceeded) || !want.success && res.Reason != want.code {
+				if want.success != (res.Outcome == outcomeSucceeded) || !want.success && res.Reason != want.code {
 					t.Fatalf("result %+v, want %+v", res, want)
 				}
 				if r.c.Len() != 0 || r.c.Stats().ActiveByKey != 0 {
@@ -211,27 +196,47 @@ func pingNow(r *rig, p *pair) {
 		p.s.rearmLocked(now)
 	}
 	p.s.mu.Unlock()
+	p.s.flushTimer()
 	r.clk.Advance(0)
 }
 
 // TestStalledPeerBounded: a client that stops reading loses its link to the
 // write timeout; the other side is told.
 func TestStalledPeerBounded(t *testing.T) {
-	r := newRig(t, func(c *Config) { c.Limits.WriteTimeout = 200 * time.Millisecond })
-	p := r.noPongPair()
-	nc, err := releaseIdle(t, p.cl[0])
-	if err != nil {
+	r := newRig(t, func(c *engineConfig) { c.Limits.WriteTimeout = 200 * time.Millisecond })
+	s := r.session(sessionOptions{})
+	srv, cli := netPipe(t)
+	countWrites := faultconn.Wrap(srv)
+	if err := s.bindSignal(protocol.RoleInitiator, holepunch.StreamSignal(countWrites)); err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = nc.Close() }()
+	sig := holepunch.StreamSignal(cli)
+	for range 2 { // read start and ping, then stop reading
+		if _, err := sig.Recv(ctx(t)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p := &pair{r: r, s: s}
+	p.cl[1] = r.attach(s, protocol.RoleResponder, simclient.Options{NoPong: true})
+	expect[protocol.PunchStart](t, p.cl[1])
+	// Complete the healthy writer's initial start and ping before expiring
+	// only the stalled writer with this shared fake clock.
+	testkit.WaitFor(t, "responder ping written", func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		_, ok := sentAt(&s.st.links[1].markPing[1])
+		return ok
+	})
+	sent := countWrites.Writes()
 	pingNow(r, p)
-	start := time.Now()
+	testkit.WaitFor(t, "ping blocked in write", func() bool { return countWrites.Writes() > sent })
+	r.clk.Advance(200 * time.Millisecond)
 	if a := expectAbort(t, p.cl[1]); a.By != protocol.RoleInitiator || a.Reason != protocol.ReasonPeerOffline {
 		t.Fatalf("abort %+v", a)
 	}
 	res := r.wait(p.s)
-	if res.Detail != detailWriteTimeout || time.Since(start) > time.Second {
-		t.Fatalf("result %+v after %v", res, time.Since(start))
+	if res.Detail != detailWriteTimeout {
+		t.Fatalf("result %+v", res)
 	}
 }
 
@@ -239,8 +244,8 @@ func TestStalledPeerBounded(t *testing.T) {
 // stalled.
 func TestStalledQueue(t *testing.T) {
 	r := newRig(t)
-	s := r.session(SessionOptions{})
-	c, fc := r.attachFault(s, protocol.RoleInitiator)
+	s := r.session(sessionOptions{})
+	c, fc, _ := r.attachFault(s, protocol.RoleInitiator)
 	expect[protocol.PunchStart](t, c)
 	fc.BlockWrites()
 	for range 20 {
@@ -266,7 +271,7 @@ func TestStalledQueue(t *testing.T) {
 // update, so the round's deadline ends the session on time.
 func TestStalledRearmsFromNow(t *testing.T) {
 	r := newRig(t)
-	p := r.pair(SessionOptions{})
+	p := r.pair(sessionOptions{})
 	p.punching()
 	p.s.mu.Lock()
 	left := p.s.st.rounds.cur.deadline - p.s.since(r.clk.Now())
@@ -295,7 +300,7 @@ func (panickyError) As(_ any) bool   { panic("as") }
 // mutex and in a recover boundary; the panics are counted.
 func TestPanickyConnError(t *testing.T) {
 	r := newRig(t)
-	p, fc := r.matrixPair(StateProbing)
+	p, fc := r.matrixPair(stateProbing)
 	fc.FailWrites(panickyError{})
 	pingNow(r, p)
 	if a := expectAbort(t, p.cl[1]); a.By != protocol.RoleInitiator || a.Reason != protocol.ReasonPeerOffline {
@@ -313,11 +318,11 @@ func TestPanickyConnError(t *testing.T) {
 // TestCallbackPanics: panicking Observer and OnResult callbacks are counted
 // and change nothing else.
 func TestCallbackPanics(t *testing.T) {
-	r := newRig(t, func(c *Config) {
-		c.Observer = func(Event) { panic("observer") }
-		c.OnResult = func(Result) { panic("on result") }
+	r := newRig(t, func(c *engineConfig) {
+		c.Observer = func(event) { panic("observer") }
+		c.OnResult = func(sessionResult) { panic("on result") }
 	})
-	p := r.pair(SessionOptions{})
+	p := r.pair(sessionOptions{})
 	p.s.Abort(protocol.ReasonCanceled, "")
 	res := r.wait(p.s)
 	if res.Reason != protocol.ReasonCanceled {
@@ -330,8 +335,8 @@ func TestCallbackPanics(t *testing.T) {
 func TestObserverReentrant(t *testing.T) {
 	var r *rig
 	seen := make(chan struct{}, 1)
-	r = newRig(t, func(c *Config) {
-		c.Observer = func(ev Event) {
+	r = newRig(t, func(c *engineConfig) {
+		c.Observer = func(ev event) {
 			if s, ok := r.c.Lookup(ev.SessionID); ok {
 				s.Snapshot()
 			}
@@ -342,7 +347,7 @@ func TestObserverReentrant(t *testing.T) {
 			}
 		}
 	})
-	p := r.pair(SessionOptions{})
+	p := r.pair(sessionOptions{})
 	<-seen
 	p.s.Abort(protocol.ReasonCanceled, "")
 	r.wait(p.s)
@@ -352,12 +357,12 @@ func TestObserverReentrant(t *testing.T) {
 // never blocks the sessions.
 func TestObserverQueueBounded(t *testing.T) {
 	block := make(chan struct{})
-	r := newRig(t, func(c *Config) {
+	r := newRig(t, func(c *engineConfig) {
 		c.Limits.ObserverQueue = 1
-		c.Observer = func(Event) { <-block }
+		c.Observer = func(event) { <-block }
 	})
 	for range 5 {
-		s := r.session(SessionOptions{})
+		s := r.session(sessionOptions{})
 		s.Abort(protocol.ReasonCanceled, "")
 		r.wait(s)
 	}
@@ -367,32 +372,51 @@ func TestObserverQueueBounded(t *testing.T) {
 	}
 }
 
-// TestCloseTimeout: a session stuck in user code makes Close give up after
-// 3 s with ErrShutdownTimeout and count it. A panic in the same shutdown
-// hides neither failure: Close returns both, the panic first.
-func TestCloseTimeout(t *testing.T) {
-	if testing.Short() {
-		t.Skip("3 s")
-	}
+// Close must keep ownership until an in-flight callback returns, even
+// after cancellation and a recoverable error in another shutdown step.
+func TestCloseJoinsPlanner(t *testing.T) {
 	bp := &blockPlanner{release: make(chan struct{}), entered: make(chan struct{})}
-	r := newRig(t, func(c *Config) { c.Planner = bp })
-	p := r.pair(SessionOptions{})
+	release := sync.OnceFunc(func() { close(bp.release) })
+	defer release()
+	r := newRig(t, func(c *engineConfig) { c.Planner = bp })
+	p := r.pair(sessionOptions{})
 	p.report(0)
 	p.report(1)
-	<-bp.entered
+	select {
+	case <-bp.entered:
+	case <-ctx(t).Done():
+		t.Fatal("planner did not start")
+	}
 	panicAfterCancel(r.c)
-	err := r.c.Close()
-	var pe *life.PanicError
-	if !errors.Is(err, ErrShutdownTimeout) || !errors.As(err, &pe) || pe.Where() != fiClose {
+	done := make(chan error, 1)
+	go func() { done <- r.c.Close() }()
+	select {
+	case <-r.c.sessCtx.Done():
+	case <-ctx(t).Done():
+		t.Fatal("shutdown did not start")
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("Close returned with planner active: %v", err)
+	default:
+	}
+	release()
+	var err error
+	select {
+	case err = <-done:
+	case <-ctx(t).Done():
+		t.Fatal("Close did not join released planner")
+	}
+	pe, ok := errors.AsType[*life.PanicError](err)
+	if !ok || pe.Where() != fiClose {
 		t.Fatalf("close: %v", err)
 	}
-	if st := r.c.Stats(); st.Stuck != 1 || st.Panics != 1 {
-		t.Fatalf("stuck %d, panics %d", st.Stuck, st.Panics)
+	if st := r.c.Stats(); st.SessionsActive != 0 || st.Panics != 1 {
+		t.Fatalf("active sessions %d, panics %d", st.SessionsActive, st.Panics)
 	}
 	if again := r.c.Close(); !errors.Is(again, err) {
 		t.Fatalf("second close: %v, want %v", again, err)
 	}
-	close(bp.release)
 	r.wait(p.s)
 }
 
@@ -400,7 +424,7 @@ func TestCloseTimeout(t *testing.T) {
 // strategy memory and the Registry.
 func TestHousekeeping(t *testing.T) {
 	r := newRig(t)
-	s := r.session(SessionOptions{ClientKeys: [2]string{"a", ""}})
+	s := r.session(sessionOptions{ClientKeys: [2]string{"a", ""}})
 	s.Abort(protocol.ReasonCanceled, "")
 	r.wait(s)
 	for range 15 {

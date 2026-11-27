@@ -10,6 +10,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/djylb/holepunch/nattest"
 	"github.com/djylb/holepunch/portmapper"
@@ -28,7 +29,7 @@ func TestInterfaceListUnavailable(t *testing.T) {
 			w := newWorld(t)
 			ps := &pairScript{w: w, timeouts: testTimeouts()}
 			pr := runPair(t, w, [2]*nattest.NATConfig{prc(), prc()}, ps, func(_ int, o *Options) {
-				o.Network = noInterfacesNetwork{Network: o.Network, panics: panics}
+				o.Env.Net = noInterfacesNetwork{Network: o.Env.Net, panics: panics}
 			})
 			defer pr.closeAll()
 			wantSuccess(t, pr)
@@ -66,8 +67,10 @@ func TestLocalInterfaceUnavailable(t *testing.T) {
 		{"listed", h, "eth0", 1},
 	} {
 		rt := newTestRuntime(t, fakeClock(t), c.netw)
-		rt.opts.LocalInterface = c.iface
-		rt.readHosts()
+		rt.opts.Sockets.LocalInterface = c.iface
+		if err := rt.readHosts(); err != nil {
+			t.Fatal(err)
+		}
 		if len(rt.ifacePrefer) != c.want || slices.Contains(rt.warnings(), protocol.WarnInterfaceListUnavailable) == (c.want > 0) {
 			t.Fatalf("%s: preference %v, warn %v", c.name, rt.ifacePrefer, rt.warnings())
 		}
@@ -98,14 +101,14 @@ func TestPortMapperWithoutGateway(t *testing.T) {
 	var maps [2]*mapErrors
 	pr := runPair(t, w, [2]*nattest.NATConfig{prc(), prc()}, ps, func(i int, o *Options) {
 		m := portmapper.New(portmapper.Config{
-			Network: o.Network,
+			Network: o.Env.Net,
 			Gateway: func(context.Context, netip.Addr) (netip.Addr, error) {
 				return netip.Addr{}, &fs.PathError{Op: "open", Path: "/proc/net/route", Err: fs.ErrPermission}
 			},
 		})
 		t.Cleanup(func() { _ = m.Close() })
 		maps[i] = &mapErrors{m: m}
-		o.PortMapper = maps[i]
+		o.Sockets.PortMapper = maps[i]
 	})
 	defer pr.closeAll()
 	wantSuccess(t, pr)
@@ -155,8 +158,8 @@ func TestSocketsPerFamily(t *testing.T) {
 	ps := &pairScript{w: w, timeouts: testTimeouts()}
 	var nets [2]*familyLog
 	pr := runPair(t, w, [2]*nattest.NATConfig{prc(), prc()}, ps, func(i int, o *Options) {
-		nets[i] = &familyLog{Network: o.Network}
-		o.Network = nets[i]
+		nets[i] = &familyLog{Network: o.Env.Net}
+		o.Env.Net = nets[i]
 	})
 	defer pr.closeAll()
 	wantSuccess(t, pr)
@@ -212,7 +215,7 @@ func TestUncomparableConnsHandedOpen(t *testing.T) {
 	w := newWorld(t)
 	ps := &pairScript{w: w, timeouts: testTimeouts()}
 	pr := runPair(t, w, [2]*nattest.NATConfig{prc(), prc()}, ps, func(_ int, o *Options) {
-		o.Network = uncomparableNetwork{o.Network}
+		o.Env.Net = uncomparableNetwork{o.Env.Net}
 	})
 	defer pr.closeAll()
 	for i, r := range pr.res {
@@ -223,5 +226,55 @@ func TestUncomparableConnsHandedOpen(t *testing.T) {
 		if _, err := r.sess.PacketConn().WriteTo([]byte("x"), to); errors.Is(err, net.ErrClosed) {
 			t.Fatalf("client %d: handed over a closed socket", i)
 		}
+	}
+}
+
+// An explicit address only overrides its own family. Input storage remains
+// the caller's after validation, even when a mapped IPv4 address is unwrapped.
+func TestSocketAddressPreferences(t *testing.T) {
+	n := nattest.NewNetwork()
+	defer func() { _ = n.Close() }()
+	h := n.PublicHost(netip.IPv4Unspecified(), netip.IPv6Unspecified())
+	v4, v6 := h.Addrs()[0], h.Addrs()[1]
+	mapped := netip.AddrFrom16(v4.As16())
+	for _, tc := range []struct {
+		name   string
+		addrs  []netip.Addr
+		v4, v6 netip.Addr
+	}{
+		{"both", []netip.Addr{mapped, v6}, v4, v6},
+		{"reverse", []netip.Addr{v6, mapped}, v4, v6},
+		{"one family", []netip.Addr{mapped}, v4, netip.Addr{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o := Options{Env: Env{Net: h}, Sockets: SocketOptions{LocalAddrs: tc.addrs}}
+			if err := validateOptions(&o); err != nil {
+				t.Fatal(err)
+			}
+			tc.addrs[0] = netip.Addr{}
+			rt := testRuntimeWithOptions(t, o)
+			if err := rt.readHosts(); err != nil {
+				t.Fatal(err)
+			}
+			if got := rt.preferredAddr(protocol.FamilyUDP4); got != tc.v4 {
+				t.Errorf("udp4: got %v, want %v", got, tc.v4)
+			}
+			if got := rt.preferredAddr(protocol.FamilyUDP6); got != tc.v6 {
+				t.Errorf("udp6: got %v, want %v", got, tc.v6)
+			}
+		})
+	}
+}
+
+func TestExplicitAddressOnWrongInterface(t *testing.T) {
+	t.Parallel()
+	so := newSolo(t, newWorld(t), func(o *Options) {
+		o.Sockets.LocalInterface = "eth0"
+		o.Sockets.LocalAddrs = []netip.Addr{netip.MustParseAddr("192.0.2.231")}
+	})
+	so.open().send(so.w.startFor(so.s, so.role, testTimeouts(), nil))
+	so.wantFailure(so.result(5*time.Second), protocol.ReasonInvalidArgument)
+	if so.track.Stats().Total.Opened != 0 {
+		t.Fatal("socket opened with incompatible address and interface")
 	}
 }

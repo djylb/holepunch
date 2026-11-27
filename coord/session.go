@@ -17,8 +17,9 @@ import (
 	"github.com/djylb/timeshim"
 )
 
-// SessionOptions configures one session.
-type SessionOptions struct {
+// sessionOptions configures one session.
+type sessionOptions struct {
+	admission *quota // provisional policy slot, transferred to the session on successful admission
 	// PreferredFamily hints which family last carried authenticated traffic
 	// for this peer. The default planner gives it priority only after both
 	// current public primary endpoints have been verified. Empty uses
@@ -31,11 +32,11 @@ type SessionOptions struct {
 	// payload range. A given Wire needs a route, payload_min in [48, 160],
 	// payload_max − payload_min in [64, 256] and payload_max <= 1024.
 	Wire protocol.WireSpec
-	// Timeouts replaces Config.Timeouts.
+	// Timeouts replaces engineConfig.Timeouts.
 	Timeouts *protocol.Timeouts
-	// InitiatorProbe and ResponderProbe replace Config.Probe for one role.
+	// InitiatorProbe and ResponderProbe replace engineConfig.Probe for one role.
 	InitiatorProbe, ResponderProbe *protocol.ProbeSpec
-	// Policy replaces Config.Policy; its budget is clamped to the operator
+	// Policy replaces engineConfig.Policy; its budget is clamped to the operator
 	// ceiling.
 	Policy *protocol.Policy
 	// ClientKeys are the [initiator, responder] keys of the per-key limits
@@ -44,7 +45,7 @@ type SessionOptions struct {
 	// not limited. A key is the unit those limits protect from each other:
 	// one per device or process keeps several devices that share an account
 	// from crowding each other out, and a caller that wants a total per
-	// account as well counts it itself before NewSession.
+	// account as well counts it itself before session creation.
 	ClientKeys [2]string
 	// Parent, when set, aborts the session with canceled when it is done.
 	Parent context.Context
@@ -59,55 +60,38 @@ type SessionOptions struct {
 	Mode protocol.SessionMode
 }
 
-// AttachOptions configures one Attach.
-type AttachOptions struct {
-	// Probe, when set, replaces this role's ProbeSpec — the one
-	// SessionOptions or Config.Probe gave NewSession — in the punch_start
-	// written on this stream: the observers' addresses the client is known
-	// to reach only now, such as the server address it reports when it
-	// joins (natprobe.Server.ProbeSpecAt builds one). Session.PunchStart
-	// reports it once Attach has returned.
-	Probe *protocol.ProbeSpec
-	// Security vouches for the control stream: the default,
-	// protocol.ControlSecurityAuto, accepts a TLS connection and completes
-	// its handshake if it has not run yet; Declared trusts the caller's
-	// outer encryption; InsecureForTesting accepts anything and warns
-	// insecure_control_for_testing.
-	Security protocol.ControlSecurity
-}
-
 // State is a session's state. States only move
 // forward; whether a closed session succeeded is in its Result.
-type State string
+type sessionStage string
 
 // States.
 const (
-	StateCreated    State = "created"    // no link yet
-	StateBinding    State = "binding"    // one link attached
-	StateProbing    State = "probing"    // both attached, waiting for both reports
-	StateSummarized State = "summarized" // summaries written, waiting for both readies
-	StatePunching   State = "punching"   // round k under way
-	StateConfirming State = "confirming" // at least one confirmation
-	StateClosed     State = "closed"
+	stateCreated    sessionStage = "created"    // no link yet
+	stateBinding    sessionStage = "binding"    // one link attached
+	stateProbing    sessionStage = "probing"    // both attached, waiting for both reports
+	stateSummarized sessionStage = "summarized" // summaries written, waiting for both readies
+	statePunching   sessionStage = "punching"   // round k under way
+	stateConfirming sessionStage = "confirming" // at least one confirmation
+	stateClosed     sessionStage = "closed"
 )
 
 // Snapshot is a small copy of a session's state.
-type Snapshot struct {
+type snapshot struct {
 	ID                   string
-	State                State
+	State                sessionStage
 	Round                int
 	Attached, Reported   [2]bool // index 0 initiator, 1 responder
 	Ready, Confirmed     [2]bool
-	LastStage            [2]string
+	LastStage            [2]protocol.EventName
 	RTT                  [2]time.Duration
 	Variant              string
 	CreatedAt, UpdatedAt time.Time
 }
 
-// Session is one punch between two clients. Its methods are safe for
+// session is one punch between two clients. Its methods are safe for
 // concurrent use.
-type Session struct {
-	c               *Coordinator
+type session struct {
+	c               *coordinator
 	id              string
 	epoch           time.Time // creation: the origin of session time
 	labels          map[string]string
@@ -120,8 +104,8 @@ type Session struct {
 	ttl             ttl
 	budget          protocol.Budget // the session budget of each side
 	preferredFamily protocol.Family
-	offer           protocol.SessionMode // SessionOptions.Mode, in punch_start
-	handle          nat.ProbeHandle      // nil without natprobe (Config.NoObserver)
+	offer           protocol.SessionMode // sessionOptions.Mode, in punch_start
+	handle          nat.ProbeHandle      // nil without natprobe (engineConfig.NoObserver)
 	// regAt is the natprobe registration on session time (ProbeHandle.Registered,
 	// registeredAt): the origin of the planner's FireAt axis, the one
 	// Traits.PortAnchorMs is on. Relay-only sessions have no registration and
@@ -129,17 +113,18 @@ type Session struct {
 	regAt time.Duration
 	// unobserved are the families no natprobe observer of the probe specs
 	// covers: the server cannot verify them. Sessions without natprobe leave
-	// it empty; every family of theirs is unverified. Guarded by mu: an
-	// Attach with its own ProbeSpec recomputes it.
-	unobserved []protocol.Family
-	group      *life.Group
-	timer      timeshim.Timer
-	wake       chan struct{} // capacity 1: work for the session goroutine
-	quit       chan struct{} // closed when the session ends
-	done       chan struct{}
-	ablate     ablation.Set
-	refs       atomic.Int32 // finish's share, the session goroutine, Attach and timer calls in flight
-	result     atomic.Pointer[Result]
+	// it empty; all their families are unverified.
+	unobserved                []protocol.Family
+	group                     *life.Group
+	timer                     timeshim.Timer
+	timerAt                   time.Duration // session time, protected by mu
+	timerDirty, timerApplying bool
+	wake                      chan struct{} // capacity 1: work for the session goroutine
+	quit                      chan struct{} // closed when the session ends
+	done                      chan struct{}
+	ablate                    ablation.Set
+	refs                      atomic.Int32 // finish's share, the session goroutine, binding and timer calls in flight
+	result                    atomic.Pointer[sessionResult]
 
 	stopParent func() bool
 	stopWatch  func() bool
@@ -151,17 +136,16 @@ type Session struct {
 // sessionState is everything the session mutex guards: the session's
 // lifecycle here, each concern in its own part.
 type sessionState struct {
-	state     State
-	links     [2]*link
-	attaching [2]bool
-	loop      bool // the session goroutine was started
-	work      work // requests for the session goroutine
-	updated   time.Duration
-	deadline  time.Duration // the stage deadline, session time
-	expireAt  time.Duration // the defensive lifetime cap
-	deferred  *terminal     // NoEarlyAbort: an end waiting for the stage deadline
-	rng       *rand.Rand    // round seeds and plan ids
-	quota     quota
+	state    sessionStage
+	links    [2]*link
+	loop     bool // the session goroutine was started
+	work     work // requests for the session goroutine
+	updated  time.Duration
+	deadline time.Duration // the stage deadline, session time
+	expireAt time.Duration // the defensive lifetime cap
+	deferred *terminal     // NoEarlyAbort: an end waiting for the stage deadline
+	rng      *rand.Rand    // round seeds and plan ids
+	quota    quota
 
 	reports    [2]*protocol.ProbeReport // the final reports
 	early      [2]*protocol.ProbeReport // the early reports of warm sides (ProbeSpec.Warm)
@@ -174,10 +158,10 @@ type sessionState struct {
 	offset    [2]time.Duration
 	offsetRTT [2]time.Duration // the sample behind offset (smallest wins)
 	warn      []protocol.Warning
-	ctr       Counters
-	timeline  [timelineCap]StageMark
+	ctr       sessionCounters
+	timeline  [timelineCap]stageMark
 	tlN       int
-	lastStage [2]string
+	lastStage [2]protocol.EventName
 
 	plan    planState
 	adm     admission
@@ -198,10 +182,10 @@ type planState struct {
 	views    [2]protocol.PeerView // merged views as sent (wire)
 	rawViews [2]protocol.PeerView // merged without the traits memory: this session's own evidence
 	pviews   [2]protocol.PeerView // the planner's views: the wire views and the endpoints admitted since
-	memory   StrategyMemory       // nil once disabled for the session
+	memory   strategyMemory       // nil once disabled for the session
 	planning bool                 // the planner runs outside the lock
 	planned  bool
-	memKey   StrategyKey
+	memKey   strategyKey
 	hasKey   bool
 	memHit   bool
 	promoted bool
@@ -216,7 +200,7 @@ type planState struct {
 	transport string
 	// warm is how each side started; a WarmHit side's final report is
 	// still to refine the plan when it comes (refine).
-	warm       [2]WarmStart
+	warm       [2]warmStart
 	lateFamily [2]protocol.FamilyView // verified public views, indexed by role
 	familyFrom [2]int
 }
@@ -251,7 +235,7 @@ type roundsState struct {
 	rescueUsed    bool
 	nonRescue     int
 	prev          []plan.RoundOutcome
-	records       []RoundRecord
+	records       []roundRecord
 	ev            plan.Evidence
 	lastGranted   protocol.BudgetClass
 	recentPorts   [protocol.MaxRound + 1][2]int        // distinct ports granted per round and side (10 s window)
@@ -266,7 +250,7 @@ type roundsState struct {
 
 // confirmState is the confirmations and what they reported.
 type confirmState struct {
-	finals    [2]*ClientFinal
+	finals    [2]*clientFinal
 	paths     [2]*protocol.PathInfo
 	confirmAt [2]time.Duration
 	winFam    protocol.Family
@@ -321,14 +305,10 @@ type work struct {
 const timelineCap = 32
 
 // ID returns the session id.
-func (s *Session) ID() string { return s.id }
+func (s *session) ID() string { return s.id }
 
-// PunchStart returns a copy of the punch_start pre-generated for role, for
-// announcing the session out of band (a caller may signal the responder with
-// it); the same message is written on the stream at Attach, with the
-// AttachOptions.Probe given there. It returns the zero value for an invalid
-// role.
-func (s *Session) PunchStart(role protocol.Role) protocol.PunchStart {
+// PunchStart snapshots the initial message for a role.
+func (s *session) PunchStart(role protocol.Role) protocol.PunchStart {
 	i, ok := roleIndex(role)
 	if !ok {
 		return protocol.PunchStart{}
@@ -340,41 +320,41 @@ func (s *Session) PunchStart(role protocol.Role) protocol.PunchStart {
 
 // Context is canceled when the session ends; its cause is ErrSessionDone
 // after a success, the recovered panic after a panic in a session goroutine,
-// and a *ReasonError with the end's reason and detail otherwise (server_shutdown
-// after Coordinator.Close). Callers can tie their own resources to it.
-func (s *Session) Context() context.Context { return s.group.Context() }
+// and a *holepunch.Error with the end's reason and detail otherwise (server_shutdown
+// after coordinator.Close). Callers can tie their own resources to it.
+func (s *session) Context() context.Context { return s.group.Context() }
 
 // Done is closed once the session has ended, every resource is released and
 // every goroutine of the session has returned.
-func (s *Session) Done() <-chan struct{} { return s.done }
+func (s *session) Done() <-chan struct{} { return s.done }
 
 // Result returns the session's Result once Done is closed.
-func (s *Session) Result() (Result, bool) {
+func (s *session) Result() (sessionResult, bool) {
 	select {
 	case <-s.done:
 		return s.result.Load().clone(), true
 	default:
-		return Result{}, false
+		return sessionResult{}, false
 	}
 }
 
 // Wait blocks until the session has ended — Done is closed — and returns
 // its Result, or returns ctx's cause first if ctx ends.
-func (s *Session) Wait(ctx context.Context) (Result, error) {
+func (s *session) Wait(ctx context.Context) (sessionResult, error) {
 	select {
 	case <-s.done:
 		return s.result.Load().clone(), nil
 	case <-ctx.Done():
-		return Result{}, context.Cause(ctx)
+		return sessionResult{}, context.Cause(ctx)
 	}
 }
 
 // Snapshot returns a copy of the session's state.
-func (s *Session) Snapshot() Snapshot {
+func (s *session) Snapshot() snapshot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	st := &s.st
-	snap := Snapshot{
+	snap := snapshot{
 		ID:        s.id,
 		State:     st.state,
 		Round:     st.rounds.round,
@@ -398,7 +378,7 @@ func (s *Session) Snapshot() Snapshot {
 // punch_abort{by: server, code: reason}, within one shared 500 ms deadline, and the
 // links are closed. It is idempotent and returns when the session's own
 // cleanup is done.
-func (s *Session) Abort(reason protocol.Reason, detail string) {
+func (s *session) Abort(reason protocol.Reason, detail protocol.Detail) {
 	if !reason.Known() {
 		reason = protocol.ReasonCanceled
 	}
@@ -407,7 +387,7 @@ func (s *Session) Abort(reason protocol.Reason, detail string) {
 
 // acquire takes a reference for work that must finish before Done closes;
 // it fails once the session has released its last reference.
-func (s *Session) acquire() bool {
+func (s *session) acquire() bool {
 	for {
 		n := s.refs.Load()
 		if n <= 0 {
@@ -424,14 +404,14 @@ func (s *Session) acquire() bool {
 // coordinator counts the session until the Result is delivered, so that
 // Close neither stops the event dispatcher before EvClosed is queued nor
 // returns while OnResult runs.
-func (s *Session) release() {
+func (s *session) release() {
 	if s.refs.Add(-1) != 0 {
 		return
 	}
 	res := s.result.Load()
 	close(s.done)
 	defer s.c.sessionGone()
-	s.c.emit(Event{Kind: EvClosed, At: res.Timing.Closed, SessionID: s.id, Reason: res.Reason, Detail: res.Detail,
+	s.c.emit(event{Kind: evClosed, At: res.Timing.Closed, SessionID: s.id, Reason: res.Reason, Detail: res.Detail,
 		Labels: s.labels, Result: res})
 	if fn := s.c.cfg.OnResult; fn != nil {
 		s.callout("coord.on_result", fiCallback, func() { fn(res.clone()) })
@@ -439,13 +419,13 @@ func (s *Session) release() {
 }
 
 // since converts a clock reading to session time.
-func (s *Session) since(t time.Time) time.Duration { return t.Sub(s.epoch) }
+func (s *session) since(t time.Time) time.Duration { return t.Sub(s.epoch) }
 
 // at converts session time back to a clock reading.
-func (s *Session) at(d time.Duration) time.Time { return s.epoch.Add(d) }
+func (s *session) at(d time.Duration) time.Time { return s.epoch.Add(d) }
 
 // kick wakes the session goroutine.
-func (s *Session) kick() {
+func (s *session) kick() {
 	select {
 	case s.wake <- struct{}{}:
 	default:

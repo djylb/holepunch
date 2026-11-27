@@ -1,54 +1,22 @@
 // Package natprobe is holepunch's server-side NAT observer.
 //
-// A deployment creates one Registry, shares it between its Servers and its
-// coord.Coordinator, and starts the Servers:
+// For a paired deployment, coord.NewHost starts the observer with the same
+// route registry used by the coordinator. Configure its bound and announced
+// addresses, port range and public STUN services in coord.HostConfig.
 //
-//   - Registry: the table of the sessions' probe routes, which the
-//     coordinator fills and the Servers read. It is an instance (no package
-//     state) whose index grows with its entries and whose read path, taken
-//     by every UDP packet, is lock-free. It starts no goroutine and needs no
-//     upkeep: a closed entry leaves at once, an expired one when its route
-//     is registered again, and all of them in a sweep when the table is
-//     full or has doubled since the last one.
-//   - Server: the observer listeners of each ObserverGroup, which reply from
-//     the probed address — the bound one, or the probe's destination on a
-//     wildcard socket — with a fixed extra-reply socket pool per group and
-//     change-IP replies from the alt group. A group's sockets may be
-//     announced at several addresses, each an observer group of its own.
-//     ProbeSpec and ProbeSpecAt describe them for coord.
-//   - TraitsMemory: the cross-session traits memory, a 24 h LRU that only
-//     fills gaps or raises one confidence level and never overturns direct
-//     evidence; coord.Config.TraitsMemory takes it or an implementation of
-//     the caller's, a persistent one for example.
-//   - ResolveSTUN: third-party STUN servers (stun.DefaultServers) for
-//     ProbeSpec.STUN; a STUNList resolves them again from time to time in
-//     a long-running server.
-//   - ServerAddrs: the addresses a client may reach the server at, for
-//     Server.ProbeSpecAt — the address of the client's control connection
-//     first, then configured ones, DNS names' and the host's global
-//     interface addresses. SpecSource joins a Server, a STUNList and a
-//     ServerAddrs into the ProbeSpec of every session (coord.ProbeFrom) or
-//     of one client (coord.AttachOptions.Probe).
+// A standalone observer can use [NewRegistry] and [NewServer] directly.
+// A Registry indexes the registered routes and can be shared by several
+// observer servers. The owner of each entry closes it after use.
+// Start opens the server's observer groups. A group's UDP sockets may be
+// announced at several addresses. [Server.ProbeSpecAt] fills the group's
+// free Slots with current addresses. [Server.ProbeSpec] returns its static
+// announcements. An Optional group that cannot bind is omitted in both.
 //
-// # Long-running servers
-//
-// The addresses behind names, and a host's own, change while a server runs.
-// A STUNList and a ServerAddrs read them again in the background, and a
-// SpecSource reads both afresh for every session:
-//
-//	stunList := natprobe.NewSTUNList(natprobe.STUNListConfig{Servers: stun.DefaultServers()})
-//	addrs := natprobe.NewServerAddrs(natprobe.ServerAddrsConfig{Names: []string{"punch.example.net"}})
-//	go stunList.Run(ctx)
-//	go addrs.Run(ctx)
-//	src := natprobe.SpecSource{Server: probe, STUN: stunList, Addrs: addrs}
-//	co, err := coord.New(coord.Config{Registry: reg, Probe: coord.ProbeFrom(src)})
-//	// per client, where its control connection is accepted:
-//	spec := src.SpecFor(conn)
-//	err = sess.Attach(role, conn, coord.AttachOptions{Probe: &spec})
-//
-// An ObserverGroup marked Optional (an IPv6 group on hosts that may lack
-// IPv6) is skipped when it cannot be bound, so one configuration serves
-// every host.
+// [STUNList] maintains the resolved addresses of third-party STUN servers.
+// [ServerAddrs] collects configured, resolved and local interface addresses.
+// [SpecSource] combines the lists and observer configuration for standalone
+// measurement tools. [TraitsMemory] retains cross-session evidence about
+// NAT characteristics.
 //
 // # Wire invariants
 //
@@ -68,11 +36,8 @@
 //
 // # Ownership and failures
 //
-// A Server owns its sockets and its goroutines: Start
-// opens them, and Start's failure path and Close close them and join the
-// goroutines for at most 2 s. A Server does not own its Registry, which
-// several Servers may share and the coordinator normally owns. Every packet
-// is handled inside a recover boundary: a panic drops that packet, is
-// counted, and is logged without a stack at most once a second; a panic in a
-// reader loop itself only stops its listener.
+// A Server owns the listeners it opens and returns an explicitly borrowed
+// Base to its owner with cleared deadlines. Close stops the workers before
+// returning the socket. Its Registry belongs to the caller. Each packet is
+// handled inside a recover boundary. A handler panic drops that packet.
 package natprobe

@@ -76,7 +76,7 @@ type Classification struct {
 	Reject protocol.Reason
 	// PairClass is the primary family's diagnostic ladder name, sent to
 	// the clients when it has the wire name syntax.
-	PairClass string
+	PairClass protocol.PairClass
 	// Families are the shared families the rounds run, in priority order
 	// (v6 first). An empty list rejects the session (no_common_family).
 	Families []protocol.Family
@@ -242,7 +242,7 @@ type RoundDecision struct {
 	// ignored.
 	Stop protocol.Reason
 	// StopDetail is the detail of a Stop (punch_result.detail).
-	StopDetail string
+	StopDetail protocol.Detail
 	// VariantName and Variant name the round on the wire and in the
 	// strategy memory: the primary family's variant, or that of the family
 	// still running once the primary ladder is exhausted.

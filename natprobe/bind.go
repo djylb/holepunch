@@ -7,7 +7,9 @@ import (
 	"net"
 	"net/netip"
 	"slices"
+	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/djylb/holepunch/internal/life"
 	"github.com/djylb/holepunch/internal/netaddr"
@@ -25,8 +27,9 @@ const extraReadBuffer = 1024
 // listener is one observer socket. It serves one observer per address slot
 // of its group: ids (og+k)*8 + pi for k < slots.
 type listener struct {
-	raw  net.PacketConn
-	conn packetConn
+	local netip.AddrPort
+	raw   net.PacketConn
+	conn  packetConn
 	// msg is set on a wildcard socket that reports each datagram's
 	// destination: replies leave from it.
 	msg   msgConn
@@ -141,11 +144,16 @@ func (s *Server) bindGroup(g *life.Group, gi, og int, grp ObserverGroup) (group 
 			port = s.cfg.BasePort + pi
 		}
 		id := uint8(og*portsPerGroup + pi)
-		pc, lp, err := s.open(g, fmt.Sprintf("natprobe/listener[%d]", id), string(fam), netip.AddrPortFrom(grp.Bind, uint16(port)), 0)
+		ap := netip.AddrPortFrom(grp.Bind, uint16(port))
+		name := fmt.Sprintf("natprobe/listener[%d]", id)
+		borrow := gi == s.baseGroup && pi == 0 && s.cfg.Base != nil
+		pc, err := s.open(g, name, string(fam), ap, 0, borrow)
 		if err != nil {
 			return nil, nil, opened, err
 		}
 		opened = append(opened, pc)
+		local := pc.local
+		lp := local.Port()
 		if lp == 0 {
 			if port == 0 {
 				// The kernel chose a port the conn does not tell: the
@@ -153,25 +161,37 @@ func (s *Server) bindGroup(g *life.Group, gi, og int, grp ObserverGroup) (group 
 				return nil, nil, opened, fmt.Errorf("natprobe: listen %s %v: unknown local port", fam, grp.Bind)
 			}
 			lp = uint16(port)
+			local = ap
 		}
 		l := &listener{id: id, og: uint8(og), slots: uint8(grp.Slots), pi: uint8(pi), group: uint8(gi), fam: fam,
-			alt: grp.Alt, flags: flags, raw: pc, conn: adaptConn(pc), port: lp, advs: grp.Advertise}
+			alt: grp.Alt, flags: flags, local: local, raw: pc, conn: adaptConn(pc.PacketConn), port: lp, advs: grp.Advertise}
 		if wildcard {
-			l.msg = dstConn(pc)
+			if borrow {
+				// Preconfigured ancillary data is usable without enabling an
+				// option on the borrowed socket.
+				l.msg, _ = pc.PacketConn.(msgConn)
+			} else {
+				l.msg = dstConn(pc.PacketConn)
+			}
 		}
 		group = append(group, l)
 	}
+	// The alt pool also serves change-IP replies. An ordinary group with
+	// extra replies disabled needs only the announced listener sockets.
+	if s.cfg.NoExtraReply && !grp.Alt {
+		return group, nil, opened, nil
+	}
 	p = &pool{}
 	for k := range s.cfg.ExtraSockets {
-		pc, port, err := s.open(g, fmt.Sprintf("natprobe/extra[%d/%d]", gi, k), string(fam), netip.AddrPortFrom(grp.Bind, 0), extraReadBuffer)
+		pc, err := s.open(g, fmt.Sprintf("natprobe/extra[%d/%d]", gi, k), string(fam), netip.AddrPortFrom(grp.Bind, 0), extraReadBuffer, false)
 		if err != nil {
 			return nil, nil, opened, err
 		}
 		opened = append(opened, pc)
-		if port != 0 {
-			p.conns = append(p.conns, adaptConn(pc))
+		if port := pc.local.Port(); port != 0 {
+			p.conns = append(p.conns, adaptConn(pc.PacketConn))
 			p.ports = append(p.ports, port)
-			if m, ok := pc.(msgConn); ok && wildcard {
+			if m, ok := pc.PacketConn.(msgConn); ok && wildcard {
 				p.msgs = append(p.msgs, m)
 			}
 		}
@@ -201,42 +221,68 @@ func dstConn(pc net.PacketConn) msgConn {
 	return m
 }
 
-// open binds one socket through Listen, hands it to g, sets its receive
-// buffer when readBuffer > 0 and returns it with its local port (0 when
-// unknown). An injected Listen and every method of the conn it returns are
-// the caller's code: they run inside recover boundaries, and a panic is a
-// bind failure that Start reports. A socket that fails after g took it is
-// closed here, since an optional group's failure does not close g.
-func (s *Server) open(g *life.Group, name, network string, laddr netip.AddrPort, readBuffer int) (pc net.PacketConn, port uint16, err error) {
-	listen := s.cfg.Listen
-	if listen == nil {
-		listen = defaultListen
-	}
-	if perr := life.Safe("natprobe/listen", func() { pc, err = listen(network, laddr) }); perr != nil {
-		return nil, 0, fmt.Errorf("natprobe: listen %s %v: %w", network, laddr, perr)
+// boundSocket is the group's comparable, idempotent resource handle. It
+// preserves the underlying conn's optional I/O operations independently of
+// the shutdown operation (closing an owned socket or interrupting Base).
+type boundSocket struct {
+	net.PacketConn
+	stop  func() error
+	local netip.AddrPort
+}
+
+func (b *boundSocket) Close() error { return b.stop() }
+
+func (s *Server) open(g *life.Group, name, network string, ap netip.AddrPort, readBuffer int, borrow bool) (*boundSocket, error) {
+	var pc net.PacketConn
+	var err error
+	if borrow {
+		pc = s.cfg.Base
+		// Some wrappers accept clearing a deadline even though they cannot
+		// interrupt I/O. Exercise the shutdown operation before any reads.
+		if err = errors.Join(baseDeadline(pc, time.Unix(1, 0)), baseDeadline(pc, time.Time{})); err != nil {
+			return nil, errors.Join(&protocol.ValidationError{Reason: protocol.ReasonInvalidArgument, Detail: "base_deadline", Msg: "Base must support read and write interruption"}, err)
+		}
+	} else {
+		listen := s.cfg.Listen
+		if listen == nil {
+			listen = defaultListen
+		}
+		if pe := life.Safe("natprobe/listen", func() { pc, err = listen(network, ap) }); pe != nil {
+			err = pe
+		}
 	}
 	if err != nil {
-		return nil, 0, fmt.Errorf("natprobe: listen %s %v: %w", network, laddr, err)
-	}
-	if life.IsNil(pc) {
-		return nil, 0, fmt.Errorf("natprobe: listen %s %v: nil conn", network, laddr)
-	}
-	if !g.Own(name, pc) {
-		return nil, 0, errServerClosed
-	}
-	perr := life.Safe("natprobe/listen", func() {
-		if rb, ok := pc.(interface{ SetReadBuffer(int) error }); ok && readBuffer > 0 {
-			_ = rb.SetReadBuffer(readBuffer)
-		}
-		port = netaddr.AddrPortOf(pc.LocalAddr()).Port()
-	})
-	if perr != nil {
-		if g.Disown(pc) {
+		if !borrow && !life.IsNil(pc) {
 			_ = life.Safe("natprobe/close-failed", func() { _ = pc.Close() })
 		}
-		return nil, 0, fmt.Errorf("natprobe: listen %s %v: %w", network, laddr, perr)
+		return nil, fmt.Errorf("natprobe: listen %s %v: %w", network, ap, err)
 	}
-	return pc, port, nil
+	if life.IsNil(pc) {
+		return nil, fmt.Errorf("natprobe: listen %s %v: nil conn", network, ap)
+	}
+	stop := pc.Close
+	if borrow {
+		stop = func() error { return baseDeadline(pc, time.Unix(1, 0)) }
+	}
+	b := &boundSocket{PacketConn: pc, stop: sync.OnceValue(stop)}
+	if !g.Own(name, b) {
+		return nil, errServerClosed
+	}
+	pe := life.Safe("natprobe/listen", func() {
+		if readBuffer > 0 {
+			if rb, ok := pc.(interface{ SetReadBuffer(int) error }); ok {
+				_ = rb.SetReadBuffer(readBuffer)
+			}
+		}
+		b.local = netaddr.Unmap(netaddr.AddrPortOf(pc.LocalAddr()))
+	})
+	if pe != nil {
+		if g.Disown(b) {
+			_ = life.Safe("natprobe/close-failed", func() { _ = b.Close() })
+		}
+		return nil, fmt.Errorf("natprobe: listen %s %v: %w", network, ap, pe)
+	}
+	return b, nil
 }
 
 // wildcardFamilies returns the families of the wildcard groups on a host
@@ -258,4 +304,11 @@ func wildcardFamilies(groups []ObserverGroup, prefixes []netip.Prefix) []protoco
 		}
 	}
 	return out
+}
+
+func baseDeadline(pc net.PacketConn, at time.Time) (err error) {
+	if pe := life.Safe("natprobe/base.SetDeadline", func() { err = pc.SetDeadline(at) }); pe != nil {
+		return pe
+	}
+	return err
 }

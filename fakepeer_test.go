@@ -363,7 +363,7 @@ func TestReadFailedNoQuiet(t *testing.T) {
 	to.HandoverTimeoutMs = 800
 	var broken atomic.Bool
 	so, peer, _ := soloWithPeer(t, protocol.RoleInitiator, nil, to, func(o *Options) {
-		o.Network = brokenReads{o.Network, &broken}
+		o.Env.Net = brokenReads{o.Env.Net, &broken}
 	})
 	nom := peer.acceptPunch(t, peer.mustExpect(t, udpwire.TPunch))
 	broken.Store(true)

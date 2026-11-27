@@ -40,7 +40,7 @@ func (m ProbeSummary) LogValue() slog.Value {
 	return slog.GroupValue(
 		slog.String("session_id", m.SessionID),
 		slog.String("plan", m.Plan.ID),
-		slog.String("pair_class", m.Plan.PairClass),
+		slog.String("pair_class", string(m.Plan.PairClass)),
 		slog.Int("rounds_max", int(m.Plan.RoundsMax)),
 		slog.String("transport", m.Transport.Mode),
 		slog.Int("peer_data_len", len(m.Transport.PeerData)),
