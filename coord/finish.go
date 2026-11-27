@@ -3,12 +3,12 @@ package coord
 import (
 	"context"
 	"errors"
-	"github.com/djylb/holepunch"
 	"net/netip"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/djylb/holepunch"
 	"github.com/djylb/holepunch/internal/life"
 	"github.com/djylb/holepunch/internal/netaddr"
 	"github.com/djylb/holepunch/internal/trunc"
@@ -25,8 +25,6 @@ const (
 	detailStalled            = "stalled"
 	detailControlInterrupted = "control_interrupted"
 	detailPlannerTimeout     = "planner_timeout"
-	detailInsecureControl    = "insecure_control"
-	detailTLSHandshake       = "tls_handshake"
 	detailBudgetViolation    = "budget_violation"
 	detailControlFlood       = "control_flood"
 	detailDuplicate          = "duplicate_message"

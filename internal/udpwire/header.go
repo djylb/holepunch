@@ -61,6 +61,9 @@ func (h *Header) flags() byte {
 }
 
 // put writes the header into b[:HeaderSize].
+// Its fixed wire offsets mirror parseHeader.
+//
+//goland:noinspection DuplicatedCode
 func (h *Header) put(b []byte) {
 	_ = b[HeaderSize-1]
 	b[0] = byte(h.Type)

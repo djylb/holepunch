@@ -43,6 +43,8 @@ type HostConfig struct {
 }
 
 // Peer binds an authenticated identity to this attempt's exclusive channel.
+// Signal must be comparable and equal to itself. A non-nil pointer to a signal
+// implementation satisfies this requirement.
 type Peer struct {
 	ID     holepunch.PeerID
 	Signal holepunch.Signal
@@ -227,22 +229,28 @@ func (h *Host) Pair(ctx context.Context, a, b Peer, opt PairOptions) (res PairRe
 			}
 		}
 	}()
-	same := !life.IsNil(a.Signal) && reflect.ValueOf(a.Signal).Comparable() && a.Signal == b.Signal
-	if same {
+	var valid [2]bool
+	for i, sig := range sigs {
+		// A comparable value containing NaN also fails to identify its map entry.
+		//goland:noinspection GoDfaConstantCondition
+		valid[i] = !life.IsNil(sig) && reflect.ValueOf(sig).Comparable() && sig == sig
+	}
+	if valid[0] && valid[1] && sigs[0] == sigs[1] {
 		sigs[1] = nil
+		valid[1] = false
 	}
 	if h == nil || h.engine == nil {
 		return res, argumentError("pair", "uninitialized host")
 	}
 	h.mu.Lock()
 	for i, sig := range sigs {
-		if life.IsNil(sig) || !reflect.ValueOf(sig).Comparable() {
+		if !valid[i] {
 			continue
 		}
 		if _, owned := h.occupied[sig]; owned {
 			// The existing pair retains the exclusive right to close it.
 			sigs[i] = nil
-			same = true
+			valid[i] = false
 		} else if !h.closed {
 			h.occupied[sig] = struct{}{}
 			claimed[i] = sig
@@ -262,7 +270,7 @@ func (h *Host) Pair(ctx context.Context, a, b Peer, opt PairOptions) (res PairRe
 		if err = life.Cause(ctx); err != nil {
 			return
 		}
-		if same || life.IsNil(a.Signal) || life.IsNil(b.Signal) ||
+		if !valid[0] || !valid[1] ||
 			len(a.ID) == 0 || len(b.ID) == 0 || len(a.ID) > h.maxID || len(b.ID) > h.maxID ||
 			!opt.Mode.Valid() || opt.PreferredFamily != "" && !opt.PreferredFamily.Valid() {
 			err = argumentError("pair", "invalid peer identities, signals or options")

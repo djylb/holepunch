@@ -234,12 +234,11 @@ func (b *boundSocket) Close() error { return b.stop() }
 
 func (s *Server) open(g *life.Group, name, network string, ap netip.AddrPort, readBuffer int, borrow bool) (*boundSocket, error) {
 	var pc net.PacketConn
-	var err error
 	if borrow {
 		pc = s.cfg.Base
 		// Some wrappers accept clearing a deadline even though they cannot
 		// interrupt I/O. Exercise the shutdown operation before any reads.
-		if err = errors.Join(baseDeadline(pc, time.Unix(1, 0)), baseDeadline(pc, time.Time{})); err != nil {
+		if err := errors.Join(baseDeadline(pc, time.Unix(1, 0)), baseDeadline(pc, time.Time{})); err != nil {
 			return nil, errors.Join(&protocol.ValidationError{Reason: protocol.ReasonInvalidArgument, Detail: "base_deadline", Msg: "Base must support read and write interruption"}, err)
 		}
 	} else {
@@ -247,15 +246,16 @@ func (s *Server) open(g *life.Group, name, network string, ap netip.AddrPort, re
 		if listen == nil {
 			listen = defaultListen
 		}
+		var err error
 		if pe := life.Safe("natprobe/listen", func() { pc, err = listen(network, ap) }); pe != nil {
 			err = pe
 		}
-	}
-	if err != nil {
-		if !borrow && !life.IsNil(pc) {
-			_ = life.Safe("natprobe/close-failed", func() { _ = pc.Close() })
+		if err != nil {
+			if !life.IsNil(pc) {
+				_ = life.Safe("natprobe/close-failed", func() { _ = pc.Close() })
+			}
+			return nil, fmt.Errorf("natprobe: listen %s %v: %w", network, ap, err)
 		}
-		return nil, fmt.Errorf("natprobe: listen %s %v: %w", network, ap, err)
 	}
 	if life.IsNil(pc) {
 		return nil, fmt.Errorf("natprobe: listen %s %v: nil conn", network, ap)

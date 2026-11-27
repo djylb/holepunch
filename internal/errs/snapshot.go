@@ -45,5 +45,7 @@ func (s *snapshot) As(target any) bool {
 		*dst = clone(s.failure)
 		return true
 	}
+	// The enclosing errors.As call has already validated target.
+	//goland:noinspection GoErrorsAs
 	return errors.As(s.source, target)
 }

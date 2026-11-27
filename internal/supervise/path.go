@@ -96,22 +96,25 @@ type publication struct {
 	finished chan struct{}
 }
 
+const generationLimit = 2
+
 type Path[T Handle, E any] struct {
 	cfg    Config[T, E]
 	group  *life.Group
 	events chan E
 	done   chan struct{}
 
-	stopOnce      sync.Once
-	stopped       terminal
-	mu            sync.Mutex
-	state         State[T]
-	currentEnding <-chan struct{}
-	inflight      context.CancelFunc
-	changed       chan struct{}
-	netChange     chan struct{}
-	publishing    *publication
-	cleanup       error
+	stopOnce        sync.Once
+	stopped         terminal
+	mu              sync.Mutex
+	state           State[T]
+	currentEnding   <-chan struct{}
+	inflight        context.CancelFunc
+	changed         chan struct{}
+	netChange       chan struct{}
+	publishing      *publication
+	cleanup         error
+	chargedFailures int // failure count at the current generation's terminal receipt, under mu
 }
 
 type terminal struct{ err error }
@@ -129,7 +132,7 @@ func (p *Path[T, E]) stop(cause error) {
 func New[T Handle, E any](ctx context.Context, cfg Config[T, E]) *Path[T, E] {
 	p := &Path[T, E]{
 		cfg: cfg, group: life.New(ctx),
-		events: make(chan E), done: make(chan struct{}),
+		events: make(chan E, generationLimit), done: make(chan struct{}),
 		changed: make(chan struct{}), netChange: make(chan struct{}),
 	}
 	r := runner[T, E]{p: p, mode: cfg.Attempt.Mode, pending: true}
@@ -146,7 +149,7 @@ func New[T Handle, E any](ctx context.Context, cfg Config[T, E]) *Path[T, E] {
 }
 
 func Ended[T Handle, E any](err error) *Path[T, E] {
-	p := &Path[T, E]{state: State[T]{Closed: true, Err: err}, events: make(chan E), done: make(chan struct{})}
+	p := &Path[T, E]{state: State[T]{Closed: true, Err: err}, events: make(chan E, generationLimit), done: make(chan struct{})}
 	close(p.events)
 	close(p.done)
 	return p
@@ -260,26 +263,20 @@ func (p *Path[T, E]) NetworkChanged() {
 }
 
 func (p *Path[T, E]) Revoke(cause error) {
-	if p.group != nil {
-		p.stop(errors.Join(hp.ErrDenied, cause))
-		// After Revoke returns even a racing Up publication has withdrawn
-		// its offer or handed it to a receiver before this point.
-		p.mu.Lock()
-		pub := p.publishing
-		p.mu.Unlock()
-		if pub != nil {
-			<-pub.finished
-		}
-	}
+	p.stopAndWait(errors.Join(hp.ErrDenied, cause))
 }
 
 func (p *Path[T, E]) Close() error {
+	p.stopAndWait(nil)
+	return p.cleanup
+}
+
+func (p *Path[T, E]) stopAndWait(cause error) {
 	if p.group != nil {
-		p.stop(nil)
+		p.stop(cause)
 		<-p.done
 		_ = p.group.Close(0)
 	}
-	return p.cleanup
 }
 
 func isClosed(ch <-chan struct{}) bool {

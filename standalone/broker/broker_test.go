@@ -219,17 +219,7 @@ func TestOpenJoinPair(t *testing.T) {
 // TestOfferAfterClose: once the broker is closed, Offer refuses and still
 // takes the stream: it is closed, never left to the caller.
 func TestOfferAfterClose(t *testing.T) {
-	r := newRig(t, nil)
-	r.register(t, "office")
-	s, err := r.b.Open(OpenRequest{HostID: "office", Peer: []byte("dialer")})
-	if err != nil {
-		t.Fatal(err)
-	}
-	waiting, peer := net.Pipe()
-	defer func() { _ = peer.Close() }()
-	if err := s.Offer(protocol.RoleInitiator, holepunch.StreamSignal(waiting)); err != nil {
-		t.Fatal(err)
-	}
+	r, s, peer := pendingInitiator(t)
 	if err := r.b.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -262,17 +252,7 @@ func assertClosed(t *testing.T, far net.Conn) {
 
 // TestDuplicateOffer checks ownership of an extra stream for a role.
 func TestDuplicateOffer(t *testing.T) {
-	r := newRig(t, nil)
-	r.register(t, "office")
-	s, err := r.b.Open(OpenRequest{HostID: "office", Peer: []byte("dialer")})
-	if err != nil {
-		t.Fatal(err)
-	}
-	first, peer := net.Pipe()
-	defer func() { _ = peer.Close() }()
-	if err := s.Offer(protocol.RoleInitiator, holepunch.StreamSignal(first)); err != nil {
-		t.Fatal(err)
-	}
+	_, s, peer := pendingInitiator(t)
 	extra, far := net.Pipe()
 	defer func() { _ = far.Close() }()
 	if err := s.Offer(protocol.RoleInitiator, holepunch.StreamSignal(extra)); err == nil {
@@ -281,6 +261,22 @@ func TestDuplicateOffer(t *testing.T) {
 	assertClosed(t, far)
 	s.Cancel()
 	assertClosed(t, peer)
+}
+
+func pendingInitiator(t *testing.T) (*rig, *Session, net.Conn) {
+	t.Helper()
+	r := newRig(t, nil)
+	r.register(t, "office")
+	s, err := r.b.Open(OpenRequest{HostID: "office", Peer: []byte("dialer")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, peer := net.Pipe()
+	t.Cleanup(func() { _ = peer.Close() })
+	if err := s.Offer(protocol.RoleInitiator, holepunch.StreamSignal(first)); err != nil {
+		t.Fatal(err)
+	}
+	return r, s, peer
 }
 
 // TestTakeover: a live host ID is taken over only with its credential; the

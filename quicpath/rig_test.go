@@ -116,7 +116,7 @@ type observeSignal struct {
 	visit func(protocol.Message)
 }
 
-func (s observeSignal) Send(ctx context.Context, b []byte) error {
+func (s *observeSignal) Send(ctx context.Context, b []byte) error {
 	f, err := controlwire.ParseMessage(b, nil)
 	if err != nil {
 		return err
@@ -154,7 +154,7 @@ func (r *rig) pair() ([2]holepunch.Signal, <-chan outcome[coord.PairResult]) {
 			client[i], srv = holepunchtest.SignalPair()
 		}
 		if r.frame[i] != nil {
-			srv = observeSignal{srv, r.frame[i]}
+			srv = &observeSignal{srv, r.frame[i]}
 		}
 		peers[i] = coord.Peer{ID: r.opt[1-i].Peer, Signal: srv}
 	}
@@ -259,17 +259,17 @@ func (r *rig) checkPeer(t *testing.T, side int, d *quicpath.Direct) {
 
 func receive[T any](t *testing.T, ctx context.Context, ch <-chan T) T {
 	t.Helper()
+	var v T
+	var ok bool
 	select {
-	case v, ok := <-ch:
+	case v, ok = <-ch:
 		if !ok {
 			t.Fatal("channel closed before delivery")
 		}
-		return v
 	case <-ctx.Done():
 		t.Fatal(context.Cause(ctx))
 	}
-	var zero T
-	return zero
+	return v
 }
 
 func waitDead(t *testing.T, ctx context.Context, c *quicpath.Direct) error {

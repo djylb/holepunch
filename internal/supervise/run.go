@@ -12,11 +12,10 @@ import (
 )
 
 type slot[T Handle] struct {
-	handle          T
-	number          uint64
-	done            <-chan struct{}
-	ending          <-chan struct{}
-	chargedFailures int // written by the terminal receipt before Done closes
+	handle T
+	number uint64
+	done   <-chan struct{}
+	ending <-chan struct{}
 }
 
 type outcome[T Handle] struct {
@@ -28,7 +27,7 @@ type outcome[T Handle] struct {
 // events and reaps slots. The transport decides which termination won.
 type runner[T Handle, E any] struct {
 	p                      *Path[T, E]
-	slots                  [2]slot[T]
+	slots                  [generationLimit]slot[T]
 	result                 chan outcome[T]
 	cancel                 context.CancelFunc
 	timer                  timeshim.Timer
@@ -163,6 +162,7 @@ func (r *runner[T, E]) completed(result outcome[T]) {
 	}
 	s := &r.slots[i]
 	*s = slot[T]{handle: result.handle, number: r.number, done: result.handle.Done(), ending: p.cfg.Ending(result.handle)}
+	number := s.number
 	p.cfg.Track(s.handle, func() {
 		p.mu.Lock()
 		p.state.Failures = 0
@@ -172,9 +172,9 @@ func (r *runner[T, E]) completed(result outcome[T]) {
 			return
 		}
 		p.observe(func() {
-			if p.state.Generation == s.number && p.group.Context().Err() == nil {
+			if p.state.Generation == number && p.state.Current != zero && p.group.Context().Err() == nil {
 				p.state.Failures++
-				s.chargedFailures = p.state.Failures
+				p.chargedFailures = p.state.Failures
 			}
 		})
 	})
@@ -183,7 +183,7 @@ func (r *runner[T, E]) completed(result outcome[T]) {
 		r.pending = false
 	} else {
 		r.release(s.handle)
-		cause, number := s.handle.Err(), s.number
+		cause := s.handle.Err()
 		*s = slot[T]{}
 		// A dead candidate that never reached a consumer has no Down.
 		if p.group.Context().Err() == nil && !isClosed(p.netChange) {
@@ -204,6 +204,7 @@ func (r *runner[T, E]) publishUp(s *slot[T]) bool {
 		p.mu.Lock()
 		if published {
 			p.state.Current, p.currentEnding, p.state.Generation = s.handle, s.ending, s.number
+			p.chargedFailures = 0
 			p.notifyLocked()
 		}
 		p.publishing = nil
@@ -237,9 +238,11 @@ func (r *runner[T, E]) down(i int) {
 	r.release(s.handle)
 	p.mu.Lock()
 	current := s.number == p.state.Generation
+	chargedFailures := p.chargedFailures
 	if current {
 		var zero T
 		p.state.Current, p.currentEnding = zero, nil
+		p.chargedFailures = 0
 		p.notifyLocked()
 	}
 	p.state.Blocked = false
@@ -249,7 +252,7 @@ func (r *runner[T, E]) down(i int) {
 	if !current || p.group.Context().Err() != nil {
 		return
 	}
-	if s.chargedFailures == 0 {
+	if chargedFailures == 0 {
 		// An in-flight replacement, timer or parked request already owns the
 		// next attempt; releasing the current generation cannot duplicate it.
 		if r.result == nil && !r.parked {
@@ -257,7 +260,7 @@ func (r *runner[T, E]) down(i int) {
 		}
 		return
 	}
-	r.retry(s.number, cause, s.chargedFailures)
+	r.retry(s.number, cause, chargedFailures)
 }
 
 func (r *runner[T, E]) failed(number uint64, err error) {

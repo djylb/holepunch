@@ -49,7 +49,7 @@ func TestAttemptFactoryOwnership(t *testing.T) {
 					return sig, marker
 				case "late success":
 					clock.Advance(time.Second)
-					if ctx.Err() != context.DeadlineExceeded {
+					if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
 						t.Fatalf("factory context error %v", ctx.Err())
 					}
 					return sig, nil

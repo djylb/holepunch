@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	hp "github.com/djylb/holepunch"
@@ -14,6 +15,7 @@ import (
 
 type fixtureHandle struct {
 	done, ending, tracked chan struct{}
+	closeGate             <-chan struct{}
 	mu                    sync.Mutex
 	err                   error
 	onConfirm             func()
@@ -42,7 +44,13 @@ func (h *fixtureHandle) finish(cause error, local bool) {
 	}
 	close(h.done)
 }
-func (h *fixtureHandle) Close() error { h.finish(hp.ErrClosed, true); return nil }
+func (h *fixtureHandle) Close() error {
+	if h.closeGate != nil {
+		<-h.closeGate
+	}
+	h.finish(hp.ErrClosed, true)
+	return nil
+}
 func (h *fixtureHandle) track(f func(), end func(bool)) {
 	h.mu.Lock()
 	h.onConfirm = f
@@ -216,7 +224,30 @@ func TestGenerationOperations(t *testing.T) {
 	}
 }
 
+func TestLateRemoteCloseAfterSlotReuse(t *testing.T) {
+	f := newFixture(t, false)
+	first := f.up(1, 0)
+	first.mu.Lock()
+	late := first.onEnd
+	first.onEnd = nil
+	first.mu.Unlock()
+	cause := errors.New("peer closed")
+	first.finish(cause, false)
+	f.event(Down, 1)
+	current := f.up(2, 0)
+
+	// The first transport's receipt arrives after Done and slot reuse.
+	late(false)
+	if s := f.path.State(); s.Generation != 2 || s.Current != current || s.Failures != 0 {
+		t.Fatalf("late receipt changed the replacement: %+v", s)
+	}
+}
+
 func TestBlockedCoalescesAndRevokeReclaimsBoth(t *testing.T) {
+	synctest.Test(t, checkBlockedCoalescesAndRevokeReclaimsBoth)
+}
+
+func checkBlockedCoalescesAndRevokeReclaimsBoth(t *testing.T) {
 	f := newFixture(t, false)
 	a := f.up(1, 0)
 	f.path.NetworkChanged()
@@ -241,13 +272,25 @@ func TestBlockedCoalescesAndRevokeReclaimsBoth(t *testing.T) {
 	}
 	// Leave the next Blocked event unconsumed.
 	f.path.NetworkChanged()
+	cleanup := make(chan struct{})
+	release := sync.OnceFunc(func() { close(cleanup) })
+	defer release()
+	b.closeGate = cleanup
+
 	revoked := errors.New("withdrawn")
-	f.path.Revoke(revoked)
-	if err := f.path.Close(); err != nil {
-		t.Fatal(err)
+	returned := make(chan struct{})
+	go func() {
+		f.path.Revoke(revoked)
+		close(returned)
+	}()
+	synctest.Wait()
+	if isClosed(returned) {
+		t.Fatal("Revoke returned while a generation was still closing")
 	}
+	release()
+	<-returned
 	_, err := f.path.Wait(t.Context())
-	if !errors.Is(err, revoked) || !errors.Is(err, hp.ErrDenied) || !isClosed(b.done) || !isClosed(c.done) {
+	if !errors.Is(err, revoked) || !errors.Is(err, hp.ErrDenied) || !isClosed(b.done) || !isClosed(c.done) || !isClosed(f.path.done) {
 		t.Fatalf("revoke left generations or lost cause: %v", err)
 	}
 }
@@ -287,37 +330,52 @@ func TestParking(t *testing.T) {
 }
 
 func TestSlowReaderAndWaitCancellation(t *testing.T) {
-	f := newFixture(t, false)
-	h := handle()
-	f.call(1, 0).reply <- outcome[*fixtureHandle]{handle: h}
-	<-h.tracked
-	ctx, cancel := context.WithCancelCause(t.Context())
-	cause := errors.New("waiter left")
-	cancel(cause)
-	if _, err := f.path.Wait(ctx); !errors.Is(err, cause) || !errors.Is(err, context.Canceled) {
-		t.Fatal(err)
-	}
-	if s := f.path.State(); s.Generation != 0 || s.Current != nil {
-		t.Fatalf("borrowed unpublished candidate: %+v", s)
-	}
-	// Wake a blocked publisher; the stale candidate must be returned before
-	// another attempt starts, even though its Up never had a reader.
-	f.path.NetworkChanged()
-	q := f.call(2, 0)
-	if !isClosed(h.done) {
-		t.Fatal("started replacement before retiring stale result")
-	}
-	newer := handle()
-	q.reply <- outcome[*fixtureHandle]{handle: newer}
-	f.event(Up, 2)
-	_ = newer.Close()
-	if f.path.State().Current != nil {
-		t.Fatal("borrowed ended connection during Down backpressure")
-	}
-	_ = f.path.Close()
-	if err := f.path.State().Err; err != nil {
-		t.Fatal(err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t, false)
+		for n := range 2 {
+			f.call(uint64(n+1), n).reply <- outcome[*fixtureHandle]{err: context.DeadlineExceeded}
+			synctest.Wait()
+			f.clock.Advance(time.Hour)
+		}
+		h := handle()
+		f.call(3, 2).reply <- outcome[*fixtureHandle]{handle: h}
+		synctest.Wait()
+		if len(f.path.Events()) != 2 || !isClosed(h.tracked) {
+			t.Fatal("expected two queued events and a waiting Up")
+		}
+		ctx, cancel := context.WithCancelCause(t.Context())
+		cause := errors.New("waiter left")
+		cancel(cause)
+		if _, err := f.path.Wait(ctx); !errors.Is(err, cause) || !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+		if s := f.path.State(); s.Generation != 0 || s.Current != nil {
+			t.Fatalf("borrowed unpublished candidate: %+v", s)
+		}
+		// A network change withdraws the blocked Up even with a full queue.
+		f.path.NetworkChanged()
+		q := f.call(4, 0)
+		if !isClosed(h.done) {
+			t.Fatal("started replacement before retiring stale result")
+		}
+		newer := handle()
+		q.reply <- outcome[*fixtureHandle]{handle: newer}
+		synctest.Wait()
+		if s := f.path.State(); s.Generation != 0 || s.Current != nil {
+			t.Fatalf("published replacement into a full queue: %+v", s)
+		}
+		f.event(Retrying, 1)
+		f.event(Retrying, 2)
+		f.event(Up, 4)
+		_ = newer.Close()
+		if f.path.State().Current != nil {
+			t.Fatal("borrowed ended connection before reading Down")
+		}
+		_ = f.path.Close()
+		if err := f.path.State().Err; err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 func TestAttemptAndParentCancellation(t *testing.T) {
@@ -377,7 +435,7 @@ func TestKindString(t *testing.T) {
 	}
 }
 
-func TestEvidenceWhileDownWaitsForReader(t *testing.T) {
+func TestEvidenceBeforeDownIsRead(t *testing.T) {
 	f := newFixture(t, false)
 	draining := f.up(1, 0)
 	f.path.NetworkChanged()
@@ -385,7 +443,7 @@ func TestEvidenceWhileDownWaitsForReader(t *testing.T) {
 	failure := errors.New("admission failed")
 	current.finish(failure, false)
 	if s := f.path.State(); s.Current != nil || s.Failures != 1 {
-		t.Fatalf("terminal decision not visible during backpressure: %+v", s)
+		t.Fatalf("terminal decision not visible before reading Down: %+v", s)
 	}
 	if !draining.confirm() || f.path.State().Failures != 0 {
 		t.Fatal("later evidence did not clear the failure")

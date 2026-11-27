@@ -135,6 +135,8 @@ func (s *Server) attach(st *stream, sess *broker.Session, role protocol.Role) {
 	delete(s.conns, st)
 	st.handedOver = true
 	s.mu.Unlock()
+	// Offer consumes the signal on every outcome.
+	//goland:noinspection GoResourceLeak
 	if err := sess.Offer(role, holepunch.StreamSignal(st.conn)); err != nil {
 		s.log.Debug("stream offer failed", "request", sess.ID(), "role", role, "err", err)
 	}

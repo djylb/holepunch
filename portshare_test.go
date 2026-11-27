@@ -612,8 +612,11 @@ func TestSharedWriteDeadlineChanges(t *testing.T) {
 func TestSharedClassificationFairness(t *testing.T) {
 	clk := timeshim.NewFake(time.Unix(10, 0))
 	sh := &portShare{sp: new(SharedPorts), clock: clk, classify: newBucket(1, 1)}
-	sh.add(tagged("A"), false)
+	a := sh.add(tagged("A"), false)
 	b := sh.add(tagged("B"), false)
+	if a == nil || b == nil {
+		t.Fatal("could not add both shared port members")
+	}
 	src := netip.AddrPortFrom(netip.IPv4Unspecified(), 1)
 	for range 2 {
 		sh.route(hp("B"), src)

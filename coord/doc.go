@@ -5,8 +5,8 @@
 // A Base socket supplied by the caller is borrowed until [Host.Close].
 //
 // [Host.Pair] takes two peers in initiator, responder order. Pass nonempty
-// identities established by the authenticated carrier and a dedicated
-// signal for each peer. Pair consumes both signals on all outcomes.
+// identities established by the authenticated carrier and a dedicated,
+// comparable signal for each peer. Pair consumes both signals on all outcomes.
 // Authorization precedes registration and disclosure of session material.
 // The host may serve concurrent pairs. Close cancels the pairs in progress
 // and waits for cleanup.

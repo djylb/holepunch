@@ -16,11 +16,14 @@
 //
 // [Endpoint.Maintain] supervises one authorization scope. It obtains a new
 // signal from the supplied [OpenFunc] for each attempt. Give [Path.Events]
-// one reader. An [Up] event delivers a Direct and [Down] identifies the
-// generation that ended. Other callers may use [Path.Wait] or [Path.Current]
-// to borrow the latest published connection. The path owns retry scheduling.
-// Call [Path.NetworkChanged] after a topology change and [Path.Revoke] on
-// authorization withdrawal. The path's context controls its full lifetime.
+// one reader. Its buffer holds two events, enough for one per live generation.
+// When it is full, supervision pauses if it needs to publish another event.
+// An [Up] event delivers a Direct and [Down] identifies the generation that
+// ended. Other callers may use [Path.Wait] or [Path.Current] to borrow the
+// latest published connection. The path owns retry scheduling. Call
+// [Path.NetworkChanged] after a topology change and [Path.Revoke] on
+// authorization withdrawal. Revoke waits for all owned generations to close.
+// The path's context controls its full lifetime.
 //
 // [Endpoint.ConnectSet] returns an explicit [TransportSet] for callers
 // that want to select among confirmed UDP routes. Close the set after its

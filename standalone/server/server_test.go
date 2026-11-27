@@ -145,8 +145,11 @@ func punchStart(t *testing.T, c net.Conn, role protocol.Role) protocol.PunchStar
 		t.Fatal("short punch_start frame")
 	}
 	ps, err := protocol.Unmarshal[protocol.PunchStart](protocol.MessageType(frame[3]), frame[headerSize:])
-	if err != nil || ps.Role != role {
-		t.Fatalf("punch_start for %s: role %s, error %v", role, ps.Role, err)
+	if err != nil {
+		t.Fatalf("punch_start for %s: %v", role, err)
+	}
+	if ps.Role != role {
+		t.Fatalf("punch_start for %s: got role %s", role, ps.Role)
 	}
 	return ps
 }

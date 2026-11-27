@@ -150,6 +150,13 @@ func TestMaintainedGenerations(t *testing.T) {
 	wantEvent(t, r, path, quicpath.Blocked, 3)
 	revoked := errors.New("authorization withdrawn")
 	path.Revoke(revoked)
+	for _, c := range []*quicpath.Direct{second, third} {
+		select {
+		case <-c.Done():
+		default:
+			t.Fatal("Revoke returned before a Direct closed")
+		}
+	}
 	if _, err := path.Wait(r.ctx); !errors.Is(err, revoked) || !errors.Is(err, holepunch.ErrDenied) {
 		t.Fatalf("Wait after Revoke: %v", err)
 	}
@@ -158,11 +165,6 @@ func TestMaintainedGenerations(t *testing.T) {
 	}
 	if !path.State().Closed || path.Current() != nil || !errors.Is(path.Err(), revoked) || !errors.Is(path.Err(), holepunch.ErrDenied) {
 		t.Fatalf("state after Revoke: %+v", path.State())
-	}
-	for _, c := range []*quicpath.Direct{second, third} {
-		if err := waitDead(t, r.ctx, c); err == nil {
-			t.Fatal("revoke left a direct alive")
-		}
 	}
 	if path.State().BlockedCount != 2 {
 		t.Fatalf("coalesced changes: %+v", path.State())

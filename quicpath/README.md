@@ -87,7 +87,9 @@ func watch(ctx context.Context, e *quicpath.Endpoint, peer holepunch.PeerID,
 }
 ```
 
-Give `Events()` one reader. A full event channel pauses further attempts.
+Give `Events()` one reader. Its buffer holds two events, enough for one
+per live generation. When it is full, supervision pauses at the next
+event send.
 Other callers may inspect `State()`, use `Current()` for the latest live
 generation, or use `Wait(ctx)` to await one. These accessors borrow the
 same handle delivered in `Up`. The application's owner decides when a
@@ -104,9 +106,9 @@ application has finished with the whole route.
 
 `Retrying` carries the delay that the path will observe. `Parked` carries
 its next wake-up time, or a zero time when it awaits a network change.
-A denial or pin failure terminates the scope. `Revoke(cause)` ends it
-immediately and reclaims both generations, including a connection still
-draining. `Err()` exposes the terminating cause once the event channel closes.
+A denial or pin failure terminates the scope. `Revoke(cause)` ends it and
+waits for both generations to close, including a connection still draining.
+`Err()` exposes the terminating cause once the event channel closes.
 
 ## Explicit multiple connections
 

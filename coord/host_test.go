@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"math"
 	"net"
 	"net/netip"
 	"reflect"
@@ -471,6 +472,45 @@ func TestHostInvalidArguments(t *testing.T) {
 			}
 			for _, sig := range local {
 				_ = sig.Close()
+			}
+		})
+	}
+}
+
+func TestPairRejectsUnusableSignalKeys(t *testing.T) {
+	h := testHost(t, HostConfig{NoObserver: true, Policy: holepunch.PolicyFuncs{
+		Pair: func(context.Context, holepunch.PeerID, holepunch.PeerID) error {
+			t.Error("invalid signal reached policy")
+			return holepunch.ErrDenied
+		},
+	}})
+	for _, name := range []string{"slice", "interface containing slice", "NaN"} {
+		t.Run(name, func(t *testing.T) {
+			for i := range 2 {
+				peers, _ := peerSignals(t, [2]holepunch.PeerID{{1}, {2}})
+				p := peers
+				sig := p[i].Signal
+				switch name {
+				case "slice":
+					p[i].Signal = struct {
+						holepunch.Signal
+						data []byte
+					}{sig, []byte{1}}
+				case "interface containing slice":
+					p[i].Signal = struct {
+						holepunch.Signal
+						data any
+					}{sig, []byte{1}}
+				case "NaN":
+					p[i].Signal = struct {
+						holepunch.Signal
+						data float64
+					}{sig, math.NaN()}
+				}
+				if _, err := h.Pair(ctx(t), p[0], p[1], PairOptions{}); reasonOf(err) != protocol.ReasonInvalidArgument {
+					t.Fatalf("role %d: got %v, want invalid argument", i, err)
+				}
+				checkNoDisclosure(t, peers)
 			}
 		})
 	}

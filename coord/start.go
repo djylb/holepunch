@@ -5,11 +5,11 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
-	"github.com/djylb/holepunch"
 	"math/rand/v2"
 	"slices"
 	"time"
 
+	"github.com/djylb/holepunch"
 	"github.com/djylb/holepunch/internal/ablation"
 	"github.com/djylb/holepunch/internal/life"
 	"github.com/djylb/holepunch/internal/msgframe"

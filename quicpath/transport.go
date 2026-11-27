@@ -203,7 +203,7 @@ func (s *TransportSet) open(parent context.Context, selectRoutes func() ([]int, 
 	return direct, err
 }
 
-func (s *TransportSet) openRoutes(parent context.Context, indices []int) (*Direct, error) {
+func (s *TransportSet) openRoutes(parent context.Context, indices []int) (_ *Direct, err error) {
 	ctx, cancel := context.WithCancelCause(parent)
 	stop := context.AfterFunc(s.ctx, func() { cancel(context.Cause(s.ctx)) })
 	defer func() { stop(); cancel(context.Canceled) }()
@@ -221,6 +221,14 @@ func (s *TransportSet) openRoutes(parent context.Context, indices []int) (*Direc
 	} else {
 		r = s.accept(ctx, indices)
 	}
+	if qc := r.qc; qc != nil {
+		// The opener owns the connection until it is registered with the set.
+		defer func() {
+			if r.qc != nil {
+				err = errors.Join(err, closeResource(func() error { return qc.CloseWithError(codeClosed, "closed") }))
+			}
+		}()
+	}
 	if r.err == nil && s.private && s.role == protocol.RoleResponder {
 		for _, sock := range s.socks {
 			if sock.ln != nil {
@@ -229,7 +237,7 @@ func (s *TransportSet) openRoutes(parent context.Context, indices []int) (*Direc
 			}
 		}
 	}
-	err := life.Cause(parent)
+	err = life.Cause(parent)
 	if err == nil {
 		err = life.Cause(ctx)
 	}
@@ -238,22 +246,21 @@ func (s *TransportSet) openRoutes(parent context.Context, indices []int) (*Direc
 	}
 	var direct *Direct
 	if err == nil {
+		// The connection is closed by the deferred cleanup until the set owns it.
+		//goland:noinspection GoResourceLeak
 		direct = newDirect(s, r.qc, r.index)
 	}
 	s.mu.Lock()
 	if s.terminal != nil {
 		err = s.terminal
-	} else if err == nil {
+	} else if direct != nil {
 		s.conns[direct] = struct{}{}
-	}
-	s.mu.Unlock()
-	if err == nil {
+		r.qc = nil
+		s.mu.Unlock()
 		direct.watch()
 		return direct, nil
 	}
-	if r.qc != nil {
-		err = errors.Join(err, closeResource(func() error { return r.qc.CloseWithError(codeClosed, "closed") }))
-	}
+	s.mu.Unlock()
 	return nil, err
 }
 

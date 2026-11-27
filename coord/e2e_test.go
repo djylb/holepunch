@@ -88,7 +88,7 @@ type tracedSignal struct {
 	trace func(protocol.Message)
 }
 
-func (s tracedSignal) Send(ctx context.Context, b []byte) error {
+func (s *tracedSignal) Send(ctx context.Context, b []byte) error {
 	frame, err := controlwire.ParseMessage(b, nil)
 	if err != nil {
 		return err
@@ -121,7 +121,7 @@ func (w *e2eWorld) punchWith(ids [2]string, hosts [2]*nattest.Host, mappers [2]h
 	)
 	for i, role := range []protocol.Role{protocol.RoleInitiator, protocol.RoleResponder} {
 		cli, srv := w.n.Pipe(nattest.PipeConfig{A: hosts[i], B: w.server, DelayAB: 5 * time.Millisecond, DelayBA: 5 * time.Millisecond})
-		peers[i] = Peer{ID: holepunch.PeerID(ids[i]), Signal: tracedSignal{Signal: holepunch.StreamSignal(srv), trace: func(m protocol.Message) {
+		peers[i] = Peer{ID: holepunch.PeerID(ids[i]), Signal: &tracedSignal{Signal: holepunch.StreamSignal(srv), trace: func(m protocol.Message) {
 			if start, ok := m.(*protocol.PunchStart); ok { // retain the engine's result for comparison after Pair
 				if s, ok := w.c.engine.Lookup(start.SessionID); ok {
 					record.Store(s)

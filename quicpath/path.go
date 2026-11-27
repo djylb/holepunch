@@ -116,10 +116,12 @@ func (p *Path) Wait(ctx context.Context) (*Direct, error) { return p.core().Wait
 // State returns a consistent snapshot of the path.
 func (p *Path) State() PathState { return PathState(p.core().State()) }
 
-// Revoke withdraws authorization and cancels the entire path.
+// Revoke withdraws authorization, stops the path and waits for all owned
+// generations to close. Call it from outside the path's attempt callbacks.
 func (p *Path) Revoke(cause error) { p.core().Revoke(cause) }
 
 // Events returns the ordered stream for the path's single event owner.
+// Its buffer holds two events. A send that finds it full pauses supervision.
 func (p *Path) Events() <-chan PathEvent { return p.core().Events() }
 
 // NetworkChanged invalidates the in-flight attempt and requests a replacement.
