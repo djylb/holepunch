@@ -156,7 +156,7 @@ jobs:
           for m in . standalone quicpath; do
             (cd "$m" && staticcheck -checks all ./... && staticcheck -checks all -tags holepunch_faultinject ./...)
           done
-      # Check struct size while preserving public field order and JSON key order.
+      # Check struct size, including exported structs.
       - name: fieldalignment
         run: make fieldalignment
       - name: 32-bit

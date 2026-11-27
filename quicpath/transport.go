@@ -44,7 +44,6 @@ type TransportSet struct {
 	socks   []*socket
 	tls     *tls.Config
 	timeout time.Duration
-	private bool
 
 	mu        sync.Mutex
 	terminal  error
@@ -53,6 +52,7 @@ type TransportSet struct {
 	conns     map[*Direct]struct{}
 	active    sync.WaitGroup
 	closeOnce sync.Once
+	private   bool
 	closeErr  error
 }
 

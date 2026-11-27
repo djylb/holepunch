@@ -405,18 +405,13 @@ const (
 	SocketLimitIndex                          // remaining wire indexes in the family
 )
 
-// FamilyOutcome is one family of round_result. The field order determines
-// the order of the encoded JSON keys.
-//
-//goland:noinspection GoStructLayout
+// FamilyOutcome is one family of round_result.
 type FamilyOutcome struct {
-	SocketLimit     SocketLimit      `json:"socket_limit,omitempty"`
 	DistinctTargets uint16           `json:"distinct_targets,omitempty"` // distinct destination address/port pairs written this round
 	NewDestinations uint16           `json:"new_destinations,omitempty"` // first successful writes to public socket/destination pairs
 	Reserved        uint32           `json:"reserved,omitempty"`         // initiated packets charged against the round
 	Attempted       uint32           `json:"attempted,omitempty"`        // initiated datagram writes attempted
 	FirstWriteMs    uint32           `json:"first_write_ms,omitempty"`   // go read to first successful initiated write; meaningful with Sent > 0
-	SocketsUsed     uint16           `json:"sockets_used,omitempty"`     // sockets available for stages, including fresh and paced binds
 	Remap           *Remap           `json:"remap,omitempty"`            // the primary socket's new mapping, re-observed this round
 	Family          Family           `json:"family"`
 	SeenFrom        []netip.AddrPort `json:"seen_from,omitempty"` // peer sources seen this round, <= 4
@@ -425,9 +420,11 @@ type FamilyOutcome struct {
 	DistinctPorts   uint16           `json:"distinct_ports"`
 	ICMPUnreach     uint16           `json:"icmp_unreach,omitempty"`
 	BindFailed      uint16           `json:"bind_failed,omitempty"`
-	Rejected        uint16           `json:"rejected,omitempty"` // targets admission refused this round
-	Hit             bool             `json:"hit"`                // a peer success was received
-	PeerSeenUs      bool             `json:"peer_seen_us"`       // a peer_seen about us arrived this round
+	Rejected        uint16           `json:"rejected,omitempty"`     // targets admission refused this round
+	SocketsUsed     uint16           `json:"sockets_used,omitempty"` // sockets available for stages, including fresh and paced binds
+	SocketLimit     SocketLimit      `json:"socket_limit,omitempty"`
+	Hit             bool             `json:"hit"`          // a peer success was received
+	PeerSeenUs      bool             `json:"peer_seen_us"` // a peer_seen about us arrived this round
 	BudgetHit       bool             `json:"budget_hit,omitempty"`
 	Drift           bool             `json:"drift,omitempty"`
 	// Halted: the side stopped initiating in this family for the rest of

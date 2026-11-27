@@ -45,11 +45,11 @@ type Direct struct {
 	mu        sync.Mutex
 	err       error
 	stopWatch func() bool
-	confirmed bool
 	at        time.Time
 	onConfirm func()
 	onEnd     func(bool)
 	notice    chan struct{}
+	confirmed bool
 
 	connOnce sync.Once
 	connErr  error

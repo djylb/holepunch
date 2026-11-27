@@ -165,8 +165,8 @@ func TestFamilyOutcomeJSONFieldOrder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const want = `{"socket_limit":1,"reserved":3,"family":"udp4","sent":1,"recv":0,` +
-		`"distinct_ports":0,"hit":true,"peer_seen_us":false}`
+	const want = `{"reserved":3,"family":"udp4","sent":1,"recv":0,` +
+		`"distinct_ports":0,"socket_limit":1,"hit":true,"peer_seen_us":false}`
 	if string(got) != want {
 		t.Errorf("FamilyOutcome JSON = %s, want %s", got, want)
 	}

@@ -61,12 +61,12 @@ type Event[T Handle] struct {
 
 type State[T Handle] struct {
 	Current      T
+	Err          error
 	Generation   uint64
+	BlockedCount uint64
 	Failures     int
 	Blocked      bool
-	BlockedCount uint64
 	Closed       bool
-	Err          error
 }
 
 type Config[T Handle, E any] struct {

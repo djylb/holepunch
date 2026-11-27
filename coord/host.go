@@ -26,20 +26,20 @@ type HostConfig struct {
 	Env            holepunch.Env
 	Policy         holepunch.Policy
 	Base           net.PacketConn
-	BasePort       uint16
 	PortCount      int
 	PublicAddrs    []netip.Addr
 	Groups         []natprobe.ObserverGroup
 	STUN           []string
-	NoExtraReply   bool
-	NoObserver     bool
-	Targets        TargetPolicy
 	Timeouts       protocol.Timeouts
 	Limits         Limits
 	TTL            TTLConfig
-	Budget         BudgetConfig
-	NoWarm         bool
 	MaxPeerIDBytes int
+	BasePort       uint16
+	NoExtraReply   bool
+	NoObserver     bool
+	Targets        TargetPolicy
+	NoWarm         bool
+	Budget         BudgetConfig
 }
 
 // Peer binds an authenticated identity to this attempt's exclusive channel.
@@ -233,7 +233,7 @@ func (h *Host) Pair(ctx context.Context, a, b Peer, opt PairOptions) (res PairRe
 	for i, sig := range sigs {
 		// A comparable value containing NaN also fails to identify its map entry.
 		//goland:noinspection GoDfaConstantCondition
-		valid[i] = !life.IsNil(sig) && reflect.ValueOf(sig).Comparable() && sig == sig
+		valid[i] = !life.IsNil(sig) && reflect.ValueOf(sig).Comparable() && sig == sig //nolint:gocritic,revive // NaN makes the comparison false.
 	}
 	if valid[0] && valid[1] && sigs[0] == sigs[1] {
 		sigs[1] = nil

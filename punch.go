@@ -56,21 +56,21 @@ type SocketOptions struct {
 	LocalAddrs []netip.Addr
 	// LocalInterface selects the primary sockets' interface by name.
 	LocalInterface string
-	// LocalPort pins the primary port of each family. Zero chooses an ephemeral port.
-	LocalPort uint16
+	// PortMapper enables external mappings. Each successful session owns its releases.
+	PortMapper PortMapper
+	// Limits tightens the coordinator's protocol probing policy.
+	Limits *protocol.Policy
 	// MaxPaths is the maximum number of confirmed paths to retain. Zero selects
 	// one. Explicit values range from one through protocol.MaxPaths.
 	MaxPaths int
+	// LocalPort pins the primary port of each family. Zero chooses an ephemeral port.
+	LocalPort uint16
 	// ThirdPartySTUN permits queries to STUN servers announced by the coordinator.
 	ThirdPartySTUN bool
 	// AcceptSTUNEnvelope accepts authenticated ciphertext in an older STUN envelope.
 	AcceptSTUNEnvelope bool
 	// ExcludeOverlay omits overlay candidates from announcements and attempts.
 	ExcludeOverlay bool
-	// PortMapper enables external mappings. Each successful session owns its releases.
-	PortMapper PortMapper
-	// Limits tightens the coordinator's protocol probing policy.
-	Limits *protocol.Policy
 }
 
 // Options configures one UDP attempt. Set ExpectRole to bind it to a role

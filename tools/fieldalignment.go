@@ -6,7 +6,6 @@ package main
 import (
 	"encoding/json"
 	"fmt"
-	"go/ast"
 	"os"
 	"os/exec"
 	"slices"
@@ -43,8 +42,7 @@ func check(tags string) error {
 	var findings []string
 	for _, pkg := range packages {
 		for _, d := range pkg["fieldalignment"] {
-			name, detail, _ := strings.Cut(d.Message, " ")
-			if ast.IsExported(name) || strings.Contains(detail, "leading bytes of pointer data") {
+			if strings.Contains(d.Message, "leading bytes of pointer data") {
 				continue
 			}
 			findings = append(findings, d.Posn+": "+d.Message)

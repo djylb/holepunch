@@ -65,10 +65,10 @@ type Endpoint struct {
 	owned      map[io.Closer]struct{}
 	generation uint64
 	diag       EndpointDiag
-	skipOnce   bool
-	closed     bool
 	active     sync.WaitGroup
 	closeOnce  sync.Once
+	skipOnce   bool
+	closed     bool
 	closeErr   error
 }
 

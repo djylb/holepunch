@@ -45,12 +45,12 @@ type PathEvent struct {
 // PathState is an instantaneous snapshot. Current is a borrowed handle.
 type PathState struct {
 	Current      *Direct
+	Err          error
 	Generation   uint64
+	BlockedCount uint64
 	Failures     int
 	Blocked      bool
-	BlockedCount uint64
 	Closed       bool
-	Err          error
 }
 
 // Path owns the attempts and live generations of one pairing intent.

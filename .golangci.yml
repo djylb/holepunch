@@ -104,8 +104,6 @@ linters:
     govet:
       enable-all: true
       disable:
-        # make fieldalignment checks the size of unexported structs.
-        - fieldalignment
         # Shadowing err in a nested scope is idiomatic Go.
         - shadow
     gocritic:
@@ -204,6 +202,9 @@ linters:
   exclusions:
     generated: strict
     rules:
+      # Only reorder fields when doing so reduces the size of the struct.
+      - text: "fieldalignment: .* leading bytes of pointer data"
+        linters: [govet]
       # Test-only code: fixtures read from paths, tools are spawned,
       # loopback TLS skips verification, servers are short-lived.
       - path: _test\.go$
