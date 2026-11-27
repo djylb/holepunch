@@ -36,72 +36,86 @@ func NewRouteID() RouteID {
 }
 
 // IsZero reports whether t is unset.
+// The value receiver makes this method available on values as well as pointers.
 //
 //goland:noinspection GoMixedReceiverTypes
 func (t Token) IsZero() bool { return t == Token{} }
 
 // String hides the token.
+// The value receiver makes this method available on values as well as pointers.
 //
 //goland:noinspection GoMixedReceiverTypes
 func (Token) String() string { return "[token]" }
 
 // GoString hides the token from %#v as well.
+// The value receiver makes this method available on values as well as pointers.
 //
 //goland:noinspection GoMixedReceiverTypes
 func (Token) GoString() string { return "protocol.Token{…}" }
 
 // Format hides the token from every fmt verb.
+// The value receiver makes this method available on values as well as pointers.
 //
 //goland:noinspection GoMixedReceiverTypes
 func (t Token) Format(f fmt.State, _ rune) { _, _ = f.Write([]byte(t.String())) }
 
 // LogValue hides the token from log/slog, which would otherwise use
 // MarshalText.
+// The value receiver makes this method available on values as well as pointers.
 //
 //goland:noinspection GoMixedReceiverTypes
 func (t Token) LogValue() slog.Value { return slog.StringValue(t.String()) }
 
 // MarshalText returns the wire form: base64url without padding.
+// The value receiver makes this method available on values as well as pointers.
 //
 //goland:noinspection GoMixedReceiverTypes
 func (t Token) MarshalText() ([]byte, error) { return encodeKey(t[:]), nil }
 
 // UnmarshalText accepts exactly the canonical base64url of 32 bytes.
+// Decoding uses a pointer receiver to update the value in place.
 //
 //goland:noinspection GoMixedReceiverTypes
 func (t *Token) UnmarshalText(b []byte) error { return decodeKey("token", b, t[:]) }
 
 // IsZero reports whether r is unset.
+// The value receiver makes this method available on values as well as pointers.
 //
 //goland:noinspection GoMixedReceiverTypes
 func (r RouteID) IsZero() bool { return r == RouteID{} }
 
 // String returns the loggable prefix of the route: its first 4 hex digits.
+// The value receiver makes this method available on values as well as pointers.
 //
 //goland:noinspection GoMixedReceiverTypes
 func (r RouteID) String() string { return hex.EncodeToString(r[:2]) }
 
 // GoString keeps %#v to the loggable prefix.
+// The value receiver makes this method available on values as well as pointers.
 //
 //goland:noinspection GoMixedReceiverTypes
 func (r RouteID) GoString() string { return "protocol.RouteID{" + r.String() + "…}" }
 
 // Format keeps every fmt verb to the loggable prefix.
+// The value receiver makes this method available on values as well as pointers.
 //
 //goland:noinspection GoMixedReceiverTypes
 func (r RouteID) Format(f fmt.State, _ rune) { _, _ = f.Write([]byte(r.String())) }
 
 // LogValue keeps log/slog to the loggable prefix.
+// The value receiver makes this method available on values as well as pointers.
 //
 //goland:noinspection GoMixedReceiverTypes
 func (r RouteID) LogValue() slog.Value { return slog.StringValue(r.String()) }
 
 // MarshalText returns the wire form: base64url without padding.
+// The value receiver makes this method available on values as well as pointers.
 //
 //goland:noinspection GoMixedReceiverTypes
 func (r RouteID) MarshalText() ([]byte, error) { return encodeKey(r[:]), nil }
 
 // UnmarshalText accepts exactly the canonical base64url of 16 bytes.
+// Decoding uses a pointer receiver to update the value in place.
 //
 //goland:noinspection GoMixedReceiverTypes
 func (r *RouteID) UnmarshalText(b []byte) error { return decodeKey("route_id", b, r[:]) }

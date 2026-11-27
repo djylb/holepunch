@@ -133,7 +133,7 @@ func newRun(w *world, sides [2]*side, spec sessionSpec) *run {
 			Jitter: spec.ctlJitter, BufferBytes: spec.ctlBuffer[i]})
 		r.pipes[i], r.taps[i], r.spies[i] = cli, newTap(srv), &ctlSpy{PipeConn: cli}
 		r.taps[i].light = spec.lightTaps
-		r.ctx[i], r.stop[i] = context.WithTimeout(parent, sessionCap) //nolint:fatcontext // every side context derives from parent; nothing nests
+		r.ctx[i], r.stop[i] = context.WithTimeout(parent, sessionCap) //nolint:fatcontext // Both sides derive independent contexts from the same parent.
 	}
 	return r
 }

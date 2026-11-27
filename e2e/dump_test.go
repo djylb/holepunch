@@ -105,7 +105,7 @@ func (cr *cellRun) dump(t testing.TB, violations []string, ablationName string) 
 	} else {
 		d.Network = nb.Bytes()
 	}
-	b, err := json.MarshalIndent(d, "", "  ") //nolint:musttag // the dump keys are the Go field names
+	b, err := json.MarshalIndent(d, "", "  ") //nolint:musttag // Nested public result types use their Go field names in the dump.
 	if err != nil {
 		return "", err
 	}

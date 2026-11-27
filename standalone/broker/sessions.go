@@ -146,7 +146,7 @@ func (b *Broker) policy(req OpenRequest, hi HostInfo) (proto.AccessPolicy, error
 	)
 	perr := life.Safe("broker.Authorize", func() {
 		if p, err = b.authorize(req, hi); err != nil {
-			err = fmt.Errorf("%w: %v", ErrRefused, err) //nolint:errorlint // %v on purpose: the callback's error text is read here, inside the recover boundary
+			err = fmt.Errorf("%w: %v", ErrRefused, err) //nolint:errorlint // Only the trusted sentinel enters the chain so callers cannot invoke the hook's error methods.
 		}
 	})
 	if perr != nil {

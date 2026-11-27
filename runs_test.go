@@ -334,11 +334,12 @@ func sentPorts(t *testing.T, n *nattest.Network, h *nattest.Host) map[netip.Addr
 	}
 	var doc struct {
 		Events []struct {
-			Kind     string
-			Src, Dst netip.AddrPort
-		}
+			Kind string         `json:"kind"`
+			Src  netip.AddrPort `json:"src"`
+			Dst  netip.AddrPort `json:"dst"`
+		} `json:"events"`
 	}
-	if err := json.Unmarshal(buf.Bytes(), &doc); err != nil { //nolint:musttag // decodes nattest.Dump by Go field names
+	if err := json.Unmarshal(buf.Bytes(), &doc); err != nil {
 		t.Fatal(err)
 	}
 	own := map[netip.Addr]bool{}

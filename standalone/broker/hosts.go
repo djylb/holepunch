@@ -160,7 +160,7 @@ func (h *Host) notify(ctx context.Context, in proto.Incoming) error {
 	var err error
 	perr := life.Safe("broker.Signal.Notify", func() {
 		if err = h.sig.Notify(ctx, in); err != nil {
-			err = fmt.Errorf("%w: %v", ErrHostNotFound, err) //nolint:errorlint // %v on purpose: the Signal's error text is read here, inside the recover boundary
+			err = fmt.Errorf("%w: %v", ErrHostNotFound, err) //nolint:errorlint // Only the trusted sentinel enters the chain so callers cannot invoke the Signal's error methods.
 		}
 	})
 	if perr != nil {

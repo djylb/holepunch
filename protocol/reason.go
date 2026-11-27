@@ -84,11 +84,13 @@ func reasonClassNames() [5]string {
 }
 
 // String returns the wire name of c.
+// The value receiver makes this method available on values as well as pointers.
 //
 //goland:noinspection GoMixedReceiverTypes
 func (c ReasonClass) String() string { n := reasonClassNames(); return enumString(n[:], uint8(c)) }
 
 // MarshalText encodes c as its name; an out-of-range value is an error.
+// The value receiver makes this method available on values as well as pointers.
 //
 //goland:noinspection GoMixedReceiverTypes
 func (c ReasonClass) MarshalText() ([]byte, error) {
@@ -97,6 +99,7 @@ func (c ReasonClass) MarshalText() ([]byte, error) {
 }
 
 // UnmarshalText accepts exactly the names.
+// Decoding uses a pointer receiver to update the value in place.
 //
 //goland:noinspection GoMixedReceiverTypes
 func (c *ReasonClass) UnmarshalText(b []byte) error {

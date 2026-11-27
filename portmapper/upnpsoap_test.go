@@ -50,7 +50,7 @@ func TestParseSOAPResponse(t *testing.T) {
 // 500 alike; an oversized answer is refused.
 func TestSOAPRequest(t *testing.T) {
 	var action, ctype string
-	var sent http.Header // as the client wrote it: the specification's spelling, not Go's canonical one
+	var sent map[string][]string // raw header keys as the client wrote them
 	var body []byte
 	reply := ""
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -71,8 +71,6 @@ func TestSOAPRequest(t *testing.T) {
 	if err := svc.addPortMapping(context.Background(), 40000, 40001, "192.168.1.2", 3600); err != nil {
 		t.Fatal(err)
 	}
-	//nolint:staticcheck // SA1008: sent is the client-side header as written; the raw "SOAPAction" spelling is what the test pins
-	//lint:ignore SA1008 sent is the client-side header as written: the raw "SOAPAction" spelling is what the test pins
 	if action != `"`+urnWANIP1+`#AddPortMapping"` || !strings.HasPrefix(ctype, "text/xml") || len(sent["SOAPAction"]) != 1 {
 		t.Fatalf("SOAPAction %q, Content-Type %q", action, ctype)
 	}

@@ -17,8 +17,6 @@ import (
 // loopback address to be loopback, and one whose address has a peer
 // (IFA_ADDRESS ≠ IFA_LOCAL) to be point-to-point; names come from the IPv4
 // labels.
-//
-//holepunch:netimpl
 func interfacesFallback() ([]net.Interface, [][]netip.Prefix, error) {
 	msgs, err := dumpAddrs()
 	if err != nil {

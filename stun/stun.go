@@ -96,14 +96,13 @@ func AppendBindingResponse(dst []byte, id TransactionID, mapped netip.AddrPort) 
 	binary.BigEndian.PutUint16(a[6:], mapped.Port()^uint16(MagicCookie>>16))
 	key := xorKey(id)
 	if fam == familyV4 {
-		b := ip.As4()
-		copy(a[8:], b[:])
+		for i, octet := range ip.As4() {
+			a[8+i] = octet ^ key[i]
+		}
 	} else {
-		b := ip.As16()
-		copy(a[8:], b[:])
-	}
-	for i := range size - 4 {
-		a[8+i] ^= key[i] //nolint:gosec // G602: key holds 16 bytes and size-4 is at most 16
+		for i, octet := range ip.As16() {
+			a[8+i] = octet ^ key[i]
+		}
 	}
 	return append(dst, a[:4+size]...)
 }

@@ -226,16 +226,19 @@ func confNames() [4]string { return [4]string{"none", "low", "medium", "high"} }
 func triNames() [3]string  { return [3]string{"unknown", "false", "true"} }
 
 // String returns the wire name of m.
+// The value receiver makes this method available on values as well as pointers.
 //
 //goland:noinspection GoMixedReceiverTypes
 func (m Mapping) String() string { n := mappingNames(); return enumString(n[:], uint8(m)) }
 
 // Valid reports whether m is a defined value.
+// The value receiver makes this method available on values as well as pointers.
 //
 //goland:noinspection GoMixedReceiverTypes
 func (m Mapping) Valid() bool { return m <= MapAPDM }
 
 // MarshalText encodes m as its wire name; an out-of-range value is an error.
+// The value receiver makes this method available on values as well as pointers.
 //
 //goland:noinspection GoMixedReceiverTypes
 func (m Mapping) MarshalText() ([]byte, error) {
@@ -244,6 +247,7 @@ func (m Mapping) MarshalText() ([]byte, error) {
 }
 
 // UnmarshalText accepts exactly the wire names.
+// Decoding uses a pointer receiver to update the value in place.
 //
 //goland:noinspection GoMixedReceiverTypes
 func (m *Mapping) UnmarshalText(b []byte) error {
@@ -252,16 +256,19 @@ func (m *Mapping) UnmarshalText(b []byte) error {
 }
 
 // String returns the wire name of f.
+// The value receiver makes this method available on values as well as pointers.
 //
 //goland:noinspection GoMixedReceiverTypes
 func (f Filtering) String() string { n := filteringNames(); return enumString(n[:], uint8(f)) }
 
 // Valid reports whether f is a defined value.
+// The value receiver makes this method available on values as well as pointers.
 //
 //goland:noinspection GoMixedReceiverTypes
 func (f Filtering) Valid() bool { return f <= FiltNotPDF }
 
 // MarshalText encodes f as its wire name; an out-of-range value is an error.
+// The value receiver makes this method available on values as well as pointers.
 //
 //goland:noinspection GoMixedReceiverTypes
 func (f Filtering) MarshalText() ([]byte, error) {
@@ -270,6 +277,7 @@ func (f Filtering) MarshalText() ([]byte, error) {
 }
 
 // UnmarshalText accepts exactly the wire names.
+// Decoding uses a pointer receiver to update the value in place.
 //
 //goland:noinspection GoMixedReceiverTypes
 func (f *Filtering) UnmarshalText(b []byte) error {
@@ -278,16 +286,19 @@ func (f *Filtering) UnmarshalText(b []byte) error {
 }
 
 // String returns the wire name of a.
+// The value receiver makes this method available on values as well as pointers.
 //
 //goland:noinspection GoMixedReceiverTypes
 func (a PortAlloc) String() string { n := portAllocNames(); return enumString(n[:], uint8(a)) }
 
 // Valid reports whether a is a defined value.
+// The value receiver makes this method available on values as well as pointers.
 //
 //goland:noinspection GoMixedReceiverTypes
 func (a PortAlloc) Valid() bool { return a <= AllocPreserveFresh }
 
 // MarshalText encodes a as its wire name; an out-of-range value is an error.
+// The value receiver makes this method available on values as well as pointers.
 //
 //goland:noinspection GoMixedReceiverTypes
 func (a PortAlloc) MarshalText() ([]byte, error) {
@@ -296,6 +307,7 @@ func (a PortAlloc) MarshalText() ([]byte, error) {
 }
 
 // UnmarshalText accepts exactly the wire names.
+// Decoding uses a pointer receiver to update the value in place.
 //
 //goland:noinspection GoMixedReceiverTypes
 func (a *PortAlloc) UnmarshalText(b []byte) error {
@@ -304,16 +316,19 @@ func (a *PortAlloc) UnmarshalText(b []byte) error {
 }
 
 // String returns the wire name of c.
+// The value receiver makes this method available on values as well as pointers.
 //
 //goland:noinspection GoMixedReceiverTypes
 func (c Conf) String() string { n := confNames(); return enumString(n[:], uint8(c)) }
 
 // Valid reports whether c is a defined value.
+// The value receiver makes this method available on values as well as pointers.
 //
 //goland:noinspection GoMixedReceiverTypes
 func (c Conf) Valid() bool { return c <= ConfHigh }
 
 // MarshalText encodes c as its wire name; an out-of-range value is an error.
+// The value receiver makes this method available on values as well as pointers.
 //
 //goland:noinspection GoMixedReceiverTypes
 func (c Conf) MarshalText() ([]byte, error) {
@@ -322,6 +337,7 @@ func (c Conf) MarshalText() ([]byte, error) {
 }
 
 // UnmarshalText accepts exactly the wire names.
+// Decoding uses a pointer receiver to update the value in place.
 //
 //goland:noinspection GoMixedReceiverTypes
 func (c *Conf) UnmarshalText(b []byte) error {
@@ -330,16 +346,19 @@ func (c *Conf) UnmarshalText(b []byte) error {
 }
 
 // String returns the wire name of t.
+// The value receiver makes this method available on values as well as pointers.
 //
 //goland:noinspection GoMixedReceiverTypes
 func (t Tri) String() string { n := triNames(); return enumString(n[:], uint8(t)) }
 
 // Valid reports whether t is a defined value.
+// The value receiver makes this method available on values as well as pointers.
 //
 //goland:noinspection GoMixedReceiverTypes
 func (t Tri) Valid() bool { return t <= TriTrue }
 
 // MarshalText encodes t as its wire name; an out-of-range value is an error.
+// The value receiver makes this method available on values as well as pointers.
 //
 //goland:noinspection GoMixedReceiverTypes
 func (t Tri) MarshalText() ([]byte, error) {
@@ -348,6 +367,7 @@ func (t Tri) MarshalText() ([]byte, error) {
 }
 
 // UnmarshalText accepts exactly the wire names.
+// Decoding uses a pointer receiver to update the value in place.
 //
 //goland:noinspection GoMixedReceiverTypes
 func (t *Tri) UnmarshalText(b []byte) error {

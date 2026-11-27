@@ -5,8 +5,8 @@ package udpsock
 import "syscall"
 
 // hopOption is the socket option holding the unicast TTL of the family. The
-// names are the same on Unix and Windows (where both values are 4).
-func hopOption(v6 bool) (level, opt int) { //nolint:nolintlint,unparam // unparam fires only where opt is constant: opt is 4 for both families on darwin and windows only; Linux has IP_TTL 2 and IPV6_UNICAST_HOPS 16
+// names are the same on Unix and Windows.
+func hopOption(v6 bool) (level, opt int) { //nolint:nolintlint,unparam // The option numbers coincide on some systems, but Linux needs a different option for each family.
 	if v6 {
 		return syscall.IPPROTO_IPV6, syscall.IPV6_UNICAST_HOPS
 	}

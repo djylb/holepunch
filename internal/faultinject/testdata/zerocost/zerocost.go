@@ -11,6 +11,7 @@ import (
 )
 
 // Hot is a hot path guarded by an injection point.
+// TestPointCompilesAway inspects its compiled instructions without calling it.
 //
 //goland:noinspection GoUnusedExportedFunction
 func Hot(c io.Closer) error {

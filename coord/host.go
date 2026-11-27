@@ -233,7 +233,7 @@ func (h *Host) Pair(ctx context.Context, a, b Peer, opt PairOptions) (res PairRe
 	for i, sig := range sigs {
 		// A comparable value containing NaN also fails to identify its map entry.
 		//goland:noinspection GoDfaConstantCondition
-		valid[i] = !life.IsNil(sig) && reflect.ValueOf(sig).Comparable() && sig == sig //nolint:gocritic,revive // NaN makes the comparison false.
+		valid[i] = !life.IsNil(sig) && reflect.ValueOf(sig).Comparable() && sig == sig //nolint:gocritic,revive // A signal containing NaN cannot be looked up as a map key.
 	}
 	if valid[0] && valid[1] && sigs[0] == sigs[1] {
 		sigs[1] = nil

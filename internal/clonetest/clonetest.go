@@ -169,5 +169,5 @@ func valueOf(v reflect.Value) any {
 	if v.CanInterface() {
 		return v.Interface()
 	}
-	return reflect.NewAt(v.Type(), unsafe.Pointer(v.UnsafeAddr())).Elem().Interface() //nolint:gosec // G103: test helper that fills unexported fields through reflection
+	return reflect.NewAt(v.Type(), unsafe.Pointer(v.UnsafeAddr())).Elem().Interface() //nolint:gosec // G103: The test helper reads unexported fields to verify the clone.
 }

@@ -152,8 +152,6 @@ func (systemNetwork) ListenPacket(ctx context.Context, network string, laddr net
 
 // InterfaceAddrs lists the OS interfaces with their addresses
 // (hostaddr.Interfaces).
-//
-//holepunch:netimpl
 func (systemNetwork) InterfaceAddrs() ([]net.Interface, [][]netip.Prefix, error) {
 	return hostaddr.Interfaces()
 }

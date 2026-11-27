@@ -506,7 +506,7 @@ func TestNew(t *testing.T) {
 		{},
 		{Server: "no-port"},
 		{Server: "h:1", HandshakeTimeout: -1},
-		{Dial: func(context.Context) (net.Conn, error) { return nil, nil }}, //nolint:nilnil // only the Dial's presence matters: New rejects the config for the missing Server
+		{Dial: func(context.Context) (net.Conn, error) { return nil, errors.ErrUnsupported }},
 	} {
 		if _, err := client.New(cfg); err == nil {
 			t.Fatalf("%+v accepted", cfg)

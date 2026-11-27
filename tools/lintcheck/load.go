@@ -157,7 +157,7 @@ func (m *module) loadPackage(dir string) (*pkg, error) {
 		}
 		af, err := parser.ParseFile(m.fset, filepath.Join(dir, name), nil, parser.ParseComments|parser.SkipObjectResolution)
 		if err != nil {
-			return &pkg{dir: dir, rel: p.rel, path: p.path, library: p.library, err: err}, nil //nolint:nilerr // the parse error is the package's diagnostic (pkg.err), not a load failure
+			return &pkg{dir: dir, rel: p.rel, path: p.path, library: p.library, err: err}, nil //nolint:nilerr // Keeping the parse diagnostic on the package lets loading continue for other packages.
 		}
 		f := newFile(af)
 		switch {

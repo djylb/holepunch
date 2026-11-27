@@ -40,8 +40,8 @@ func natpmpError(code uint16) error {
 }
 
 // natpmpHeader checks the common answer header. ok=false means b does not
-// answer opcode op.
-func natpmpHeader(b []byte, op byte, size int) (ok bool, err error) {
+// answer opcode op. Callers check the length of the opcode-specific payload.
+func natpmpHeader(b []byte, op byte) (ok bool, err error) {
 	if len(b) >= 2 && b[0] != natpmpVersion && b[1] >= natpmpOpReply {
 		return false, errNATPMPUnsupported // for example a PCP server's UNSUPP_VERSION
 	}
@@ -51,17 +51,17 @@ func natpmpHeader(b []byte, op byte, size int) (ok bool, err error) {
 	if code := binary.BigEndian.Uint16(b[2:4]); code != 0 {
 		return false, natpmpError(code)
 	}
-	return len(b) >= size, nil
+	return true, nil
 }
 
 func buildNATPMPExternal() []byte { return []byte{natpmpVersion, natpmpOpExternal} }
 
 func parseNATPMPExternal(b []byte) (netip.Addr, bool, error) {
-	ok, err := natpmpHeader(b, natpmpOpExternal, natpmpExtRespLen)
-	if !ok || err != nil {
+	ok, err := natpmpHeader(b, natpmpOpExternal)
+	if !ok || err != nil || len(b) < natpmpExtRespLen {
 		return netip.Addr{}, false, err
 	}
-	return netip.AddrFrom4([4]byte(b[8:12])), true, nil //nolint:gosec // G602: natpmpHeader checked the length of b
+	return netip.AddrFrom4([4]byte(b[8:12])), true, nil
 }
 
 func buildNATPMPMap(internalPort, suggestedPort uint16, lifetime uint32) []byte {
@@ -77,14 +77,14 @@ func buildNATPMPMap(internalPort, suggestedPort uint16, lifetime uint32) []byte 
 // parseNATPMPMap returns the mapped external port and the granted lifetime
 // from the answer to a map request for internalPort.
 func parseNATPMPMap(b []byte, internalPort uint16) (external uint16, lifetime uint32, ok bool, err error) {
-	ok, err = natpmpHeader(b, natpmpOpMapUDP, natpmpMapRespLen)
-	if !ok || err != nil {
+	ok, err = natpmpHeader(b, natpmpOpMapUDP)
+	if !ok || err != nil || len(b) < natpmpMapRespLen {
 		return 0, 0, false, err
 	}
 	if binary.BigEndian.Uint16(b[8:10]) != internalPort {
 		return 0, 0, false, nil
 	}
-	return binary.BigEndian.Uint16(b[10:12]), binary.BigEndian.Uint32(b[12:16]), true, nil //nolint:gosec // G602: natpmpHeader checked the length of b
+	return binary.BigEndian.Uint16(b[10:12]), binary.BigEndian.Uint32(b[12:16]), true, nil
 }
 
 // natpmpProbe is a gateway that answered the external address request, the
