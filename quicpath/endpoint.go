@@ -170,6 +170,8 @@ func connect(ctx context.Context, sess *holepunch.Session, tlsConf *tls.Config, 
 // responder's transport keeps listening, and a connection the peer opened
 // on another path of the same socket waits for the next Accept on that
 // path (the newest one per path; an older one is closed).
+//
+//goland:noinspection GoStructLayout
 type Endpoint struct {
 	sess    *holepunch.Session
 	role    protocol.Role
@@ -180,18 +182,17 @@ type Endpoint struct {
 	quic    *quic.Config // the caller's (a copy); nil for none
 	timeout time.Duration
 
-	mu      sync.Mutex
-	conns   map[*Conn]struct{}
-	workers *life.Group
+	mu               sync.Mutex
+	conns            map[*Conn]struct{}
+	listenersStopped bool // guarded by mu
+	closed           bool // guarded by mu
+	workers          *life.Group
 
 	initializers sync.WaitGroup // listener attempts started under mu
 	cleanupErr   error          // protected by mu
 	dialers      sync.WaitGroup // started under mu before Close
 	closeOnce    sync.Once
-
-	listenersStopped bool // guarded by mu
-	closed           bool // guarded by mu
-	closeErr         error
+	closeErr     error
 }
 
 // DialAny dials the primary path first, then confirmed alternatives within

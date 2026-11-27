@@ -89,12 +89,11 @@ type FamilyReport struct {
 	// without a mapping, so punch_ready will carry none either.
 	PortMapFailed bool         `json:"port_map_failed,omitempty"`
 	LocalAddrs    []netip.Addr `json:"local_addrs,omitempty"` // <= 16; overlay addresses left out
-	// Overlay are the host's addresses of the family on overlay, tunnel and
-	// virtual-bridge interfaces
-	// and in 100.64/10, on which the primary socket also listens: they are
-	// candidates of their own kind, never LAN ones. Empty when the client
-	// excludes them or binds its primary
-	// socket to one address; <= 2.
+	// Overlay are the host's addresses of the family classified as overlay
+	// by hostaddr.IsOverlay, including addresses in 100.64.0.0/10. The primary
+	// socket listens on them and they form a separate class of candidates.
+	// Empty when the client excludes them or binds its primary socket to one
+	// address; <= 2.
 	Overlay []netip.Addr `json:"overlay,omitempty"`
 	Traits  Traits       `json:"traits"` // client provisional; the server recomputes
 }
@@ -406,26 +405,29 @@ const (
 	SocketLimitIndex                          // remaining wire indexes in the family
 )
 
-// FamilyOutcome is one family of round_result.
+// FamilyOutcome is one family of round_result. The field order determines
+// the order of the encoded JSON keys.
+//
+//goland:noinspection GoStructLayout
 type FamilyOutcome struct {
-	Family          Family           `json:"family"`
-	Remap           *Remap           `json:"remap,omitempty"`     // the primary socket's new mapping, re-observed this round
-	SeenFrom        []netip.AddrPort `json:"seen_from,omitempty"` // peer sources seen this round, <= 4
-	Sent            uint32           `json:"sent"`
-	Recv            uint32           `json:"recv"`
+	SocketLimit     SocketLimit      `json:"socket_limit,omitempty"`
+	DistinctTargets uint16           `json:"distinct_targets,omitempty"` // distinct destination address/port pairs written this round
+	NewDestinations uint16           `json:"new_destinations,omitempty"` // first successful writes to public socket/destination pairs
 	Reserved        uint32           `json:"reserved,omitempty"`         // initiated packets charged against the round
 	Attempted       uint32           `json:"attempted,omitempty"`        // initiated datagram writes attempted
 	FirstWriteMs    uint32           `json:"first_write_ms,omitempty"`   // go read to first successful initiated write; meaningful with Sent > 0
-	DistinctTargets uint16           `json:"distinct_targets,omitempty"` // distinct destination address/port pairs written this round
-	NewDestinations uint16           `json:"new_destinations,omitempty"` // first successful writes to public socket/destination pairs
 	SocketsUsed     uint16           `json:"sockets_used,omitempty"`     // sockets available for stages, including fresh and paced binds
+	Remap           *Remap           `json:"remap,omitempty"`            // the primary socket's new mapping, re-observed this round
+	Family          Family           `json:"family"`
+	SeenFrom        []netip.AddrPort `json:"seen_from,omitempty"` // peer sources seen this round, <= 4
+	Sent            uint32           `json:"sent"`
+	Recv            uint32           `json:"recv"`
 	DistinctPorts   uint16           `json:"distinct_ports"`
 	ICMPUnreach     uint16           `json:"icmp_unreach,omitempty"`
 	BindFailed      uint16           `json:"bind_failed,omitempty"`
 	Rejected        uint16           `json:"rejected,omitempty"` // targets admission refused this round
-	SocketLimit     SocketLimit      `json:"socket_limit,omitempty"`
-	Hit             bool             `json:"hit"`          // a peer success was received
-	PeerSeenUs      bool             `json:"peer_seen_us"` // a peer_seen about us arrived this round
+	Hit             bool             `json:"hit"`                // a peer success was received
+	PeerSeenUs      bool             `json:"peer_seen_us"`       // a peer_seen about us arrived this round
 	BudgetHit       bool             `json:"budget_hit,omitempty"`
 	Drift           bool             `json:"drift,omitempty"`
 	// Halted: the side stopped initiating in this family for the rest of

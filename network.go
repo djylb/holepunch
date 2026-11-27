@@ -75,10 +75,11 @@ type Network interface {
 	// index, each one's addresses with their prefixes, as
 	// hostaddr.Interfaces does. The library classifies them with
 	// hostaddr.Classify, from the name and the flags net.FlagUp,
-	// net.FlagLoopback and net.FlagPointToPoint: overlay addresses —
-	// tunnel interfaces and shared address space — are kept
-	// apart from the LAN ones (Options.ExcludeOverlay), and
-	// Options.LocalInterface is looked up by name. SystemNetwork's works on
+	// net.FlagLoopback and net.FlagPointToPoint. Overlay addresses
+	// identified by hostaddr.IsOverlay, including addresses in
+	// 100.64.0.0/10, are kept apart from the LAN ones
+	// (Options.ExcludeOverlay). Options.LocalInterface is looked up by name.
+	// SystemNetwork's implementation works on
 	// Android 11 and later too (hostaddr.Interfaces), where an interface
 	// may then have no name. On failure the session runs without LAN and
 	// overlay addresses and Diagnostics.Warn carries

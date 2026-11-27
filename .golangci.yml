@@ -104,8 +104,8 @@ linters:
     govet:
       enable-all: true
       disable:
-        # Field order groups related state; struct sizes are checked with the
-        # standalone fieldalignment tool when layout matters.
+        # Checked on its own as fieldalignment. Its CI step excludes pointer-byte
+        # reports so fields can keep their order of meaning.
         - fieldalignment
         # Shadowing err in a nested scope is idiomatic Go.
         - shadow

@@ -1,11 +1,12 @@
 # quicpath
 
-`github.com/djylb/holepunch/quicpath` runs QUIC
+`github.com/djylb/holepunch/quicpath` runs QUIC ([quic-go](https://github.com/quic-go/quic-go))
 on the UDP sockets a `holepunch.Session` hands over: one QUIC connection — a
 pipe — per confirmed path, mutually authenticated with certificate pins that
 travel through the coordinator.
 
-It is a separate module so that the holepunch module can be used without a QUIC implementation.
+It is a separate module so that the holepunch module does not depend on
+quic-go.
 
 ```sh
 go get github.com/djylb/holepunch/quicpath
@@ -126,7 +127,7 @@ requests to open a fresh session for that peer.
 `Conn.Done()` is closed when the pipe dies and `Conn.Err()` says why:
 `ErrIdleTimeout` (the path went silent), `ErrPeerClosed` (the peer closed or
 reset the connection), `ErrClosed` (closed on this side) — each wrapping
-the underlying QUIC error — or the underlying error itself. An upper layer watches `Done`
+quic-go's own error — or quic-go's error as is. An upper layer watches `Done`
 and replaces or drops the pipe.
 
 ## Several paths

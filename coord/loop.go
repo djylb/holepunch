@@ -12,16 +12,16 @@ import (
 	"github.com/djylb/holepunch/protocol"
 )
 
-// effects are actions decided under the session mutex and carried out after
-// it is released, in this order.
+// effects are actions decided under the session mutex. Session.apply
+// runs them after releasing the mutex.
 type effects struct {
 	// sendErr is each link's first failed send; it is examined outside the
 	// mutex, and a full write queue loses the link (stalled).
 	sendErr     [2]error
 	close       []*link       // lost links to close
-	extend      time.Duration // renew the natprobe handle (sandwich: past the latest punch deadline)
-	sink        bool          // attach the sandwich sink to the handle
 	closeHandle bool          // the natprobe handle is no longer needed
+	sink        bool          // attach the sandwich sink to the handle
+	extend      time.Duration // renew the natprobe handle (sandwich: past the latest punch deadline)
 	term        *terminal
 }
 

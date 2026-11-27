@@ -163,7 +163,8 @@ func IsOverlay(ifc net.Interface, a netip.Addr) bool {
 }
 
 // OverlayName reports whether an interface name marks a tunnel or overlay
-// interface. It compares known device-name prefixes case-insensitively.
+// interface. It matches the prefixes "tailscale", "utun", "wg", "zt",
+// "zerotier" and "tun" case-insensitively.
 func OverlayName(name string) bool {
 	name = strings.ToLower(name)
 	for _, p := range [...]string{"tailscale", "utun", "wg", "zt", "zerotier", "tun"} {

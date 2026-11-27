@@ -160,6 +160,18 @@ func normalize(t testing.TB, m Message) bool {
 // deref returns the message value behind a pointer returned by Decode.
 func deref(m Message) Message { return reflect.ValueOf(m).Elem().Interface().(Message) }
 
+func TestFamilyOutcomeJSONFieldOrder(t *testing.T) {
+	got, err := json.Marshal(FamilyOutcome{SocketLimit: SocketLimitClass, Reserved: 3, Family: FamilyUDP4, Sent: 1, Hit: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = `{"socket_limit":1,"reserved":3,"family":"udp4","sent":1,"recv":0,` +
+		`"distinct_ports":0,"hit":true,"peer_seen_us":false}`
+	if string(got) != want {
+		t.Errorf("FamilyOutcome JSON = %s, want %s", got, want)
+	}
+}
+
 // TestRoundTripAllMessages: every field of every message survives
 // Marshal → Unmarshal.
 func TestRoundTripAllMessages(t *testing.T) {

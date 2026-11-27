@@ -40,8 +40,17 @@ const (
 )
 
 // Options configures Punch. The zero value is usable when the control
-// connection is TLS (see ControlSecurity).
+// connection is TLS (see ControlSecurity). Its fields keep their public order.
+//
+//goland:noinspection GoStructLayout
 type Options struct {
+	// ThirdPartySTUN permits plaintext mapping queries to the STUN servers
+	// explicitly listed by the coordinator.
+	ThirdPartySTUN bool
+	// AcceptSTUNEnvelope accepts authenticated packets from older peers and
+	// observers that enclose ciphertext in a STUN flow opener. All outgoing
+	// holepunch packets use native encryption, including replies.
+	AcceptSTUNEnvelope bool
 	// LocalAddr is the preferred local IP of its family's primary socket;
 	// the zero value binds every address.
 	LocalAddr netip.Addr
@@ -61,10 +70,10 @@ type Options struct {
 	// (protocol.Tighten).
 	Policy *protocol.Policy
 	// ExcludeOverlay leaves the host's overlay addresses out of the
-	// session. Addresses on tunnel and overlay interfaces and in 100.64/10 are neither
-	// reported to the peer nor aimed at. The
-	// zero value includes them, ranked below the public and LAN paths: an
-	// overlay path wins only when nothing else answers or when its RTT is
+	// session. Addresses classified by hostaddr.IsOverlay, including
+	// addresses in 100.64.0.0/10, are neither reported to the peer
+	// nor aimed at. The zero value includes them below public and LAN paths:
+	// an overlay path wins only when nothing else answers or when its RTT is
 	// at most 0.8 × the best other one, and Result.Path.Kind says so.
 	// Measurements that must not go through a tunnel exclude them.
 	ExcludeOverlay bool
@@ -83,13 +92,6 @@ type Options struct {
 	// the slow birthday — up to about a minute, many sockets opened slowly.
 	// Without it every session runs interactive.
 	AcceptBackground bool
-	// ThirdPartySTUN permits plaintext mapping queries to the STUN servers
-	// explicitly listed by the coordinator.
-	ThirdPartySTUN bool
-	// AcceptSTUNEnvelope accepts authenticated packets from older peers and
-	// observers that enclose ciphertext in a STUN flow opener. All outgoing
-	// holepunch packets use native encryption, including replies.
-	AcceptSTUNEnvelope bool
 	// LocalPort pins the local port of the primary sockets, one per family,
 	// on LocalAddr or the preferred interface; 0 lets the system choose.
 	// The other sockets — the second probe socket among them — keep
