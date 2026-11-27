@@ -133,4 +133,15 @@ for i := range ep.Paths() {
 }
 ```
 
-A path whose pipe died can carry a new one: dial and accept it again.
+Keep this endpoint when a pipe fails. For the initial authenticated
+connection the initiator can call `ep.DialAny(ctx)` and the responder
+`ep.AcceptAny(ctx)`. For a replacement call `ep.DialBackup(ctx, previous)`
+while the peer calls `ep.AcceptAny(ctx)`. Each operation has one total
+transport timeout. The dial skips the previous socket and remote address
+combination. `ErrNoBackup` means the session has no confirmed alternative.
+
+Use the relay while checking the replacement with an application-level
+request and response. If the attempt fails, open a fresh control stream
+through the peer's shared `holepunch.PeerRetry`. Individual pipe closure
+releases that connection. Closing the endpoint releases every socket and
+mapping in the punched session.

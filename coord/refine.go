@@ -49,7 +49,7 @@ func (s *Session) refine(r int) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		st := &s.st
-		if st.state == StateClosed || st.reports[r] == nil || st.plan.warm[r] != WarmHit || !st.plan.planned {
+		if st.state == StateClosed || st.reports[r] == nil || !st.plan.warm[r].early() || !st.plan.planned {
 			return false
 		}
 		in = refineIn{r: r, gen: st.plan.gen, report: *st.reports[r], views: [2]protocol.PeerView{st.plan.views[0].Clone(), st.plan.views[1].Clone()},
@@ -64,7 +64,7 @@ func (s *Session) refine(r int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	st := &s.st
-	if st.state == StateClosed || st.plan.warm[r] != WarmHit {
+	if st.state == StateClosed || !st.plan.warm[r].early() {
 		return
 	}
 	if out.raw.Families != nil {
@@ -72,6 +72,7 @@ func (s *Session) refine(r int) {
 			out.raw = withoutFamily(out.raw, f)
 		}
 		st.plan.rawViews[r] = out.raw
+		st.plan.finalRaw[r] = true
 	}
 	switch st.state {
 	case StateProbing, StateSummarized, StatePunching:
@@ -176,7 +177,7 @@ func adoptTraits(v *protocol.PeerView, from protocol.PeerView) {
 func (s *Session) activateLateFamily() {
 	s.mu.Lock()
 	st := &s.st
-	if st.state != StatePunching || st.plan.lateFamily[0].Family.Valid() || s.handle == nil || len(st.adm.pair.SharedFamilies) != 1 {
+	if st.state != StatePunching || !st.plan.finalRaw[0] || !st.plan.finalRaw[1] || st.plan.lateFamily[0].Family.Valid() || s.handle == nil || len(st.adm.pair.SharedFamilies) != 1 {
 		s.mu.Unlock()
 		return
 	}

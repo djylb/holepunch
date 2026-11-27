@@ -234,14 +234,13 @@ func (s *Session) noticesLocked(t terminal, prev State) []notice {
 	if t.code == "" || (t.code == protocol.ReasonServerShutdown && (prev == StatePunching || prev == StateConfirming)) {
 		return nil
 	}
-	retry := retryFor(t.code, t.detail, 0)
 	var out []notice
 	for r, l := range st.links {
 		role := roleOf(r)
 		if l == nil || l.dead || st.gone[r] || st.confirm.confirmed[r] || (role == t.failed && !t.notifyFailed) {
 			continue
 		}
-		m := protocol.Abort{SessionID: s.id, By: protocol.RoleServer, Reason: t.code, Detail: t.detail, Advice: st.plan.cls.Advice}
+		m := protocol.Abort{SessionID: s.id, By: protocol.RoleServer, Reason: t.code, Detail: t.detail}
 		if isName(st.plan.cls.PairClass) {
 			m.PairClass = st.plan.cls.PairClass
 		}
@@ -251,6 +250,8 @@ func (s *Session) noticesLocked(t terminal, prev State) []notice {
 				m.Reason, m.Detail = t.peerCode, t.peerDetail
 			}
 		}
+		retry := classifiedRetry(m.Reason, m.Detail, 0, st.plan.cls.Advice)
+		m.Advice = retry.Advice
 		if retry.Retryable && retry.After > 0 {
 			m.RetryAfterMs = uint32(retry.After / time.Millisecond)
 		}
@@ -352,10 +353,7 @@ func (s *Session) resultLocked(t terminal, now time.Time) Result {
 		}
 	}
 	streak := s.c.limiter.noteOutcome(s.keys[0], t.code == protocol.ReasonCandidateTimeout)
-	res.Retry = retryFor(t.code, t.detail, streak)
-	if t.code != "" {
-		res.Retry.Advice = st.plan.cls.Advice
-	}
+	res.Retry = classifiedRetry(t.code, t.detail, streak, st.plan.cls.Advice)
 	res.Retry.BackgroundOnly = st.plan.bgOnly
 	if len(res.Warn) > protocol.MaxWarn {
 		res.Warn = res.Warn[:protocol.MaxWarn]

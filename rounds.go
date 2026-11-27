@@ -294,6 +294,9 @@ func (rt *runtime) punchAbortFailure(ab protocol.Abort) *failure {
 // read.
 func (rt *runtime) startRound(g stamped[protocol.PunchGo], pending carried) *roundRun {
 	gm := g.msg
+	if h := gm.Retry; h != nil {
+		rt.summary.Plan.PairClass, rt.summary.Plan.Advice = h.PairClass, h.Advice
+	}
 	if a := gm.AddFamily; a != nil {
 		fs := rt.fam(a.Self.Family)
 		fs.mu.Lock()

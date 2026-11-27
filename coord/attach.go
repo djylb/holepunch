@@ -63,6 +63,7 @@ func (s *Session) attachProbe(r int, p *protocol.ProbeSpec) (*protocol.ProbeSpec
 		spec = singlePortSpec(spec)
 	}
 	spec.Warm = s.starts[r].Probe.Warm // the coordinator's decision, never the caller's
+	spec.Incremental = s.c.incrementalFor(spec)
 	start := s.starts[r].Clone()
 	start.Probe = spec
 	if _, err := msgframe.Encode(start); err != nil {

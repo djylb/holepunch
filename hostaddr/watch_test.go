@@ -6,12 +6,15 @@ import (
 	"net/netip"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
 // TestWatch: Watch reports a change of the usable addresses once, ignores
 // down and loopback addresses and failed reads, and returns when ctx ends.
-func TestWatch(t *testing.T) {
+func TestWatch(t *testing.T) { synctest.Test(t, checkWatch) }
+
+func checkWatch(t *testing.T) {
 	lan := Addr{Prefix: netip.MustParsePrefix("192.168.1.10/24"), Interface: "eth0", Up: true, Kind: LAN}
 	lo := Addr{Prefix: netip.MustParsePrefix("127.0.0.1/8"), Interface: "lo", Up: true, Kind: Loopback}
 	down := Addr{Prefix: netip.MustParsePrefix("10.0.0.2/24"), Interface: "eth1", Kind: LAN}
@@ -58,7 +61,9 @@ func TestWatch(t *testing.T) {
 	}
 }
 
-func TestWatchAfterPanic(t *testing.T) {
+func TestWatchAfterPanic(t *testing.T) { synctest.Test(t, checkWatchAfterPanic) }
+
+func checkWatchAfterPanic(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	n := 0
@@ -86,7 +91,9 @@ func TestWatchAfterPanic(t *testing.T) {
 
 func noGateway() (netip.Addr, error) { return netip.Addr{}, ErrNoDefaultRoute }
 
-func TestWatchGatewayChange(t *testing.T) {
+func TestWatchGatewayChange(t *testing.T) { synctest.Test(t, checkWatchGatewayChange) }
+
+func checkWatchGatewayChange(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
 	gw := netip.IPv4Unspecified().Next()

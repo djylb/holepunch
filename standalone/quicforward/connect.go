@@ -6,13 +6,14 @@ import (
 	"log/slog"
 	"net"
 	"sync"
-	"time"
 
 	"github.com/djylb/holepunch"
 	"github.com/djylb/holepunch/hostaddr"
 	"github.com/djylb/holepunch/protocol"
+	"github.com/djylb/holepunch/quicpath"
 	"github.com/djylb/holepunch/standalone/client"
 	"github.com/djylb/holepunch/standalone/internal/life"
+	"github.com/djylb/holepunch/standalone/proto"
 )
 
 // ConnectConfig configures the dialer side.
@@ -57,10 +58,7 @@ func Connect(ctx context.Context, c *client.Client, cfg ConnectConfig) error {
 	}()
 	g.Go("quicforward.network", func(ctx context.Context) {
 		_ = hostaddr.Watch(ctx, 0, func([]hostaddr.Addr) {
-			d.mu.Lock()
-			d.generation++
-			d.lastErr, d.failures, d.nextMode = nil, 0, ""
-			d.mu.Unlock()
+			d.retry.Reset()
 		})
 	})
 	if _, err := d.get(g.Context()); err != nil {
@@ -112,93 +110,60 @@ type dialer struct {
 	id  *Identity
 	req client.OpenRequest
 
-	mu         sync.Mutex
-	cur        *forwarding
-	opening    chan struct{} // closed when the opening under way ends
-	lastErr    error
-	retryAt    time.Time // zero with lastErr holds until a network change
-	failures   int
-	generation uint64 // network-change generation of the next open
-	nextMode   protocol.SessionMode
-	closed     bool
+	mu     sync.Mutex
+	cur    *forwarding
+	retry  holepunch.PeerRetry[*Conn]
+	closed bool
 }
 
-// get returns a live forward connection, opening a session if needed.
+// get returns a live forward connection, coalescing replacement attempts.
 func (d *dialer) get(ctx context.Context) (*Conn, error) {
-	for {
-		d.mu.Lock()
-		switch {
-		case d.closed:
-			d.mu.Unlock()
-			return nil, net.ErrClosed
-		case d.cur != nil && d.cur.alive():
-			conn := d.cur.conn
-			d.mu.Unlock()
-			return conn, nil
-		case d.opening != nil:
-			wait := d.opening
-			d.mu.Unlock()
-			select {
-			case <-wait:
-				continue
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			}
-		case d.lastErr != nil && (d.retryAt.IsZero() || time.Now().Before(d.retryAt)):
-			err := d.lastErr
-			d.mu.Unlock()
-			return nil, err
-		}
-		stale := d.cur
-		d.cur = nil
-		opening := make(chan struct{})
-		d.opening = opening
-		attempt, generation := d.failures+1, d.generation
-		req := d.req
-		if d.nextMode != "" {
-			req.Mode = d.nextMode
-		}
+	return d.retry.Do(ctx, d.req.Mode, d.connect)
+}
+
+func (d *dialer) connect(ctx context.Context, mode protocol.SessionMode) (*Conn, error) {
+	d.mu.Lock()
+	if d.closed {
 		d.mu.Unlock()
-		if stale != nil {
-			stale.close()
-		}
-		f, err := d.open(ctx, req)
-		var step holepunch.Attempt
-		if err != nil {
-			if pe := life.Safe("quicforward.retry", func() { step = holepunch.NextAttempt(err, attempt) }); pe != nil {
-				err = pe
-			}
-		}
-		d.mu.Lock()
-		d.opening = nil
-		close(opening)
-		if err != nil {
-			if d.generation != generation {
-				d.mu.Unlock()
-				return nil, err
-			}
-			d.failures = attempt
-			d.lastErr, d.retryAt = err, time.Time{}
-			if step.Action != holepunch.ActionGiveUp {
-				d.retryAt = time.Now().Add(step.Delay)
-			}
-			if step.Action == holepunch.ActionBackground {
-				d.nextMode = protocol.ModeBackground
-			} else {
-				d.nextMode = req.Mode
-			}
-			d.mu.Unlock()
-			return nil, err
-		}
-		if d.closed {
-			d.mu.Unlock()
-			f.close()
-			return nil, net.ErrClosed
-		}
-		d.cur, d.lastErr, d.failures, d.nextMode = f, nil, 0, ""
-		d.mu.Unlock()
-		return f.conn, nil
+		return nil, net.ErrClosed
 	}
+	stale := d.cur
+	if stale != nil && stale.alive() {
+		d.mu.Unlock()
+		return stale.conn, nil
+	}
+	d.cur = nil
+	d.mu.Unlock()
+	if stale != nil {
+		stale.close()
+	}
+	req := d.req
+	req.Mode = mode
+	f, err := d.open(ctx, req)
+	if err != nil {
+		return nil, retryError(err)
+	}
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		f.close()
+		return nil, net.ErrClosed
+	}
+	d.cur = f
+	d.mu.Unlock()
+	return f.conn, nil
+}
+
+// retryError preserves the refusal for callers and tells PeerRetry when
+// the credentials or requested transport must change before another punch.
+func retryError(err error) error {
+	if errors.Is(err, ErrTransport) || errors.Is(err, quicpath.ErrPin) || errors.Is(err, quicpath.ErrNoPin) {
+		return errors.Join(err, &holepunch.Error{Reason: protocol.ReasonTransportMismatch})
+	}
+	if refusal, ok := errors.AsType[*proto.Fail](err); ok && !refusal.Code.Retryable() {
+		return errors.Join(err, &holepunch.Error{Reason: protocol.ReasonInvalidArgument})
+	}
+	return err
 }
 
 // open opens a session and dials QUIC on it.

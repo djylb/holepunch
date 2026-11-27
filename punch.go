@@ -87,6 +87,10 @@ type Options struct {
 	// ThirdPartySTUN permits plaintext mapping queries to the STUN servers
 	// explicitly listed by the coordinator.
 	ThirdPartySTUN bool
+	// AcceptSTUNEnvelope accepts authenticated packets from older peers and
+	// observers that enclose ciphertext in a STUN flow opener. All outgoing
+	// holepunch packets use native encryption, including replies.
+	AcceptSTUNEnvelope bool
 	// LocalPort pins the local port of the primary sockets, one per family,
 	// on LocalAddr or the preferred interface; 0 lets the system choose.
 	// The other sockets — the second probe socket among them — keep
@@ -527,7 +531,7 @@ func (rt *runtime) initCounters() {
 	if limit == 0 {
 		limit = int(protocol.DefaultBudget().MaxSockets)
 	}
-	pin := pinSpec{port: rt.opts.LocalPort, shared: rt.opts.SharedPorts, codec: rt.codec}
+	pin := pinSpec{port: rt.opts.LocalPort, shared: rt.opts.SharedPorts, codec: rt.codec, acceptSTUNEnvelope: rt.opts.AcceptSTUNEnvelope}
 	rt.socks = newSocketPool(poolDeps{g: rt.g, netw: rt.netw, pace: rt.pace, cnt: cnt,
 		panics: &rt.cnt.callbackPanics, sink: rt, pin: pin}, limit)
 }

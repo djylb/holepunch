@@ -139,7 +139,7 @@ func TestPlannerStop(t *testing.T) {
 		code  protocol.Reason
 		retry RetryAdvice
 	}{
-		{protocol.ReasonHardSymmetricRandom, RetryAdvice{}},
+		{protocol.ReasonHardSymmetricRandom, RetryAdvice{Advice: protocol.AdviceRelayOnly}},
 		{protocol.ReasonLocalPortBindFailed, RetryAdvice{Retryable: true, After: retryBindFailed}},
 	}
 	for _, c := range cases {

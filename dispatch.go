@@ -35,8 +35,8 @@ func (s *seqWindow) accept(seq uint32) bool {
 }
 
 // peerPayload locates the bounded peer ciphertext in either wire format.
-func peerPayload(pkt []byte) ([]byte, udpwire.DecodeError) {
-	if udpwire.Wrapped(pkt) {
+func peerPayload(pkt []byte, acceptEnvelope bool) ([]byte, udpwire.DecodeError) {
+	if acceptEnvelope && udpwire.Wrapped(pkt) {
 		inner, d := udpwire.Unwrap(pkt)
 		if d != udpwire.OK {
 			return nil, udpwire.Precheck(pkt, udpwire.MinPeerPacket)
@@ -57,7 +57,7 @@ func (rt *runtime) dispatch(s *udpSock, pkt []byte, from netip.AddrPort, opened 
 	at := rt.clk.Now()
 	pr := fs.prober.Load()
 	if opened == nil {
-		inner, d := peerPayload(pkt)
+		inner, d := peerPayload(pkt, rt.opts.AcceptSTUNEnvelope)
 		if d != udpwire.OK {
 			if probe.IsSTUN(pkt) {
 				if pr != nil {

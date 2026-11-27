@@ -1,7 +1,6 @@
 package holepunch
 
 import (
-	"cmp"
 	"errors"
 	"net"
 	"net/netip"
@@ -199,9 +198,15 @@ func (rt *runtime) step(name string, fn func(), f **failure) {
 
 // newError builds the *Error of a failure.
 func (rt *runtime) newError(f *failure, phase Phase, diag *Diagnostics) *Error {
+	pair, advice := rt.summary.Plan.PairClass, rt.summary.Plan.Advice
+	if f.pairClass != "" {
+		pair, advice = f.pairClass, f.advice
+	} else if f.advice != "" {
+		advice = f.advice
+	}
 	e := &Error{
 		Reason: f.reason, Phase: phase, LastEvent: rt.phases.lastEvent(), AbortedBy: f.abortedBy,
-		Detail: trunc.String(f.detail, protocol.MaxDetail), RetryAfter: f.retryAfter, Advice: cmp.Or(f.advice, rt.summary.Plan.Advice), PairClass: cmp.Or(f.pairClass, rt.summary.Plan.PairClass), Diagnostics: diag, Err: f.err,
+		Detail: trunc.String(f.detail, protocol.MaxDetail), RetryAfter: f.retryAfter, Advice: advice, PairClass: pair, Diagnostics: diag, Err: f.err,
 	}
 	if !rt.firstGoAt.IsZero() {
 		e.Round = int(rt.currentRound())

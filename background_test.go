@@ -35,6 +35,11 @@ func TestAcceptedMode(t *testing.T) {
 	if e := rt.newError(fail(protocol.ReasonCandidateTimeout, "", nil), protocol.PhasePunching, nil); e.Advice != protocol.AdviceBackgroundViable {
 		t.Fatalf("advice %q", e.Advice)
 	}
+	f := abortFailure(protocol.Abort{By: protocol.RoleServer, Reason: protocol.ReasonCandidateTimeout, PairClass: "easy"})
+	e := rt.newError(f, protocol.PhasePunching, nil)
+	if e.Advice != "" || e.PairClass != "easy" || NextAttempt(e, 1).Action != ActionRetry {
+		t.Fatalf("updated classification did not clear background advice: %+v", e)
+	}
 }
 
 // pacedPlan has the initiator open its sockets beyond the primary at 50 a

@@ -63,16 +63,17 @@ type control struct {
 	abortCh   chan stamped[protocol.Abort]
 	faultCh   chan *failure
 
-	mu          sync.Mutex
-	sessionID   string
-	seenStart   bool
-	accepted    bool
-	seenSummary bool
-	maxGo       uint8
-	confirmed   bool
-	early       []earlyPing
-	summaryWake chan<- struct{}    // notified when the summary arrives (warmWake)
-	round1      protocol.RoundPlan // probe_summary.plan.round1 as the summary carried it, before any clamp
+	mu              sync.Mutex
+	sessionID       string
+	seenStart       bool
+	accepted        bool
+	seenSummary     bool
+	summaryFamilies uint8
+	maxGo           uint8
+	confirmed       bool
+	early           []earlyPing
+	summaryWake     chan<- struct{}    // notified when the summary arrives (warmWake)
+	round1          protocol.RoundPlan // probe_summary.plan.round1 as the summary carried it, before any clamp
 }
 
 func newControl(rt *runtime) *control {
@@ -206,7 +207,6 @@ func (ct *control) session() (string, bool) {
 func (ct *control) onSummary(f controlwire.Frame) {
 	ct.mu.Lock()
 	sid, ok, dup := ct.sessionID, ct.accepted, ct.seenSummary
-	ct.seenSummary = true
 	ct.mu.Unlock()
 	switch {
 	case !ok:
@@ -225,6 +225,10 @@ func (ct *control) onSummary(f controlwire.Frame) {
 		return
 	}
 	ct.mu.Lock()
+	ct.seenSummary = true
+	for _, f := range m.Pair.SharedFamilies {
+		ct.summaryFamilies |= 1 << f.Index()
+	}
 	ct.round1 = m.Plan.Round1 // plans are values: Normalize and ClampTo return copies
 	wake := ct.summaryWake
 	ct.mu.Unlock()
@@ -246,11 +250,11 @@ func (ct *control) warmWake(wake chan<- struct{}) {
 	ct.mu.Unlock()
 }
 
-// summarySeen reports whether the summary arrived.
-func (ct *control) summarySeen() bool {
+// probeSummary reports the validated summary and its selected families.
+func (ct *control) probeSummary() (bool, uint8) {
 	ct.mu.Lock()
 	defer ct.mu.Unlock()
-	return ct.seenSummary
+	return ct.seenSummary, ct.summaryFamilies
 }
 
 // onGo keeps only rounds above every go seen so far; a smaller or equal

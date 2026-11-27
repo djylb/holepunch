@@ -299,19 +299,48 @@ func TestMultiPath(t *testing.T) {
 		t.Fatalf("primary pipe died: %v", dials[0].Err())
 	}
 
+	// Lose the primary and use a confirmed alternative before a new punch.
+	_ = dials[0].Close()
+	go func() {
+		c, err := eps[1].AcceptAny(ctx)
+		again <- connected{c, err}
+	}()
+	backup, err := eps[0].DialBackup(ctx, dials[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer := <-again
+	if peer.err != nil || backup.Path().Kind != paths[1].Kind {
+		t.Fatalf("backup %v, accept %v", backup.Path(), peer.err)
+	}
+	go func() { served <- echo(peer.conn) }()
+	roundTrip(t, backup, "backup")
+	if err := <-served; err != nil {
+		t.Fatal(err)
+	}
+
 	// Close ends every pipe on both ends.
 	if err := eps[0].Close(); err != nil {
 		t.Fatal(err)
 	}
-	for _, c := range []*quicpath.Conn{dials[0], redial} {
+	for _, c := range []*quicpath.Conn{dials[0], redial, backup} {
 		if err := c.Err(); !errors.Is(err, quicpath.ErrClosed) {
 			t.Fatalf("pipe after Endpoint.Close: %v", err)
 		}
 	}
-	for _, c := range []*quicpath.Conn{accs[0].conn, re.conn} {
+	for _, c := range []*quicpath.Conn{accs[0].conn, re.conn, peer.conn} {
 		if err := waitDone(t, c, 5*time.Second); !errors.Is(err, quicpath.ErrPeerClosed) {
 			t.Fatalf("peer's pipe after Endpoint.Close: %v", err)
 		}
+	}
+	if _, err := eps[0].DialBackup(ctx, peer.conn); err == nil {
+		t.Fatal("accepted a previous connection from the other endpoint")
+	}
+	if err := eps[1].Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eps[1].AcceptAny(ctx); !errors.Is(err, quicpath.ErrClosed) {
+		t.Fatalf("accept on a closed endpoint: %v", err)
 	}
 	if n := hosts[0].OpenSockets(); n != 0 {
 		t.Fatalf("%d sockets open after Endpoint.Close", n)

@@ -86,7 +86,8 @@ func (h sockHandle) WriteTo(b []byte, to netip.AddrPort) error {
 // probe_timeout_ms + probeSlack and writes probe_report — or, when no family
 // produced a usable result, punch_result{ok:false}. A warm session
 // (ProbeSpec.Warm) writes an early report as soon as the primary socket of
-// one probed family has an answer. Once the summary arrives, unacknowledged
+// one probed family has an answer. A cold incremental session can use a
+// completed family while another family is silent. Once the summary arrives, unacknowledged
 // families finish probing in parallel with punching and send the final report.
 func (rt *runtime) probePhase() error {
 	ctx := rt.g.Context()
@@ -131,8 +132,7 @@ func (rt *runtime) probePhase() error {
 	rt.probes = life.New(ctx)
 	pctx, pcancel := context.WithCancel(rt.probes.Context())
 	probeEnd := rt.clk.AfterFunc(time.Duration(rt.timeouts.ProbeTimeoutMs)*time.Millisecond+probeSlack, pcancel)
-	var afterSummary atomic.Bool
-	var live, acked atomic.Int32
+	var live, acked, measured atomic.Int32
 	done := make(chan struct{})
 	wake := make(chan struct{}, 1)
 	notify := func() {
@@ -151,7 +151,9 @@ func (rt *runtime) probePhase() error {
 		}
 	}
 	warm := rt.start.Probe.Warm
-	if warm {
+	incremental := rt.start.Probe.Incremental && len(bound) > 1
+	multipath := incremental && rt.opts.MaxPaths > 1
+	if warm || incremental {
 		rt.ctl.warmWake(wake)
 		defer rt.ctl.warmWake(nil)
 	}
@@ -162,12 +164,9 @@ func (rt *runtime) probePhase() error {
 			fs.mapping = rt.startPortMap(fs.primary, rt.policy.PortMapping)
 		}
 		var onFirstAck func()
-		if warm {
+		if warm || multipath {
 			onFirstAck = func() {
 				acked.Or(1 << fs.fam.Index())
-				if afterSummary.Load() {
-					fs.prober.Load().Stop()
-				}
 				notify()
 			}
 		}
@@ -182,6 +181,10 @@ func (rt *runtime) probePhase() error {
 			fs.result = res
 			fs.probed = res.Traits.Samples > 0
 			fs.mu.Unlock()
+			if incremental && res.Traits.Samples > 0 {
+				measured.Or(1 << fs.fam.Index())
+				notify()
+			}
 		}) {
 			close(fs.probeDone)
 			exited()
@@ -192,27 +195,30 @@ func (rt *runtime) probePhase() error {
 	// ends the session now rather than after probing.
 	var reported int32
 	for live.Load() > 0 {
-		if ready := acked.Load(); ready != reported && !rt.ctl.summarySeen() {
+		complete := measured.Load()
+		ready := earlyFamilies(warm, multipath, acked.Load(), complete)
+		progress := ready | complete<<2
+		summary, selected := rt.ctl.probeSummary()
+		if ready != 0 && progress != reported && !summary {
 			var readyFamilies []*famState
 			for _, fs := range bound {
 				if ready&(1<<fs.fam.Index()) != 0 {
 					readyFamilies = append(readyFamilies, fs)
 				}
 			}
-			if err := rt.writeReport(readyFamilies, unprobed, true); err != nil {
+			if err := rt.writeReport(readyFamilies, unprobed, true, complete); err != nil {
 				pcancel()
 				<-done
 				return err
 			}
-			reported = ready
+			reported = progress
 		}
-		if reported != 0 && rt.ctl.summarySeen() {
-			afterSummary.Store(true)
+		if reported != 0 && summary {
 			// Only the probers supplying evidence for the first round must
 			// release their sockets before prepare starts hairpin or firing.
 			pending := false
 			for _, fs := range bound {
-				if acked.Load()&(1<<fs.fam.Index()) != 0 {
+				if selected&(1<<fs.fam.Index()) != 0 {
 					fs.prober.Load().Stop()
 					<-fs.probeDone
 				} else {
@@ -227,7 +233,7 @@ func (rt *runtime) probePhase() error {
 			rt.probes.Go("probe:final-report", func(ctx context.Context) {
 				<-done
 				if ctx.Err() == nil {
-					if err := rt.writeReport(bound, unprobed, false); err != nil {
+					if err := rt.writeReport(bound, unprobed, false, 0); err != nil {
 						rt.ctl.fault(classify(rt.callerCtx, err))
 					}
 				}
@@ -241,7 +247,22 @@ func (rt *runtime) probePhase() error {
 		}
 	}
 	rt.timing.probe = rt.clk.Now().Sub(rt.startAt)
-	return rt.writeReport(bound, unprobed, false)
+	return rt.writeReport(bound, unprobed, false, 0)
+}
+
+// earlyFamilies keeps two responsive families together when the caller
+// requested backup paths. A silent family cannot hold up a measured one.
+func earlyFamilies(warm, multipath bool, acked, complete int32) int32 {
+	if multipath {
+		if acked == 3 {
+			return 0 // the final report will carry both measurements
+		}
+		return complete
+	}
+	if warm {
+		return acked | complete
+	}
+	return complete
 }
 
 // bindUnobserved binds a primary socket for each family the server has no
@@ -348,10 +369,9 @@ func (rt *runtime) newProber(fs *famState, onFirstAck func()) *probe.Prober {
 
 // writeReport builds probe_report from the families that produced a result,
 // or fails with the most informative family failure when none did. An early
-// report (ProbeSpec.Warm) takes every bound family's rows answered so far
-// from its live table, without traits, clock or port mapping, and fails
-// nothing: the final report follows.
-func (rt *runtime) writeReport(bound, unprobed []*famState, early bool) error {
+// report takes live rows and includes measured traits for completed families.
+// The final report also carries the clock sample and port mappings.
+func (rt *runtime) writeReport(bound, unprobed []*famState, early bool, measured int32) error {
 	var reports []protocol.FamilyReport
 	var caps []protocol.FamilyCaps
 	var clk protocol.ClockSample
@@ -360,6 +380,11 @@ func (rt *runtime) writeReport(bound, unprobed []*famState, early bool) error {
 		if early {
 			fr := fs.prober.Load().Table().Snapshot()
 			fr.Traits = protocol.Traits{Family: fs.fam}
+			if measured&(1<<fs.fam.Index()) != 0 {
+				fs.mu.Lock()
+				fr.Traits = fs.result.Traits
+				fs.mu.Unlock()
+			}
 			fr.LocalAddrs = localAddrs(fs.fam, rt.hosts)
 			fr.Overlay = rt.overlayAddrs(fs)
 			reports = append(reports, fr)

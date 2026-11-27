@@ -19,6 +19,11 @@ import (
 
 // SessionOptions configures one session.
 type SessionOptions struct {
+	// PreferredFamily hints which family last carried authenticated traffic
+	// for this peer. The default planner gives it priority only after both
+	// current public primary endpoints have been verified. Empty uses
+	// normal IPv6-first ordering. The other family remains eligible.
+	PreferredFamily protocol.Family
 	// SessionID and Token are generated when empty (18 B id and 32 B token,
 	// base64url). A Token given here must be the base64url of 32 bytes.
 	SessionID, Token string
@@ -102,20 +107,21 @@ type Snapshot struct {
 // Session is one punch between two clients. Its methods are safe for
 // concurrent use.
 type Session struct {
-	c      *Coordinator
-	id     string
-	epoch  time.Time // creation: the origin of session time
-	labels map[string]string
-	parent context.Context
-	keys   [2]string
-	token  protocol.Token
-	starts [2]protocol.PunchStart
-	wire   protocol.WireSpec
-	to     protocol.Timeouts
-	ttl    ttl
-	budget protocol.Budget      // the session budget of each side
-	offer  protocol.SessionMode // SessionOptions.Mode, in punch_start
-	handle nat.ProbeHandle      // nil without natprobe (Config.NoObserver)
+	c               *Coordinator
+	id              string
+	epoch           time.Time // creation: the origin of session time
+	labels          map[string]string
+	parent          context.Context
+	keys            [2]string
+	token           protocol.Token
+	starts          [2]protocol.PunchStart
+	wire            protocol.WireSpec
+	to              protocol.Timeouts
+	ttl             ttl
+	budget          protocol.Budget // the session budget of each side
+	preferredFamily protocol.Family
+	offer           protocol.SessionMode // SessionOptions.Mode, in punch_start
+	handle          nat.ProbeHandle      // nil without natprobe (Config.NoObserver)
 	// regAt is the natprobe registration on session time (ProbeHandle.Registered,
 	// registeredAt): the origin of the planner's FireAt axis, the one
 	// Traits.PortAnchorMs is on. Relay-only sessions have no registration and
@@ -201,8 +207,9 @@ type planState struct {
 	promoted bool
 	// bgOnly: the strategy memory saw this pair connect only through the
 	// slow birthday (engine.BackgroundOnly).
-	bgOnly  bool
-	pairRND bool
+	bgOnly   bool
+	pairRND  bool
+	finalRaw [2]bool // rawViews contains the processed final report for this role
 	// mode is the session's mode: background when it was offered and both
 	// clients accepted it.
 	mode      protocol.SessionMode

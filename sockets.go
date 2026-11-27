@@ -161,9 +161,10 @@ func (s *udpSock) write(ctx context.Context, pkt []byte, to netip.AddrPort, hops
 	}
 	if hops != s.curHop {
 		if herr := s.hop.set(hops); herr != nil {
-			if hops > 0 {
-				s.noLowTTL.Store(true)
+			if hops == 0 {
+				return false, fmt.Errorf("restore hop limit: %w", herr)
 			}
+			s.noLowTTL.Store(true)
 		} else {
 			s.curHop = hops
 		}
@@ -319,9 +320,10 @@ type poolDeps struct {
 // none), the session's SharedPorts (nil: none) and the session codec its
 // members classify with.
 type pinSpec struct {
-	shared *SharedPorts
-	codec  *udpwire.Codec
-	port   uint16
+	shared             *SharedPorts
+	codec              *udpwire.Codec
+	port               uint16
+	acceptSTUNEnvelope bool
 }
 
 // socketPool holds every socket of the session, indexed by family, role in
@@ -428,7 +430,7 @@ func (p *socketPool) listenPinned(ctx context.Context, fam protocol.Family, ladd
 	if err := faultinject.Point(fiProbeBind); err != nil {
 		return nil, err
 	}
-	c, err := p.pin.shared.join(ctx, p.netw, famNetwork(fam), laddr, sharedDecoder(p.pin.codec))
+	c, err := p.pin.shared.join(ctx, p.netw, famNetwork(fam), laddr, sharedDecoder(p.pin.codec), p.pin.acceptSTUNEnvelope)
 	if err != nil {
 		if _, ok := errors.AsType[*PanicError](err); ok {
 			p.panics.Add(1)

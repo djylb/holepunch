@@ -39,7 +39,10 @@ go get github.com/djylb/holepunch
   public nonce-derived mask, so observers of the wire can correlate queries.
   Each token holder shares the AEAD key and can generate valid role fields.
   Bind the peer's transport identity to the authenticated control channel.
-  `Options.ThirdPartySTUN` permits plaintext mapping queries.
+  Native sends always use encrypted datagrams. To receive encrypted packets
+  inside legacy STUN envelopes, explicitly set `Options.AcceptSTUNEnvelope`
+  on the client or `natprobe.ServerConfig.AcceptSTUNEnvelope` on the observer.
+  Separately, `Options.ThirdPartySTUN` permits plaintext mapping queries.
   Send rate, new targets and distinct ports are capped per session.
 - **Many network shapes.** IPv4 and IPv6, dual stack, same LAN, same host,
   shared upstream NAT, clients on the server's own LAN, UPnP/NAT-PMP/PCP port
@@ -364,23 +367,30 @@ paths quickly:
   `Session.ConfirmTransport(path)` and route new streams to this transport.
   `Session.Result().Transport` records the first such confirmation for metrics.
   Let existing streams drain and keep the relay attached for fallback.
-- On path loss, try the remaining confirmed paths, then coalesce requests for
-  a fresh session per peer. Run it over a new control stream (a new stream of the same
-  multiplexed connection will do). Nobody waits for it, so offer it as a
-  Background session (`coord.SessionOptions.Mode`, `Options.AcceptBackground`),
-  which lets a hard pair take its time; add the new path once it succeeds.
-- Such a session starts warm (unless `coord.Config.NoWarm`) for a client whose
-  endpoint-independent NAT the server remembers — by its
-  `SessionOptions.ClientKeys` entry, public IP and local address, so hosts
-  behind one public IP need no identity of their own: it is planned on the
-  client's first probe answers instead of waiting for probing to end, so
-  the first punch packet leaves that much earlier. A slower address family
-  can join a later round after both sides have verified primary endpoints
-  for it. Its probes have the original session's deadline and budget.
-- On a network change — `hostaddr.Watch` reports one — drop the paths of
-  the interfaces that went away and notify the same per-peer upgrade worker.
-- The same works to upgrade a relayed link that never punched, paced by
-  `NextAttempt`.
+- Keep a `quicpath.Endpoint` for the lifetime of the punched session. On
+  path loss the initiator calls `DialBackup` and the responder calls
+  `AcceptAny`. Authenticate the replacement and exchange a request and
+  response before installing it. If alternatives fail, continue on the relay.
+- Keep one `holepunch.PeerRetry[T]` per authenticated peer and configuration.
+  Call its `Do(ctx, initialMode, open)` to open a fresh control stream and
+  punch. Concurrent callers share its result. Pass the supplied mode through
+  to `coord.SessionOptions.Mode` and opt in with `Options.AcceptBackground`
+  on participating clients. A deferred attempt returns the previous error.
+  On a route or identity change call `Reset` and request a new attempt.
+- Set `coord.SessionOptions.PreferredFamily` to the family of the last
+  authenticated direct connection. It takes priority when both peers have
+  fresh, verified public primary endpoints. Both families retain their
+  socket and packet limits.
+- A fresh observer cookie and consistent cached EIM traits permit a warm
+  start. Even with `coord.Config.NoWarm`, a measured family can start a round
+  while the other family is silent. A later round can add a family once both
+  sides have verified primary endpoints. All probing shares the original
+  deadline and budget. Requests for multiple paths keep two responding
+  families together while their measurements complete.
+- Record the first usable relay byte, the first verified direct byte and
+  switch failures in the application that routes the streams. The client
+  records direct transport confirmation. The coordinator records the UDP
+  handovers each peer reported.
 
 Every session is independent: new sockets, new port mappings, its own
 `Session` to close or `Detach`.

@@ -103,11 +103,13 @@ func TestWarmStates(t *testing.T) {
 // The second family is measured only after both clients have received go 1.
 // A final report alone cannot register a new target: both cookies must match.
 func TestWarmFamilyAfterGo(t *testing.T) {
-	t.Run("verified", func(t *testing.T) { warmFamilyAfterGo(t, true) })
-	t.Run("missing cookie", func(t *testing.T) { warmFamilyAfterGo(t, false) })
+	t.Run("verified", func(t *testing.T) { familyAfterGo(t, true, true) })
+	t.Run("missing cookie", func(t *testing.T) { familyAfterGo(t, true, false) })
 }
 
-func warmFamilyAfterGo(t *testing.T, verified bool) {
+func TestMeasuredFamilyAfterGo(t *testing.T) { familyAfterGo(t, false, true) }
+
+func familyAfterGo(t *testing.T, warm, verified bool) {
 	t.Helper()
 	n := nattest.NewNetwork()
 	defer func() { _ = n.Close() }()
@@ -133,6 +135,7 @@ func warmFamilyAfterGo(t *testing.T, verified bool) {
 				PortAlloc: protocol.AllocPreserving, PortAllocConf: protocol.ConfHigh}, true)
 	}
 	r := newRig(t, withRegistry(reg), func(c *Config) {
+		c.NoWarm = !warm
 		c.TraitsMemory = mem
 		c.DefaultProbe = protocol.ProbeSpec{Observers: append(srv.Observers(u4), srv.Observers(u6)...)}
 	})
@@ -142,7 +145,20 @@ func warmFamilyAfterGo(t *testing.T, verified bool) {
 	for i := range clients {
 		clients[i] = newUDPClient(t, hosts[i], p.starts[i])
 		reps[i] = clients[i].familyReport(p.starts[i], u4)
-		send(t, p.cl[i], early(reps[i]))
+		rep := early(reps[i])
+		if warm && verified {
+			// Both peers have a v6 cookie, but are still measuring v6.
+			partial := early(clients[i].familyReport(p.starts[i], u6))
+			rep.Families = append(rep.Families, partial.Families...)
+			rep.Caps.Families = append(rep.Caps.Families, partial.Caps.Families...)
+		}
+		if !warm {
+			if !p.starts[i].Probe.Incremental || p.starts[i].Probe.Warm {
+				t.Fatal("cold dual-stack probe did not negotiate incremental reports")
+			}
+			rep.Families[0].Traits = reps[i].Families[0].Traits
+		}
+		send(t, p.cl[i], rep)
 	}
 	for i := range clients {
 		sum := expect[protocol.ProbeSummary](t, p.cl[i])
@@ -151,6 +167,15 @@ func warmFamilyAfterGo(t *testing.T, verified bool) {
 		}
 		send(t, p.cl[i], simclient.Ready(sum, roleOf(i), 3))
 		expect[protocol.PunchGo](t, p.cl[i])
+	}
+	if warm && verified {
+		p.s.activateLateFamily()
+		p.s.mu.Lock()
+		added := p.s.st.plan.lateFamily[0].Family.Valid()
+		p.s.mu.Unlock()
+		if added {
+			t.Fatal("promoted a family still in use by the probers")
+		}
 	}
 	for i := range clients {
 		v6 := clients[i].familyReport(p.starts[i], u6)
@@ -169,7 +194,7 @@ func warmFamilyAfterGo(t *testing.T, verified bool) {
 		p.s.mu.Lock()
 		defer p.s.mu.Unlock()
 		for i := range 2 {
-			if _, ok := familyView(p.s.st.plan.rawViews[i], u6); !ok {
+			if _, ok := familyView(p.s.st.plan.rawViews[i], u6); !ok || !p.s.st.plan.finalRaw[i] {
 				return false
 			}
 		}
@@ -179,6 +204,9 @@ func warmFamilyAfterGo(t *testing.T, verified bool) {
 	for i, g := range gos {
 		if g == nil || g.Plan == nil {
 			t.Fatal("no round 2")
+		}
+		if g.Retry == nil || g.Retry.PairClass == "" || !g.Retry.Advice.Valid() {
+			t.Fatalf("later round lost its current retry classification: %+v", g)
 		}
 		want := reps[1-i].Families[1].Sockets[0].Local
 		found := false
@@ -200,4 +228,19 @@ func warmFamilyAfterGo(t *testing.T, verified bool) {
 	}
 	p.s.Abort(protocol.ReasonCanceled, "")
 	r.wait(p.s)
+}
+
+func TestEarlyReportsProgress(t *testing.T) {
+	v4 := protocol.FamilyReport{Family: protocol.FamilyUDP4}
+	v6 := protocol.FamilyReport{Family: protocol.FamilyUDP6}
+	v4Done := v4
+	v4Done.Traits.Samples = 1
+	report := func(f ...protocol.FamilyReport) *protocol.ProbeReport {
+		return &protocol.ProbeReport{Families: f, Early: true}
+	}
+	a, measured, both := report(v4), report(v4Done), report(v4Done, v6)
+	if !extendsReport(a, measured) || !extendsReport(measured, both) ||
+		extendsReport(a, a) || extendsReport(measured, report(v4, v6)) || extendsReport(both, report(v6)) {
+		t.Fatal("early reports must strictly extend family and measurement evidence")
+	}
 }

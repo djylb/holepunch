@@ -162,7 +162,7 @@ func (rd *reader) process(pkt []byte, src netip.AddrPort, dst netip.Addr) {
 		st.foreign.Add(1) // no address a reply could go to
 		return
 	}
-	wrapped := udpwire.Wrapped(pkt)
+	wrapped := rd.s.cfg.AcceptSTUNEnvelope && udpwire.Wrapped(pkt)
 	if wrapped {
 		inner, e := udpwire.Unwrap(pkt)
 		switch e {

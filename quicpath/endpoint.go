@@ -76,7 +76,7 @@ type cleanupResult struct {
 // For *CleanupPendingError, Wait reports when ownership returns. ErrCleanupFailed
 // means cleanup discarded the session.
 func Dial(ctx context.Context, sess *holepunch.Session, tlsConf *tls.Config, quicConf *quic.Config) (*Conn, error) {
-	return connect(ctx, sess, tlsConf, quicConf, (*Endpoint).dialPaths)
+	return connect(ctx, sess, tlsConf, quicConf, (*Endpoint).DialAny)
 }
 
 // Accept waits for the peer's QUIC connection on any confirmed
@@ -85,7 +85,7 @@ func Dial(ctx context.Context, sess *holepunch.Session, tlsConf *tls.Config, qui
 // confirmed peer addresses only. Once it has one it stops listening. On
 // success and on failure, socket ownership follows the same rules as Dial.
 func Accept(ctx context.Context, sess *holepunch.Session, tlsConf *tls.Config, quicConf *quic.Config) (*Conn, error) {
-	return connect(ctx, sess, tlsConf, quicConf, (*Endpoint).acceptPaths)
+	return connect(ctx, sess, tlsConf, quicConf, (*Endpoint).AcceptAny)
 }
 
 // connect runs one pipe on a confirmed path of a private Endpoint, which
@@ -194,13 +194,44 @@ type Endpoint struct {
 	closeErr         error
 }
 
-// dialPaths gives each remaining path a share of the remaining time. Only
-// one connection is attempted at once, so both sides select the same pipe.
-func (e *Endpoint) dialPaths(ctx context.Context) (*Conn, error) {
+// DialAny dials the primary path first, then confirmed alternatives within
+// one TransportTimeout. The Endpoint retains ownership of the session.
+func (e *Endpoint) DialAny(ctx context.Context) (*Conn, error) {
+	return e.dialPaths(ctx, nil)
+}
+
+// ErrNoBackup means every confirmed path uses the failed socket and remote.
+var ErrNoBackup = errors.New("quicpath: no confirmed alternative")
+
+// DialBackup dials a confirmed alternative to previous on this Endpoint.
+// A different peer address on the same socket qualifies. A distinct socket
+// to the same peer address also qualifies. The responder calls AcceptAny.
+// The caller owns the decision to retire previous and authenticate the
+// replacement at the application layer. If all alternatives fail, the
+// caller can request a fresh punch over its control channel.
+func (e *Endpoint) DialBackup(ctx context.Context, previous *Conn) (*Conn, error) {
+	if previous == nil || previous.ep != e {
+		return nil, errors.New("quicpath: previous connection belongs to another endpoint")
+	}
+	return e.dialPaths(ctx, previous)
+}
+
+func (e *Endpoint) dialPaths(ctx context.Context, previous *Conn) (*Conn, error) {
+	if e.role != protocol.RoleInitiator {
+		return nil, ErrRole
+	}
+	ctx, cancelAll := context.WithTimeout(ctx, e.timeout)
+	defer cancelAll()
 	deadline, _ := ctx.Deadline()
-	var last error
-	for i := range e.paths {
-		attempt, cancel := context.WithTimeout(ctx, time.Until(deadline)/time.Duration(len(e.paths)-i))
+	var indices []int
+	for i, path := range e.paths {
+		if previous == nil || path.SocketIndex != previous.path.SocketIndex || path.RemoteAddr != previous.path.RemoteAddr {
+			indices = append(indices, i)
+		}
+	}
+	last := ErrNoBackup
+	for pos, i := range indices {
+		attempt, cancel := context.WithTimeout(ctx, time.Until(deadline)/time.Duration(len(indices)-pos))
 		c, err := e.Dial(attempt, i)
 		cancel()
 		if err == nil {
@@ -215,7 +246,14 @@ func (e *Endpoint) dialPaths(ctx context.Context) (*Conn, error) {
 	return nil, last
 }
 
-func (e *Endpoint) acceptPaths(ctx context.Context) (*Conn, error) {
+// AcceptAny waits up to one TransportTimeout for a connection on any
+// confirmed path. The Endpoint keeps listening for later replacements.
+func (e *Endpoint) AcceptAny(ctx context.Context) (*Conn, error) {
+	if e.role != protocol.RoleResponder {
+		return nil, ErrRole
+	}
+	ctx, stop := context.WithTimeout(ctx, e.timeout)
+	defer stop()
 	if len(e.paths) == 1 {
 		return e.Accept(ctx, 0)
 	}
@@ -227,13 +265,15 @@ func (e *Endpoint) acceptPaths(ctx context.Context) (*Conn, error) {
 	}
 	results := make(chan outcome, len(e.paths))
 	for i := range e.paths {
-		e.workers.Go("quic.accept", func(context.Context) {
+		if !e.workers.Go("quic.accept", func(context.Context) {
 			var r outcome
 			if pe := life.Safe("quic.accept", func() { r.c, r.err = e.Accept(ctx, i) }); pe != nil {
 				r.err = pe
 			}
 			results <- r
-		})
+		}) {
+			results <- outcome{err: ErrClosed}
+		}
 	}
 	var chosen *Conn
 	var last error

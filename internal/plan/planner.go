@@ -77,6 +77,9 @@ func (DefaultPlanner) Classify(in api.ClassifyInput) api.Classification {
 	if len(fams) == 0 {
 		return api.Classification{Reject: protocol.ReasonNoCommonFamily}
 	}
+	if len(fams) == 2 && fams[1].Family == in.PreferredFamily && !fams[1].Unverified && verifiedPrimaries(in.Measured, in.PreferredFamily) {
+		fams[0], fams[1] = fams[1], fams[0]
+	}
 	primary := fams[0]
 	cl := api.Classification{PairClass: primary.PairClass, SideA: primary.SideA, Ladder: slices.Clone(primary.Ladder)}
 	for _, fp := range fams {
@@ -85,8 +88,19 @@ func (DefaultPlanner) Classify(in api.ClassifyInput) api.Classification {
 	if summaryVerdict(in, fams) {
 		cl.Reject = protocol.ReasonHardSymmetricRandom // no punch at all
 	}
-	cl.Advice = adviceFor(primary, cl.Reject, in.Policy)
+	cl.Advice = adviceFor(fams, in.Policy)
 	return cl
+}
+
+// verifiedPrimaries requires a current observation from each role.
+func verifiedPrimaries(measured [2]protocol.PeerView, f protocol.Family) bool {
+	for _, v := range measured {
+		fv, ok := findFamily(v, f)
+		if !ok || !slices.ContainsFunc(fv.Endpoints, func(e protocol.Endpoint) bool { return e.VerifiedPublicPrimary(f) }) {
+			return false
+		}
+	}
+	return true
 }
 
 // familyPlans is the classification of every family the two views share,
@@ -204,11 +218,17 @@ func (DefaultPlanner) Round(r api.RoundInput) api.RoundDecision {
 		return api.RoundDecision{Stop: protocol.ReasonNoProbeEndpoint}
 	}
 	// An unconfirmed end without contact is hard_symmetric_random when both
-	// sides of the primary family are RND, or when natprobe measured it as
-	// one only the cheap rounds can open and they ran. The
+	// sides of each family are RND, or its only viable cheap rounds ran. The
 	// measurement decides, not a run-time correction.
-	primary := in.fams[0]
-	hopeless := primary.CatA == CatRND && primary.CatB == CatRND || primary.CheapOnly && countNonRescue(in.Prev) >= CheapRounds
+	cheapDone := countNonRescue(in.Prev) >= CheapRounds
+	hopeless := true
+	for _, f := range in.fams {
+		doubleRandom := f.CatA == CatRND && f.CatB == CatRND
+		if !doubleRandom && (!f.CheapOnly || !cheapDone) {
+			hopeless = false
+			break
+		}
+	}
 	if escalated := escalate(&in); escalated[0] {
 		order = in.fams[0].Ladder
 	}

@@ -343,3 +343,12 @@ func TestHandoffRestoreFailures(t *testing.T) {
 		}
 	}
 }
+
+func TestWriteRestoreFailure(t *testing.T) {
+	conn := &restoreConn{fail: "hop limit"}
+	s := &udpSock{conn: conn, curHop: 3, hop: hopCtl{hl: conn, ok: true}, turn: make(chan struct{}, 1)}
+	attempted, err := s.write(t.Context(), []byte{1}, netip.AddrPort{}, 0)
+	if attempted || !errors.Is(err, net.ErrClosed) || s.curHop != 3 {
+		t.Fatalf("attempted %t, hop limit %d, error %v", attempted, s.curHop, err)
+	}
+}

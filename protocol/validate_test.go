@@ -812,3 +812,18 @@ func TestFamilyIndex(t *testing.T) {
 		t.Fatal("Family.Index")
 	}
 }
+
+func TestGoRetryHint(t *testing.T) {
+	g := PunchGo{Round: 1, SessionID: "s", WindowMs: 1000, Retry: &RetryHint{PairClass: "easy"}}
+	if err := g.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	g.Retry.Advice = "unknown"
+	if g.Validate() == nil {
+		t.Fatal("accepted unknown retry advice")
+	}
+	g.Retry.Advice, g.Retry.PairClass = "", "invalid class"
+	if g.Validate() == nil {
+		t.Fatal("accepted invalid pair class")
+	}
+}

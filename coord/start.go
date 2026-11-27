@@ -48,6 +48,9 @@ func (c *Coordinator) newSession(opts SessionOptions) (*Session, error) {
 	if err != nil {
 		return nil, err
 	}
+	if opts.PreferredFamily != "" && !opts.PreferredFamily.Valid() {
+		return nil, argumentError("preferred_family", "unknown address family %q", opts.PreferredFamily)
+	}
 	if !opts.Mode.Valid() {
 		return nil, argumentError("mode", "unknown session mode %q", opts.Mode)
 	}
@@ -72,26 +75,29 @@ func (c *Coordinator) newSession(opts SessionOptions) (*Session, error) {
 		if probes[r], err = c.probeSpec(roleOf(r), &opts, ab.SinglePortProbe); err != nil {
 			return nil, err
 		}
-		probes[r].Warm = c.warmFor(opts.ClientKeys[r], ab)
+		spec := &probes[r]
+		spec.Warm = c.warmFor(opts.ClientKeys[r], ab)
+		spec.Incremental = c.incrementalFor(*spec)
 	}
 
 	s := &Session{
-		c:      c,
-		id:     id,
-		epoch:  now,
-		labels: opts.Labels,
-		parent: opts.Parent,
-		keys:   opts.ClientKeys,
-		token:  token,
-		wire:   wire,
-		to:     to,
-		ttl:    t,
-		budget: pol.Budget,
-		offer:  opts.Mode,
-		ablate: ab,
-		wake:   make(chan struct{}, 1),
-		quit:   make(chan struct{}),
-		done:   make(chan struct{}),
+		c:               c,
+		id:              id,
+		epoch:           now,
+		labels:          opts.Labels,
+		parent:          opts.Parent,
+		keys:            opts.ClientKeys,
+		token:           token,
+		wire:            wire,
+		to:              to,
+		ttl:             t,
+		budget:          pol.Budget,
+		offer:           opts.Mode,
+		preferredFamily: opts.PreferredFamily,
+		ablate:          ab,
+		wake:            make(chan struct{}, 1),
+		quit:            make(chan struct{}),
+		done:            make(chan struct{}),
 	}
 	features := []protocol.Feature(nil)
 	if c.cfg.Registry != nil && !ab.NoSandwich {
@@ -367,6 +373,16 @@ func (c *Coordinator) probeSpec(role protocol.Role, opts *SessionOptions, single
 // and the client a key the memory can know it by.
 func (c *Coordinator) warmFor(key string, ab ablation.Set) bool {
 	return !c.cfg.NoWarm && !c.set.unverified && c.set.traits != nil && key != "" && !ab.NoMemory
+}
+
+func (c *Coordinator) incrementalFor(spec protocol.ProbeSpec) bool {
+	var families [2]bool
+	for _, o := range spec.Observers {
+		if !o.Alt {
+			families[protocol.FamilyOf(o.Addr.Addr()).Index()] = true
+		}
+	}
+	return !c.set.unverified && families[0] && families[1]
 }
 
 func singlePortSpec(spec protocol.ProbeSpec) protocol.ProbeSpec {

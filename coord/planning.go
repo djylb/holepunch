@@ -40,6 +40,8 @@ type planOut struct {
 	// cold marks a side whose early report the warm merge could not
 	// complete: the session waits for its final report, unplanned.
 	cold          [2]bool
+	measured      [2]bool
+	waitFamily    bool
 	sessionMode   protocol.SessionMode // background when offered and both reports accept it
 	stunConflicts int                  // STUN values contradicting natprobe (MergeDiag)
 	term          *terminal
@@ -119,7 +121,7 @@ func (s *Session) plan(in planIn) planOut {
 	// change in place, the views and pair facts become the admission sets
 	// (admission.index), and raw still feeds the traits memory at the end.
 	// classify hands the planner a copy of its own.
-	cin := plan.ClassifyInput{
+	cin := plan.ClassifyInput{PreferredFamily: s.preferredFamily,
 		Initiator: out.pviews[0],
 		Responder: out.pviews[1],
 		// natprobe's own measurements, without the traits memory: the only
@@ -144,8 +146,8 @@ func (s *Session) plan(in planIn) planOut {
 		out.cls.Reject = protocol.ReasonNoCommonFamily
 	}
 	if out.cls.Reject != "" {
-		if out.cls.Reject == protocol.ReasonNoCommonFamily && (in.early[0] || in.early[1]) {
-			out.cold = in.early
+		if (out.cls.Reject == protocol.ReasonNoCommonFamily || out.cls.Reject == protocol.ReasonHardSymmetricRandom) && (in.early[0] || in.early[1]) {
+			out.waitFamily = true
 			return out
 		}
 		out.term = plannerEnd(out.cls.Reject, "")
@@ -180,14 +182,24 @@ func (s *Session) mergeViews(in planIn, out *planOut) bool {
 	verifiedOnly := s.c.cfg.Targets == TargetsVerifiedOnly
 	for r := range in.reports {
 		m, err := s.handle.Merge(roleOf(r), in.reports[r], nat.MergeOptions{Memory: mem, ClientKey: s.keys[r], VerifiedOnly: verifiedOnly,
-			Warm: in.early[r]})
+			Warm: in.early[r] && s.starts[r].Probe.Warm})
 		if err != nil {
 			out.term = &terminal{code: protocol.ReasonInternal, detail: trunc.String("merge: "+err.Error(), protocol.MaxDetail)}
 			return false
 		}
 		if in.early[r] {
 			m.View.Families = slices.DeleteFunc(slices.Clone(m.View.Families), func(f protocol.FamilyView) bool {
-				return !m.Warm[f.Family.Index()]
+				if m.Warm[f.Family.Index()] {
+					return false
+				}
+				complete := s.starts[r].Probe.Incremental && slices.ContainsFunc(in.reports[r].Families, func(fr protocol.FamilyReport) bool {
+					return fr.Family == f.Family && fr.Traits.Samples > 0
+				})
+				if complete && slices.ContainsFunc(f.Endpoints, func(e protocol.Endpoint) bool { return e.VerifiedPublicPrimary(f.Family) }) {
+					out.measured[r] = true
+					return false
+				}
+				return true
 			})
 			out.cold[r] = len(m.View.Families) == 0
 		}
@@ -493,13 +505,19 @@ func (s *Session) takePlanLocked(in planIn, out planOut, now time.Duration) (eff
 	st := &s.st
 	var fx effects
 	for r, early := range in.early {
-		if early && len(st.early[r].Families) > len(in.reports[r].Families) {
+		if early && (st.reports[r] != nil || extendsReport(&in.reports[r], st.early[r])) {
 			// Another family became ready while the planner ran off lock.
 			st.plan.end()
 			s.beginPlanLocked()
 			s.kick()
 			return fx, false
 		}
+	}
+	if out.waitFamily {
+		// Either role's next report can supply a shared, viable family.
+		st.plan.end()
+		s.rearmLocked(now)
+		return fx, false
 	}
 	if out.cold[0] || out.cold[1] {
 		for r, cold := range out.cold {
@@ -521,11 +539,11 @@ func (s *Session) takePlanLocked(in planIn, out planOut, now time.Duration) (eff
 		return fx, false
 	}
 	for r, early := range in.early {
+		st.plan.finalRaw[r] = !early
 		if early {
 			st.plan.warm[r] = WarmHit
-			if st.reports[r] != nil {
-				st.work.refine[r] = true
-				s.kick()
+			if out.measured[r] {
+				st.plan.warm[r] = WarmMeasured
 			}
 		}
 	}

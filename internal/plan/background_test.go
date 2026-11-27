@@ -122,3 +122,29 @@ func TestBackgroundOnly(t *testing.T) {
 		}
 	}
 }
+
+func TestDualFamilyRetryAndPreference(t *testing.T) {
+	v4, v6 := protocol.FamilyUDP4, protocol.FamilyUDP6
+	in := classifyInput(pdfTraits(v4), rndTraits(v4))
+	in.Initiator, in.Responder = dual(pdfTraits(v4), rndTraits(v6)), dual(rndTraits(v4), rndTraits(v6))
+	in.Measured = [2]protocol.PeerView{in.Initiator.Clone(), in.Responder.Clone()}
+	in.Pair.SharedFamilies = []protocol.Family{v6, v4}
+	p := DefaultPlanner{}
+	cl := p.Classify(in)
+	if cl.PairClass != PairRndRnd || cl.Advice != protocol.AdviceBackgroundViable || cl.Reject != "" {
+		t.Fatalf("hard primary, viable secondary: %+v", cl)
+	}
+	in.PreferredFamily = v4
+	cl = p.Classify(in)
+	if cl.PairClass != PairPDFRnd || len(cl.Families) != 2 || cl.Families[0] != v4 {
+		t.Fatalf("verified last success: %+v", cl)
+	}
+	in.Measured[1].Families[1].Endpoints[0].Verified = false
+	if cl = p.Classify(in); cl.Families[0] != v6 {
+		t.Fatalf("unverified preferred family took priority: %+v", cl)
+	}
+	in.Initiator.Families[1] = view(openTraits(v4)).Families[0]
+	if cl = p.Classify(in); cl.Advice != "" || cl.Reject != "" {
+		t.Fatalf("ordinary alternative suppressed: %+v", cl)
+	}
+}

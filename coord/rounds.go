@@ -197,6 +197,12 @@ func (s *Session) startRoundLocked(now time.Duration) effects {
 			Final:     pl.Final,
 			RTTMs:     uint16(min(a.rtt[r], 65535*time.Millisecond) / time.Millisecond),
 		}
+		if cur.n > 1 {
+			g.Retry = &protocol.RetryHint{Advice: st.plan.cls.Advice}
+			if isName(st.plan.cls.PairClass) {
+				g.Retry.PairClass = st.plan.cls.PairClass
+			}
+		}
 		if cur.n > 1 || cur.reanchored[r] {
 			// Round 1's plan travels in the summary; a round-1 go carries
 			// it again only re-aimed by an anchor refresh.
@@ -708,7 +714,7 @@ func (s *Session) stopTermLocked(reason protocol.Reason, stopDetail string) *ter
 	st := &s.st
 	code, detail := engine.AttributeDetail(st.rounds.ev)
 	if reason == "" {
-		reason = engine.TerminalReason(st.rounds.ev, st.bothRND() || st.seqRndVerdict())
+		reason = engine.TerminalReason(st.rounds.ev, st.hopelessFamilies())
 	}
 	if reason != code {
 		detail = ""
@@ -719,26 +725,21 @@ func (s *Session) stopTermLocked(reason protocol.Reason, stopDetail string) *ter
 	return plannerEnd(reason, detail)
 }
 
-// seqRndVerdict reports whether the primary family is a seq_x_rnd pair
-// natprobe measured as one no rung after the two cheap ones can open, and
-// both of them ran (engine.SeqRndVerdict).
-func (st *sessionState) seqRndVerdict() bool {
-	return st.plan.cls.PairClass == engine.PairSeqRnd && len(st.plan.cls.Families) > 0 && st.rounds.nonRescue >= engine.CheapRounds &&
-		engine.SeqRndVerdict(st.plan.cin.Measured, st.plan.cls.Families[0])
-}
-
-// bothRND reports whether both sides of the primary family are RND.
-func (st *sessionState) bothRND() bool {
-	if len(st.plan.cls.Families) == 0 {
-		return false
-	}
-	for _, v := range st.plan.views {
-		fv, ok := familyView(v, st.plan.cls.Families[0])
-		if !ok || engine.CategoryOf(fv.Traits) != engine.CatRND {
-			return false
+// hopelessFamilies applies the same no-contact verdict to each active
+// family. A hard primary cannot rule out a viable alternative.
+func (st *sessionState) hopelessFamilies() bool {
+	for _, f := range st.plan.cls.Families {
+		if st.rounds.nonRescue >= engine.CheapRounds && engine.SeqRndVerdict(st.plan.cin.Measured, f) {
+			continue
+		}
+		for _, v := range st.plan.views {
+			fv, ok := familyView(v, f)
+			if !ok || engine.CategoryOf(fv.Traits) != engine.CatRND {
+				return false
+			}
 		}
 	}
-	return true
+	return len(st.plan.cls.Families) > 0
 }
 
 // nextRound runs on the session goroutine after a round ended: it asks the

@@ -54,6 +54,9 @@ type ProbeSpec struct {
 	// NAT traits it remembers of this client, while probing goes on to the
 	// final report.
 	Warm bool `json:"warm,omitempty"`
+	// Incremental permits a completed family to be reported while another
+	// is probing. The coordinator verifies the current primary observation.
+	Incremental bool `json:"incremental,omitempty"`
 }
 
 // ObserverSpec is one natprobe observer.

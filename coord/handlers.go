@@ -18,8 +18,8 @@ func violation(r int, detail string) *terminal {
 
 // onReportLocked handles a probe_report: accepted once per side in binding
 // (the first side may probe before the second attaches) and probing, ignored
-// once confirming, a violation otherwise. A warm side (ProbeSpec.Warm) may
-// send an early report and extend it with the other family, then submit its final report
+// once confirming, a violation otherwise. A warm or incremental probe may
+// report a new family or a completed measurement, then submit its final report
 // while summarized or punching, when the session was planned on the early
 // one: it refines the plan (refine). A report gives an RTT sample (since
 // punch_start went out, less elapsed_ms). When each side has a report the
@@ -44,10 +44,10 @@ func (s *Session) onReportLocked(r int, m *protocol.ProbeReport, now time.Durati
 		return fx
 	}
 	switch {
-	case m.Early && !s.starts[r].Probe.Warm:
+	case m.Early && !s.starts[r].Probe.Warm && !s.starts[r].Probe.Incremental:
 		fx.end(violation(r, detailUnexpected))
 		return fx
-	case st.reports[r] != nil || m.Early && st.early[r] != nil && len(m.Families) <= len(st.early[r].Families):
+	case st.reports[r] != nil || m.Early && st.early[r] != nil && !extendsReport(st.early[r], m):
 		fx.end(violation(r, detailDuplicate))
 		return fx
 	}
@@ -65,7 +65,7 @@ func (s *Session) onReportLocked(r int, m *protocol.ProbeReport, now time.Durati
 	} else {
 		st.reports[r] = m
 	}
-	if late || st.plan.warm[r] == WarmHit {
+	if late || st.plan.warm[r].early() {
 		st.work.refine[r] = true
 		return fx
 	}
@@ -84,6 +84,24 @@ func (s *Session) onReportLocked(r int, m *protocol.ProbeReport, now time.Durati
 	s.beginPlanLocked()
 	s.rearmLocked(now)
 	return fx
+}
+
+// extendsReport requires a strict superset of previously reported families
+// and completed measurements. This bounds early reports to four per role.
+func extendsReport(prev, next *protocol.ProbeReport) bool {
+	progress := func(rep *protocol.ProbeReport) uint8 {
+		var bits uint8
+		for _, f := range rep.Families {
+			bit := uint8(1 << f.Family.Index())
+			bits |= bit
+			if f.Traits.Samples > 0 {
+				bits |= bit << 2
+			}
+		}
+		return bits
+	}
+	a, b := progress(prev), progress(next)
+	return a != b && a&b == a
 }
 
 // plannableLocked reports whether side r has a report the session can be

@@ -40,8 +40,11 @@ const (
 // ClassifyInput is the classification input. Every view is by role: the
 // server's merged view of the side exactly as the clients receive it.
 type ClassifyInput struct {
-	Initiator protocol.PeerView
-	Responder protocol.PeerView
+	// PreferredFamily is the caller's last successful family for this peer.
+	// Use this ordering hint only with fresh, verified endpoint evidence.
+	PreferredFamily protocol.Family
+	Initiator       protocol.PeerView
+	Responder       protocol.PeerView
 	// Measured is, by role (0 initiator, 1 responder), what natprobe itself
 	// measured of each family it observed, before the traits memory: a
 	// family natprobe did not observe is absent, and so is the whole view

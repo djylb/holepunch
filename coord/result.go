@@ -115,11 +115,15 @@ const (
 	// new public IP, an observation that contradicted the memory): the
 	// session waited for the final report.
 	WarmCold WarmStart = "cold"
+	// WarmMeasured means a completed family started while its sibling was still probing.
+	WarmMeasured WarmStart = "measured"
 	// WarmContradicted means the session was planned on the early report, and
 	// the final report overturned the remembered traits; the rounds after
 	// it were planned on the final report.
 	WarmContradicted WarmStart = "contradicted"
 )
+
+func (w WarmStart) early() bool { return w == WarmHit || w == WarmMeasured }
 
 // RoundRecord describes one round.
 type RoundRecord struct {
@@ -257,6 +261,23 @@ const (
 	retryStreakMax    = 2 * time.Minute
 	retryStreakTrials = 3
 )
+
+// classifiedRetry makes the wire delay and public retry result agree with
+// the pair's measured advice. Relay-only holds until the network changes.
+func classifiedRetry(code protocol.Reason, detail string, streak int, advice protocol.Advice) RetryAdvice {
+	r := retryFor(code, detail, streak)
+	if code == "" {
+		return r
+	}
+	switch {
+	case code == protocol.ReasonUDPBlocked, code == protocol.ReasonNoCommonFamily,
+		advice == protocol.AdviceRelayOnly, code == protocol.ReasonHardSymmetricRandom && advice == "":
+		return RetryAdvice{Advice: protocol.AdviceRelayOnly}
+	case advice == protocol.AdviceBackgroundViable:
+		return RetryAdvice{Advice: advice, Retryable: true, After: max(r.After, retryOneWay)}
+	}
+	return r
+}
 
 // retryFor is the retry advice of an end code. streak counts the initiator
 // key's consecutive candidate_timeout results, this one included.

@@ -105,7 +105,7 @@ func TestProtocolTable(t *testing.T) {
 		{MsgPunchReady, "punch_ready", "client", 1 << 10, typeOf[PunchReady](),
 			[]string{"session_id", "role", "elapsed_ms", "families"}},
 		{MsgPunchGo, "punch_go", "server", 8 << 10, typeOf[PunchGo](),
-			[]string{"session_id", "round", "delay_ms", "window_ms", "final?", "rtt_ms?", "plan?", "add_family?"}},
+			[]string{"session_id", "round", "delay_ms", "window_ms", "final?", "rtt_ms?", "plan?", "add_family?", "retry?"}},
 		{MsgProgress, "punch_progress", "client", 2 << 10, typeOf[Progress](),
 			[]string{"session_id", "role", "seq", "stage", "status", "round?", "at_ms", "detail?", "counters?", "meta?"}},
 		{MsgAssist, "punch_assist", "both", 1 << 10, typeOf[Assist](),
@@ -181,7 +181,8 @@ func TestProtocolTable(t *testing.T) {
 	checkFields(t, "round_result.families.remap", typeOf[Remap](), "o", "a", "c")
 	checkFields(t, "stats", typeOf[Stats](), "sent", "recv", "replies", "rounds", "hits", "drops", "budget_hit?")
 	checkFields(t, "timing", typeOf[Timing](), "probe_ms", "summary_wait_ms", "go_wait_ms", "punch_ms", "handover_ms")
-	checkFields(t, "ProbeSpec", typeOf[ProbeSpec](), "v", "observers", "extra", "second_socket", "siblings", "stun?", "rtt_hint_ms?", "warm?")
+	checkFields(t, "ProbeSpec", typeOf[ProbeSpec](), "v", "observers", "extra", "second_socket", "siblings", "stun?", "rtt_hint_ms?", "warm?", "incremental?")
+	checkFields(t, "PunchGo.retry", typeOf[RetryHint](), "pair_class?", "advice?")
 	checkFields(t, "ProbeSpec.observers", typeOf[ObserverSpec](), "id", "addr", "group", "alt?")
 	checkFields(t, "FamilyReport", typeOf[FamilyReport](), "family", "failure?", "sockets", "filters", "stun?", "port_map?", "port_map_failed?", "local_addrs", "overlay?", "traits")
 	checkFields(t, "punch_assist (peer_targets window)", typeOf[PortWindow](), "ip", "lo", "hi")

@@ -112,7 +112,13 @@ func (n nativeLoopbackNetwork) ListenPacket(ctx context.Context, network string,
 	return n.Network.ListenPacket(ctx, network, netip.AddrPortFrom(addr, local.Port()), purpose)
 }
 
-func TestNativeWarmReportWithIPv6Blackhole(t *testing.T) {
+func TestNativeEarlyReportWithIPv6Blackhole(t *testing.T) {
+	t.Run("warm", func(t *testing.T) { nativeEarlyReport(t, true) })
+	t.Run("measured", func(t *testing.T) { nativeEarlyReport(t, false) })
+}
+
+func nativeEarlyReport(t *testing.T, warm bool) {
+	t.Helper()
 	v4 := listenLoopback(t, protocol.FamilyUDP4).LocalAddr().(*net.UDPAddr).AddrPort().Addr()
 	v6 := listenLoopback(t, protocol.FamilyUDP6).LocalAddr().(*net.UDPAddr).AddrPort().Addr()
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
@@ -158,13 +164,19 @@ func TestNativeWarmReportWithIPv6Blackhole(t *testing.T) {
 	s := w.newSession()
 	ps := w.startFor(s, protocol.RoleInitiator, testTimeouts(), nil)
 	ps.Probe = w.srv.ProbeSpec()
-	ps.Probe.Warm = true
+	ps.Probe.Warm = warm
+	ps.Probe.Incremental = !warm
 	ps.Timeouts.ProbeTimeoutMs = 5000
 	a, b := net.Pipe()
 	defer func() { _ = a.Close() }()
 	link := newSrvLink(t, b)
 	defer link.close()
+	paths := 1
+	if !warm {
+		paths = 2
+	}
 	out := runClient(ctx, a, Options{
+		MaxPaths:        paths,
 		Network:         nativeLoopbackNetwork{Network: SystemNetwork(), v4: v4, v6: v6},
 		ControlSecurity: protocol.ControlSecurityInsecureForTesting,
 	})

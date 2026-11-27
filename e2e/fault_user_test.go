@@ -8,7 +8,6 @@ import (
 	"slices"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/djylb/holepunch/coord"
 	"github.com/djylb/holepunch/internal/goroutines"
@@ -225,9 +224,6 @@ func runUserFault(t *testing.T, uf userFault, seed int64) []string {
 	for _, s := range sides {
 		s.net.dropFrom(nil)
 	}
-	if fired.Load() == 0 {
-		add("the user code never ran")
-	}
 	internal := uf.allowInternal && r.out[observed].reason() == protocol.ReasonInternal
 	for i := range 2 {
 		got := r.out[i].reason()
@@ -239,10 +235,7 @@ func runUserFault(t *testing.T, uf userFault, seed int64) []string {
 			add("%s: outcome %q (%v), want success", roles[i], got, r.out[i].err)
 		}
 	}
-	if uf.count != nil && fired.Load() > 0 && countedWithin(r, w, uf.count, scaled(time.Second)) == 0 {
-		add("%d panics, none counted", fired.Load())
-	}
-	if uf.check != nil && fired.Load() > 0 && r.out[0].ok() && r.out[1].ok() {
+	if uf.check != nil && r.out[0].ok() && r.out[1].ok() {
 		if err := uf.check(r); err != nil {
 			add("%v", err)
 		}
@@ -250,25 +243,20 @@ func runUserFault(t *testing.T, uf userFault, seed int64) []string {
 	cr := &cellRun{c: &cell{name: "user/" + uf.name, class: classMust}, seed: seed, w: w, sides: sides, r: r}
 	cr.measure()
 	v = append(v, cr.checkResources()...)
-	if len(v) > 0 {
-		v = append(v, cr.dumpNote(t, v, "user"))
-	}
 	if err := w.close(); err != nil {
 		add("world close: %v", err)
 	}
-	return v
-}
-
-// countedWithin polls a panic counter for a while: the coordinator counts
-// an OnResult panic after it delivered the Result.
-func countedWithin(r *run, w *world, count func(*run, *world) int, d time.Duration) int {
-	deadline := time.Now().Add(d)
-	for {
-		if c := count(r, w); c > 0 || time.Now().After(deadline) {
-			return c
-		}
-		time.Sleep(10 * time.Millisecond)
+	// OnResult runs after Session.Done closes. Coordinator.Close joins
+	// callbacks and their panic accounting before either counter is read.
+	if n := fired.Load(); n == 0 {
+		add("the user code never ran")
+	} else if uf.count != nil && uf.count(r, w) == 0 {
+		add("%d panics, none counted", n)
 	}
+	if len(v) > 0 {
+		v = append(v, cr.dumpNote(t, v, "user"))
+	}
+	return v
 }
 
 // TestFaultUserCode is the user-code row of the client fault matrix: a

@@ -16,6 +16,7 @@ import (
 // a plain probe after it gets plain replies.
 func TestOpenerProbe(t *testing.T) {
 	r := newRig(t, rigOpts{reg: RegistryConfig{ProbeBudgetPerRole: math.MaxUint16, SessionRate: Rate{PerSec: 1e6, Burst: 1e6}, ExtraQuotaPerRole: 255}})
+	r.s.cfg.AcceptSTUNEnvelope = true
 	register(t, r.reg, "s1", tok(1), rt(1))
 	c := newClient(t, tok(1), rt(1), udpwire.RoleInitiator)
 	sock := nat.SocketID(protocol.FamilyUDP4, 0)
@@ -57,6 +58,7 @@ func TestOpenerProbe(t *testing.T) {
 // foreign before any lookup and never answered.
 func TestOpenerRejects(t *testing.T) {
 	r := newRig(t, rigOpts{})
+	r.s.cfg.AcceptSTUNEnvelope = true
 	register(t, r.reg, "s1", tok(1), rt(1))
 	c := newClient(t, tok(1), rt(1), udpwire.RoleInitiator)
 	w := c.codec.Wrap(nil, c.probe(probetest.Probe{Obs: 0}))
@@ -83,6 +85,12 @@ func TestNativeObserverReplies(t *testing.T) {
 			p = c.codec.Wrap(nil, p)
 		}
 		out := r.deliver(1, p, srcA)
+		if wrap {
+			if len(out) != 0 {
+				t.Fatal("accepted STUN envelope without opt-in")
+			}
+			continue
+		}
 		if len(out) == 0 {
 			t.Fatal("missing native observer reply")
 		}

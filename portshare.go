@@ -120,16 +120,17 @@ func shareable(netw Network) bool { return reflect.ValueOf(netw).Comparable() }
 // from its creation until its conn is closed (retire), so a session never
 // binds the port while the library still holds it.
 type portShare struct {
-	sp       *SharedPorts
-	key      shareKey
-	conn     net.PacketConn // set by bind on success, before bound closes
-	local    net.Addr       // conn's local address, read once by bind
-	g        *life.Group
-	bound    chan struct{}                    // closed when bind is done
-	gone     chan struct{}                    // closed by retire once the conn is closed and the share forgotten
-	owners   map[netip.AddrPort]*sharedConn   // guarded by mu
-	writers  map[netip.AddrPort][]*sharedConn // immutable per-source snapshots guarded by mu
-	punching []*sharedConn                    // immutable snapshot guarded by mu
+	sp        *SharedPorts
+	key       shareKey
+	conn      net.PacketConn // set by bind on success, before bound closes
+	local     net.Addr       // conn's local address, read once by bind
+	g         *life.Group
+	bound     chan struct{}                    // closed when bind is done
+	gone      chan struct{}                    // closed by retire once the conn is closed and the share forgotten
+	owners    map[netip.AddrPort]*sharedConn   // guarded by mu
+	writers   map[netip.AddrPort][]*sharedConn // immutable per-source snapshots guarded by mu
+	envelopes []*sharedConn                    // punching members accepting STUN-enclosed ciphertext
+	punching  []*sharedConn                    // immutable snapshot guarded by mu
 
 	turn   chan struct{} // the write turn across members: one hop change and write at a time
 	hop    hopCtl
@@ -157,7 +158,7 @@ type portShare struct {
 // is being bound wait for that bind; when it fails they bind themselves, so
 // each gets its own error. A socket being closed is waited for, then bound
 // anew.
-func (sp *SharedPorts) join(ctx context.Context, netw Network, network string, laddr netip.AddrPort, accept packetDecoder) (*sharedConn, error) {
+func (sp *SharedPorts) join(ctx context.Context, netw Network, network string, laddr netip.AddrPort, accept packetDecoder, envelopes bool) (*sharedConn, error) {
 	key := shareKey{netw: netw, network: network, laddr: laddr}
 	for {
 		sp.mu.Lock()
@@ -183,7 +184,7 @@ func (sp *SharedPorts) join(ctx context.Context, netw Network, network string, l
 		if sh.conn == nil { // the creator's bind failed: try ours
 			continue
 		}
-		if c := sh.add(accept); c != nil {
+		if c := sh.add(accept, envelopes); c != nil {
 			return c, nil
 		}
 		// The socket is closing: wait until it is closed and bind it anew.
@@ -248,7 +249,7 @@ func (sp *SharedPorts) forget(sh *portShare) {
 }
 
 // add makes a new member; nil when the socket is closing.
-func (sh *portShare) add(accept packetDecoder) *sharedConn {
+func (sh *portShare) add(accept packetDecoder, envelopes bool) *sharedConn {
 	c := &sharedConn{sh: sh, accept: accept, q: make(chan receivedDatagram, shareQueue),
 		closed: make(chan struct{}), rd: newDeadline(), wdWait: newDeadline()}
 	sh.mu.Lock()
@@ -258,6 +259,9 @@ func (sh *portShare) add(accept packetDecoder) *sharedConn {
 	}
 	sh.members = append(slices.Clip(sh.members), c)
 	sh.punching = append(slices.Clip(sh.punching), c)
+	if envelopes {
+		sh.envelopes = append(slices.Clip(sh.envelopes), c)
+	}
 	return c
 }
 
@@ -265,6 +269,9 @@ func (sh *portShare) add(accept packetDecoder) *sharedConn {
 func (sh *portShare) leavePunching(c *sharedConn) {
 	if i := slices.Index(sh.punching, c); i >= 0 {
 		sh.punching = slices.Delete(slices.Clone(sh.punching), i, i+1)
+	}
+	if i := slices.Index(sh.envelopes, c); i >= 0 {
+		sh.envelopes = slices.Delete(slices.Clone(sh.envelopes), i, i+1)
 	}
 	for ap := range c.wrote {
 		old := sh.writers[ap]
@@ -379,20 +386,24 @@ func (sh *portShare) route(pkt []byte, from netip.AddrPort) {
 	sh.sp.stats.packets.Add(1)
 	sh.mu.Lock()
 	open, owner, writers := sh.punching, sh.owners[from], sh.writers[from]
+	candidates := open
+	if udpwire.Wrapped(pkt) {
+		candidates = sh.envelopes
+	}
 	sh.mu.Unlock()
 	var identified time.Time
 	var opened *openedPacket
 	trials := 0
 
-	if len(open) > 0 && (owner == nil || len(writers) > 0) {
-		if inner, d := peerPayload(pkt); d == udpwire.OK {
+	if len(candidates) > 0 && (owner == nil || len(writers) > 0) {
+		if inner, d := peerPayload(pkt, true); d == udpwire.OK {
 			start := time.Now()
 			opened = &openedPacket{err: udpwire.ErrAuth}
-			for range open {
-				i := sh.cursor % len(open)
-				c := open[i]
+			for range candidates {
+				i := sh.cursor % len(candidates)
+				c := candidates[i]
 				if c.accept == nil {
-					sh.cursor = (i + 1) % len(open)
+					sh.cursor = (i + 1) % len(candidates)
 					continue
 				}
 				if !sh.classify.take(start, 0) {
@@ -401,7 +412,7 @@ func (sh *portShare) route(pkt []byte, from netip.AddrPort) {
 					break
 				}
 				trials++
-				sh.cursor = (i + 1) % len(open)
+				sh.cursor = (i + 1) % len(candidates)
 				opened.err = c.accept(inner, opened)
 				if opened.err == udpwire.OK || opened.err == udpwire.ErrPayload {
 					identified = start

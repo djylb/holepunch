@@ -24,8 +24,8 @@ type Error struct {
 	AbortedBy  protocol.Role // "", initiator, responder or server: punch_abort.by
 	Detail     string        // fine-grained cause, at most 256 bytes; the peer's or server's abort detail verbatim
 	RetryAfter time.Duration // punch_abort.retry_after_ms (server_busy and the like)
-	// Advice is the server's suggestion for the next attempt, from the
-	// summary (probe_summary.plan.advice):
+	// Advice is the latest server suggestion from the summary, a later
+	// round, or the terminal abort:
 	// background_viable — stay on the relay and punch again in Background
 	// mode — relay_only, or "" (retry as before, or failed before the
 	// summary). Diagnostics.Plan.BackgroundOnly tells whether the server
@@ -193,10 +193,11 @@ func (rt *runtime) attribute() *failure {
 		budgetUsedPct: pct, udpBlocked: rt.udpBlocked.Load(), birthdayRan: rt.birthdayRan,
 		hit: se.hit, seenFrom: se.seenFrom, peerSeenUs: se.peerSeen, icmpUnreach: se.icmpMax,
 	}
+	ev.bothRND = len(rt.workers) > 0
 	for _, w := range rt.workers {
 		ev.tokenMismatch += int(w.fs.cnt.tokenMismatch.Load())
-		if engine.CategoryOf(w.selfTraits) == engine.CatRND && engine.CategoryOf(w.peerTraits) == engine.CatRND {
-			ev.bothRND = true
+		if engine.CategoryOf(w.selfTraits) != engine.CatRND || engine.CategoryOf(w.peerTraits) != engine.CatRND {
+			ev.bothRND = false
 		}
 	}
 	r, d := attributePunch(ev)

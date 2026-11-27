@@ -102,9 +102,10 @@ type ProbeReport struct {
 	Control   ControlSpec `json:"control"` // version + accepted features
 	Caps      ClientCaps  `json:"caps"`
 	ElapsedMs uint32      `json:"elapsed_ms"` // punch_start received → this frame written (an RTT sample)
-	// Early marks the report a warm session sends before probing ends
-	// (ProbeSpec.Warm): the rows answered so far, no traits and no port
-	// mapping. The final report follows, and replaces it.
+	// Early marks a cumulative report before all families finish. Warm
+	// permits reporting a first ACK with no traits. Incremental permits
+	// reporting completed measurements (Traits.Samples > 0). The final
+	// report replaces all earlier ones and carries pending port mappings.
 	Early     bool           `json:"early,omitempty"`
 	Families  []FamilyReport `json:"families"` // 1..2
 	Clock     ClockSample    `json:"clock"`
@@ -139,8 +140,18 @@ type PunchReady struct {
 
 // ---- 5 punch_go (S→C, one per round per side) ----
 
+// RetryHint is the coordinator's current classification and failure advice.
+// The pair class describes the primary family. Advice covers all families.
+type RetryHint struct {
+	PairClass string `json:"pair_class,omitempty"`
+	Advice    Advice `json:"advice,omitempty"`
+}
+
 // PunchGo starts a round: fire at (the instant the frame was read) + DelayMs.
 type PunchGo struct {
+	// Retry replaces both summary fields together after reclassification.
+	Retry *RetryHint `json:"retry,omitempty"`
+
 	// AddFamily introduces one newly verified family from round two onward.
 	// It travels with every go using that family, so a skipped go is harmless.
 	AddFamily *FamilyAddition `json:"add_family,omitempty"`

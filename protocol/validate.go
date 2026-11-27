@@ -142,6 +142,11 @@ func (m PunchGo) Validate() error {
 	if m.WindowMs == 0 {
 		return violation("window_ms", "missing")
 	}
+	if h := m.Retry; h != nil {
+		if !h.Advice.Valid() || (h.PairClass != "" && !isName(h.PairClass, maxName)) {
+			return violation("retry", "invalid classification or advice")
+		}
+	}
 	if a := m.AddFamily; a != nil {
 		if m.Round < 2 || m.Plan == nil || a.Peer.Family != a.Self.Family ||
 			!slices.ContainsFunc(m.Plan.Sides, func(s FamilySide) bool { return s.Family == a.Self.Family }) {

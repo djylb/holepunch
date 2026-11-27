@@ -98,21 +98,21 @@ func slowViable(fp familyPlan, pol protocol.Policy) bool {
 	return fp.PairClass == PairPDFRnd && !fp.Unverified && fp.OpensA && tier.Rank() >= protocol.BirthdayConservative.Rank()
 }
 
-// adviceFor is what a failure of a session whose primary family is fp
-// suggests: background_viable when the slow
-// birthday can connect the pair — about 85% in its 45 s, against about 22%
-// for the interactive ladder — relay_only when no mode is expected to:
-// two random sides, a SEQ(APDF) × RND pair natprobe measured, or a
-// pair rejected at summary time. Other pairs get no advice: a
-// retry as before is the right move.
-func adviceFor(fp familyPlan, reject protocol.Reason, pol protocol.Policy) protocol.Advice {
-	switch {
-	case reject == protocol.ReasonHardSymmetricRandom, fp.PairClass == PairRndRnd, fp.CheapOnly:
-		return protocol.AdviceRelayOnly
-	case slowViable(fp, pol):
-		return protocol.AdviceBackgroundViable
+// adviceFor weighs the available families together. Keep an ordinary retry
+// if one family supports it, then a measured background attempt. Only a
+// pair with no such family should stay on the relay alone.
+func adviceFor(fams []familyPlan, pol protocol.Policy) protocol.Advice {
+	advice := protocol.AdviceRelayOnly
+	for _, f := range fams {
+		switch {
+		case f.PairClass == PairRndRnd || f.CheapOnly:
+		case slowViable(f, pol):
+			advice = protocol.AdviceBackgroundViable
+		default:
+			return ""
+		}
 	}
-	return ""
+	return advice
 }
 
 // BackgroundOnly reports whether a pair of exits connects only through the

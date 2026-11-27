@@ -125,18 +125,11 @@ type Config struct {
 	Observer func(Event)
 	// Budget holds the extreme switch.
 	Budget BudgetConfig
-	// NoWarm turns warm starts off. By default a client the TraitsMemory
-	// knows starts warm: a session with its ClientKey asks it
-	// (ProbeSpec.Warm) for an early probe_report once
-	// one probe of each family is answered, and when the memory remembers an
-	// endpoint-independent mapping (EIM) of that client at the public IP just
-	// observed — and the observation does not contradict it — the session
-	// is planned on that report instead of waiting for probing to end
-	// (natprobe Merge, MergeOptions.Warm). Otherwise it waits for the final
-	// report as before, which costs nothing; and when the final report of a
-	// warm side contradicts the memory, it replaces the planning input from
-	// the next round on. It needs a Registry, a TraitsMemory and the
-	// sessions' ClientKeys. Result.Warm tells how each side started.
+	// NoWarm disables starting on a first ACK and remembered EIM traits.
+	// A warm start needs a Registry, TraitsMemory, ClientKey and a fresh
+	// observation consistent with the cached public address. Independently,
+	// with dual-stack observers a completed, verified family can start while
+	// the other is still probing. Result.Warm records which evidence was used.
 	NoWarm bool
 	// ObserveProgress also turns every accepted punch_progress into an event.
 	ObserveProgress bool

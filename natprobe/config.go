@@ -86,6 +86,7 @@ type ServerConfig struct {
 	Groups             []ObserverGroup // at least one non-alt group (that starts: ObserverGroup.Optional); ≤ 32 addresses (slots) in all, ≤ 16 observers and ≤ 1 alt group per family
 	BasePort           int             // listeners on BasePort..BasePort+PortCount-1; 0 = ports chosen by the kernel
 	PortCount          int             // default 3, 2..8
+	AcceptSTUNEnvelope bool            // accept probes in the older STUN envelope and send native encrypted replies
 	NoExtraReply       bool            // disables extra replies; the ack says so
 	ExtraSockets       int             // extra-reply pool per group, default 4, 1..16; fixed, never rotated
 	ReadersPerListener int             // default 2, 1..8

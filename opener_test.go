@@ -94,7 +94,21 @@ func TestOpenerReceived(t *testing.T) {
 		t.Fatal(err)
 	}
 	from := netipAP("198.51.100.9", 7000)
+	wrapped := peer.Wrap(nil, pkt)
+	rt.dispatch(s, wrapped, from, nil)
+	if !rt.peerWin.accept(ph.Seq) {
+		t.Fatal("default receive path authenticated a STUN envelope")
+	}
+	rt.opts.AcceptSTUNEnvelope = true
+	ph.Seq = peer.NextSeq()
+	pkt, err = peer.Seal(nil, &ph, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
 	rt.dispatch(s, peer.Wrap(nil, pkt), from, nil)
+	if rt.peerWin.accept(ph.Seq) {
+		t.Fatal("opted-in receive path did not authenticate a STUN envelope")
+	}
 	fs := rt.fam(protocol.FamilyUDP4)
 	if got := fs.cnt.drops[dropRole].Load() + fs.cnt.drops[dropForeign].Load() + fs.cnt.drops[dropAuth].Load(); got != 0 {
 		t.Fatalf("opener dropped (%d)", got)

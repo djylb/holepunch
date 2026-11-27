@@ -84,3 +84,21 @@ func TestBackgroundClassGuard(t *testing.T) {
 		t.Fatalf("no random side: %s", got)
 	}
 }
+
+func TestClassifiedRetry(t *testing.T) {
+	for _, tc := range []struct {
+		reason protocol.Reason
+		hint   protocol.Advice
+		want   RetryAdvice
+	}{
+		{protocol.ReasonCandidateTimeout, protocol.AdviceRelayOnly, RetryAdvice{Advice: protocol.AdviceRelayOnly}},
+		{protocol.ReasonHardSymmetricRandom, "", RetryAdvice{Advice: protocol.AdviceRelayOnly}},
+		{protocol.ReasonUDPBlocked, protocol.AdviceBackgroundViable, RetryAdvice{Advice: protocol.AdviceRelayOnly}},
+		{protocol.ReasonHardSymmetricRandom, protocol.AdviceBackgroundViable, RetryAdvice{Advice: protocol.AdviceBackgroundViable, Retryable: true, After: retryOneWay}},
+		{"", protocol.AdviceRelayOnly, RetryAdvice{}},
+	} {
+		if got := classifiedRetry(tc.reason, "", 0, tc.hint); got != tc.want {
+			t.Errorf("reason %q advice %q: %+v, want %+v", tc.reason, tc.hint, got, tc.want)
+		}
+	}
+}

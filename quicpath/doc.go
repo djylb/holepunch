@@ -46,8 +46,9 @@
 // and verify its matching response. Record the event with
 // sess.ConfirmTransport(pipe.Path()) before routing new streams to this pipe.
 // Keep the relay available while active streams drain. On path loss, try
-// the other confirmed paths first. If they fail, coalesce requests for a
-// fresh punch per peer on the authenticated control channel. Revalidate any
+// Endpoint.DialBackup on the initiator and Endpoint.AcceptAny on the responder.
+// If they fail, use a holepunch.PeerRetry per authenticated peer to coalesce
+// requests for a fresh punch on the control channel. Revalidate any
 // remembered family or mapping against current observations. A new remote
 // address on a shared port needs a newly confirmed path.
 //
