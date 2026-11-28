@@ -5,7 +5,7 @@ go 1.26.0
 require (
 	github.com/djylb/holepunch v0.0.0
 	github.com/djylb/holepunch/quicpath v0.0.0
-	github.com/djylb/timeshim v0.0.0-20261127164912-d5db81fbd4d9
+	github.com/djylb/timeshim v0.0.0-20261127195401-343d87836828
 	github.com/quic-go/quic-go v0.65.0
 )
 
