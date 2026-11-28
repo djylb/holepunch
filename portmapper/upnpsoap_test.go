@@ -60,7 +60,7 @@ func TestSOAPRequest(t *testing.T) {
 	}))
 	defer srv.Close()
 	u, _ := url.Parse(srv.URL + "/ctl")
-	hc := newHTTPClient()
+	hc := newHTTPClient(nil)
 	inner := hc.Transport
 	hc.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		sent = r.Header.Clone()
@@ -120,7 +120,7 @@ func TestWANServices(t *testing.T) {
 		}}},
 	}
 	loc, _ := url.Parse("http://192.168.1.1:5000/rootDesc.xml")
-	svcs, err := wanServices(desc, loc, newHTTPClient())
+	svcs, err := wanServices(desc, loc, newHTTPClient(nil))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -1,8 +1,13 @@
 package portmapper
 
 import (
+	"context"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
+
+	"github.com/djylb/holepunch/internal/life"
 )
 
 // HTTP limits for the UPnP device description and SOAP answers.
@@ -17,8 +22,9 @@ const (
 // goroutines, outlives a request; the proxy environment is ignored because
 // the gateway is on the local network; redirects are not followed; bodies are
 // limited to maxUPnPBody.
-func newHTTPClient() *http.Client {
+func newHTTPClient(dial func(context.Context, string, string) (net.Conn, error)) *http.Client {
 	tr := &http.Transport{
+		DialContext:            dial,
 		Proxy:                  nil,
 		DisableKeepAlives:      true,
 		MaxResponseHeaderBytes: maxUPnPHeaderSize,
@@ -27,6 +33,21 @@ func newHTTPClient() *http.Client {
 		Transport:     limitTransport{tr},
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
+}
+
+func (m *Mapper) upnpClient(local netip.Addr) *http.Client {
+	if m.cfg.DialContext == nil {
+		return newHTTPClient(nil)
+	}
+	return newHTTPClient(func(ctx context.Context, network, addr string) (conn net.Conn, err error) {
+		perr := life.Safe("portmapper.DialContext", func() {
+			conn, err = m.cfg.DialContext(ctx, local, network, addr)
+		})
+		if perr != nil {
+			return nil, perr
+		}
+		return conn, err
+	})
 }
 
 // limitTransport ends the dial of every failed request and limits every

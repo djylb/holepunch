@@ -190,7 +190,7 @@ func (m *Mapper) runAttempt(ctx context.Context, a *attempt, gw, local netip.Add
 			}
 		case protocol.PortMapUPnP:
 			var p *upnpProbe
-			if p, r.err = upnpDiscover(actx, m.openRequest, m.hc, local, gw, m.ssdpPort, m.ssdpMulticast); r.err == nil {
+			if p, r.err = upnpDiscover(actx, m.openRequest, m.upnpClient(local), local, gw, m.ssdpPort, m.ssdpMulticast); r.err == nil {
 				r.create = p.create
 			}
 		}

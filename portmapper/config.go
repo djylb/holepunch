@@ -21,6 +21,12 @@ type Config struct {
 		OutboundAddr(ctx context.Context, network string) (netip.Addr, error)
 	}
 
+	// DialContext opens the TCP connections for UPnP description and SOAP
+	// requests for mappings of local, including renewal and deletion. A nil
+	// function uses the system dialer. It must honour ctx.
+	//holepunch:callback
+	DialContext func(ctx context.Context, local netip.Addr, network, addr string) (net.Conn, error)
+
 	// AttemptTimeout bounds each network phase of a method: the PCP mapping
 	// request and the NAT-PMP and UPnP probes (which run in parallel), each
 	// NAT-PMP or UPnP mapping request, and each renewal. Default 1.2 s.

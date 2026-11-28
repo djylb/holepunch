@@ -66,7 +66,7 @@ func TestUPnPServicesStayOnDeviceHost(t *testing.T) {
 		}
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, desc) }))
 		loc, _ := url.Parse(srv.URL + "/rootDesc.xml")
-		hc := newHTTPClient()
+		hc := newHTTPClient(nil)
 		d, err := fetchDescription(context.Background(), hc, loc)
 		srv.Close()
 		if err != nil {
@@ -88,20 +88,25 @@ func TestUPnPServicesStayOnDeviceHost(t *testing.T) {
 // a gateway that drops the connection attempt keeps it running, after the
 // request and after Close, until the operating system's connect timeout.
 func TestHTTPDialEndsWithRequest(t *testing.T) {
-	hc := newHTTPClient()
-	tr := hc.Transport.(limitTransport).tr
-	t.Cleanup(tr.CloseIdleConnections) // ends a dial left running by a failure
+	local := netip.MustParseAddr("192.0.2.2")
+	const gateway = "192.0.2.1:5000"
 	dials := make(chan context.Context, 1)
 	// A gateway that drops the connection attempt: the dial waits for its
 	// context, as net.Dialer does.
-	tr.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
+	m := New(Config{DialContext: func(ctx context.Context, src netip.Addr, network, address string) (net.Conn, error) {
+		if src != local || network != "tcp" || address != gateway {
+			t.Errorf("dial from %v to %s %s", src, network, address)
+		}
 		dials <- ctx
 		<-ctx.Done()
 		return nil, ctx.Err()
-	}
-	ctx, cancel := context.WithCancel(context.Background())
+	}})
+	t.Cleanup(func() { _ = m.Close() })
+	hc := m.upnpClient(local)
+	t.Cleanup(hc.Transport.(limitTransport).tr.CloseIdleConnections)
+	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://192.0.2.1:5000/rootDesc.xml", http.NoBody)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+gateway+"/rootDesc.xml", http.NoBody)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -133,7 +138,7 @@ func TestFetchRootDeviceRejectsOversizedAndRedirects(t *testing.T) {
 		_, _ = io.WriteString(w, "<root>"+big+"</root>")
 	}))
 	defer srv.Close()
-	hc := newHTTPClient()
+	hc := newHTTPClient(nil)
 	loc, _ := url.Parse(srv.URL + "/rootDesc.xml")
 	if _, err := fetchDescription(context.Background(), hc, loc); !errors.Is(err, errBodyTooLarge) {
 		t.Fatalf("oversized description: err = %v", err)

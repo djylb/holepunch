@@ -45,6 +45,11 @@ type Env struct {
 	Clock  timeshim.Clock
 	Net    Network
 	Logger *slog.Logger
+	// AllowSTUN filters third-party STUN destinations before probing.
+	// It is called only when SocketOptions.ThirdPartySTUN is enabled.
+	// A nil function permits the advertised STUN servers.
+	//holepunch:callback
+	AllowSTUN func(netip.AddrPort) bool
 }
 
 // SocketOptions controls local UDP sockets and tightens the negotiated
@@ -388,6 +393,13 @@ func (rt *runtime) acceptStart(s startMsg) error {
 func (rt *runtime) setupSession(m protocol.PunchStart, at time.Time) error {
 	if !rt.opts.Sockets.ThirdPartySTUN {
 		m.Probe.STUN = nil
+	} else if allow := rt.opts.Env.AllowSTUN; allow != nil {
+		err := life.Safe("env.AllowSTUN", func() {
+			m.Probe.STUN = slices.DeleteFunc(slices.Clone(m.Probe.STUN), func(addr netip.AddrPort) bool { return !allow(addr) })
+		})
+		if err != nil {
+			return fail(protocol.ReasonProtocolViolation, "stun_policy", err)
+		}
 	}
 	rt.start, rt.role, rt.startAt, rt.started = m, m.Role, at, true
 	codec, err := udpwire.NewCodec(m.Token, m.Wire.RouteID, udpwire.Role(m.Role.Code()),

@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"net"
-	"net/http"
 	"net/netip"
 	"sync"
 	"time"
@@ -48,7 +47,6 @@ type Mapper struct {
 	cfg Config
 	g   *life.Group    // every goroutine of the Mapper; its context ends when Close starts
 	clk timeshim.Clock // renewal schedule and gateway cache expiry
-	hc  *http.Client
 	gw  gatewayCache
 
 	// cleanup bounds the deletes that run in the group after Map has moved
@@ -80,7 +78,6 @@ func New(cfg Config) *Mapper {
 		cfg:           cfg,
 		g:             life.New(context.Background()),
 		clk:           timeshim.Real,
-		hc:            newHTTPClient(),
 		leases:        make(map[*lease]struct{}),
 		discover:      cfg.Gateway,
 		pcpPort:       pcpServerPort,
