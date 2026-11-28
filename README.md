@@ -39,9 +39,9 @@ go get github.com/djylb/holepunch
   public nonce-derived mask, so observers of the wire can correlate queries.
   Each token holder shares the AEAD key and can generate valid role fields.
   Bind the peer's transport identity to the authenticated control channel.
-  Native sends always use encrypted datagrams. To receive encrypted packets
-  inside legacy STUN envelopes, explicitly set `SocketOptions.AcceptSTUNEnvelope`
-  on the client or `natprobe.ServerConfig.AcceptSTUNEnvelope` on the observer.
+  The first datagram of a flow carries its sealed payload in a STUN Binding
+  Request. A host's observers wrap replies so a new return flow can open
+  even when the initial request was lost.
   Separately, `SocketOptions.ThirdPartySTUN` permits plaintext mapping queries.
   Send rate, new targets and distinct ports are capped per session.
 - **Many network shapes.** IPv4 and IPv6, dual stack, same LAN, same host,
@@ -158,6 +158,17 @@ independently authenticated binding. Use `Endpoint.LocalPin()` to publish the
 local pin through that channel. The default trusts the coordinator to bind
 peer identities to the pins exchanged in signaling.
 
+`coord.HostConfig.Announce` can add observer addresses for each peer.
+The host announces the shared groups first, and packs the additional addresses
+in callback order within the observer limits. For a public peer, public
+candidates are preferred among the additional addresses. Only pass a peer's
+reported server address when the control carrier reaches the host directly.
+
+`HostConfig.PortMapping` sets the switches and lease limit sent to both peers.
+`PairOptions.PortMapping` can replace that policy for one pair. Each peer's
+local limits can further restrict the offered methods and lease. A peer needs
+a local `SocketOptions.PortMapper` to use gateway mappings.
+
 ### Keep a direct route available
 
 Use one `Endpoint.Maintain(ctx, open, opt)` per authorization scope and
@@ -177,6 +188,11 @@ while the replacement connects. When two generations are still in use,
 `Blocked` asks the owner to release one after draining it. Other goroutines
 can call `Wait(ctx)` to borrow the current direct connection. End the
 authorization scope with `Revoke(cause)` or release the path with `Close()`.
+
+A direct-delivery generation mismatch ends the maintained intent with
+`protocol.ReasonControlVersionMismatch`. An application can continue using
+its relay and start a fresh intent after updating the participating processes.
+Run the same generation at the host and both endpoints.
 
 The [QUIC module guide](quicpath/README.md) includes the event loop and
 explicit multi-path operations.

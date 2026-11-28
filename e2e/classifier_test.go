@@ -15,7 +15,7 @@ import (
 //
 //   - classify/…, bgclassify/…: one side sits behind an outbound protocol
 //     classifier that cuts a flow after five datagrams unless one of them
-//     was a STUN message. Native probes exercise the classifier's restricted flows.
+//     was a STUN message. STUN openers let the punched flow carry traffic past that cutoff.
 //   - pathdep/…, stun/…: NATs that map the server's address apart from
 //     every other destination (a nattest.Route of their own), so natprobe
 //     sees a mapping the peer never does. Two rounds without contact make
@@ -112,7 +112,7 @@ func classifierCells() []*cell {
 // the classifier would cut a flow after its fifth.
 const sustainedDatagrams = 40
 
-// checkClassifiedFlow checks that a classifier requiring STUN cuts sustained native traffic.
+// checkClassifiedFlow checks that a punched flow remains open past the STUN check.
 func checkClassifiedFlow(cr *cellRun) error {
 	if !cr.m.OK {
 		return nil
@@ -146,11 +146,11 @@ func checkClassifiedFlow(cr *cellRun) error {
 			}
 			_ = d.SetReadDeadline(time.Time{})
 		}
-		if got < sustainedDatagrams {
-			return nil
+		if got != sustainedDatagrams {
+			return fmt.Errorf("%s: classifier let %d of %d datagrams through", roles[from], got, sustainedDatagrams)
 		}
 	}
-	return fmt.Errorf("classifier passed %d native datagrams each way", sustainedDatagrams)
+	return nil
 }
 
 // stunServer answers STUN Binding Requests with the requester's

@@ -319,6 +319,30 @@ func (s *Server) ProbeSpecAt(addrs ...netip.Addr) protocol.ProbeSpec {
 	return spec
 }
 
+// AppendObservers fills spare observer slots without displacing any shared
+// observer. Candidates are considered in order and an entire address group
+// must fit the remaining wire budget.
+func (s *Server) AppendObservers(base []protocol.ObserverSpec, shared, candidates []netip.Addr) []protocol.ObserverSpec {
+	if len(candidates) == 0 || len(base) >= protocol.MaxObservers {
+		return base
+	}
+	addrs := append(slices.Clone(shared), candidates...)
+	available := append(s.observersAt(protocol.FamilyUDP4, addrs), s.observersAt(protocol.FamilyUDP6, addrs)...)
+	out := slices.Clone(base)
+	for _, a := range candidates {
+		var group []protocol.ObserverSpec
+		for _, o := range available {
+			if o.Addr.Addr() == a {
+				group = append(group, o)
+			}
+		}
+		if len(out)+len(group) <= protocol.MaxObservers {
+			out = append(out, group...)
+		}
+	}
+	return out
+}
+
 // specObservers joins the two families' observers within protocol.MaxObservers
 // (ProbeSpec).
 func specObservers(v4, v6 []protocol.ObserverSpec) []protocol.ObserverSpec {

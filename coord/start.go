@@ -104,6 +104,9 @@ func (c *coordinator) newSession(opts sessionOptions) (*session, error) {
 	if c.cfg.Registry != nil && !ab.NoSandwich {
 		features = []protocol.Feature{protocol.FeatureSandwich}
 	}
+	if c.cfg.RequireDirectV2 {
+		features = append(features, protocol.FeatureDirectV2)
+	}
 	for r := range s.starts {
 		p := pol.Clone()
 		s.starts[r] = protocol.PunchStart{

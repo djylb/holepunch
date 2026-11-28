@@ -70,6 +70,11 @@ type udpSock struct {
 	detached bool  // guarded by the turn
 	noLowTTL atomic.Bool
 
+	// Flow state is guarded by the write turn.
+	op     *opener
+	opened map[netip.AddrPort]struct{}
+	obuf   []byte
+
 	stopping atomic.Bool   // set by stopRead: a read timeout now ends the loop
 	readDone chan struct{} // closed when the read loop returns
 
@@ -176,6 +181,7 @@ func (s *udpSock) write(ctx context.Context, pkt []byte, to netip.AddrPort, hops
 	if err := context.Cause(ctx); err != nil {
 		return false, err
 	}
+	pkt, _ = s.form(pkt, to)
 	w, ok := s.conn.(interface {
 		WriteToUDPAddrPort([]byte, netip.AddrPort) (int, error)
 	})
@@ -187,6 +193,9 @@ func (s *udpSock) write(ctx context.Context, pkt []byte, to netip.AddrPort, hops
 	}
 	if err == nil && n != len(pkt) {
 		err = io.ErrShortWrite
+	}
+	if err == nil && s.curHop == 0 {
+		s.noteOpened(to)
 	}
 	return true, err
 }
@@ -308,6 +317,7 @@ type packetSink interface {
 // pacer drawing extra ports, the callback panic counter and the read loops'
 // sink.
 type poolDeps struct {
+	op     *opener
 	g      *life.Group
 	netw   Network
 	pace   *pacer
@@ -321,11 +331,10 @@ type poolDeps struct {
 // none), the session's SharedPorts (nil: none) and the session codec its
 // members classify with.
 type pinSpec struct {
-	clock              timeshim.Clock
-	shared             *SharedPorts
-	codec              *udpwire.Codec
-	port               uint16
-	acceptSTUNEnvelope bool
+	clock  timeshim.Clock
+	shared *SharedPorts
+	codec  *udpwire.Codec
+	port   uint16
 }
 
 // socketPool holds every socket of the session, indexed by family, role in
@@ -432,7 +441,7 @@ func (p *socketPool) listenPinned(ctx context.Context, fam protocol.Family, ladd
 	if err := faultinject.Point(fiProbeBind); err != nil {
 		return nil, err
 	}
-	c, err := p.pin.shared.join(ctx, Env{Net: p.netw, Clock: p.pin.clock}, famNetwork(fam), laddr, sharedDecoder(p.pin.codec), p.pin.acceptSTUNEnvelope)
+	c, err := p.pin.shared.join(ctx, Env{Net: p.netw, Clock: p.pin.clock}, famNetwork(fam), laddr, sharedDecoder(p.pin.codec), true)
 	if err != nil {
 		if _, ok := errors.AsType[*PanicError](err); ok {
 			p.panics.Add(1)
@@ -466,7 +475,7 @@ func (p *socketPool) openWith(ctx context.Context, fam protocol.Family, purpose 
 	}
 	s := &udpSock{
 		conn: conn, owner: owner, fam: fam, id: nat.SocketID(fam, index), local: local,
-		turn: make(chan struct{}, 1), readDone: make(chan struct{}),
+		turn: make(chan struct{}, 1), readDone: make(chan struct{}), op: p.op,
 		rate: newBucket(preRatePerSec, preRateBurst),
 	}
 	s.hop = newHopCtl(conn, p.panics)

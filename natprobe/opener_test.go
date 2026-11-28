@@ -11,12 +11,11 @@ import (
 )
 
 // TestOpenerProbe checks the flow opener on the server: a probe that comes as
-// an opener is answered like a plain one, every reply leaves as native ciphertext,
+// an opener is answered like a plain one, every reply leaves as an opener too,
 // the reply bytes still never exceed the request's (counting the openers), and
 // a plain probe after it gets plain replies.
 func TestOpenerProbe(t *testing.T) {
 	r := newRig(t, rigOpts{reg: RegistryConfig{ProbeBudgetPerRole: math.MaxUint16, SessionRate: Rate{PerSec: 1e6, Burst: 1e6}, ExtraQuotaPerRole: 255}})
-	r.s.cfg.AcceptSTUNEnvelope = true
 	register(t, r.reg, "s1", tok(1), rt(1))
 	c := newClient(t, tok(1), rt(1), udpwire.RoleInitiator)
 	sock := nat.SocketID(protocol.FamilyUDP4, 0)
@@ -33,7 +32,11 @@ func TestOpenerProbe(t *testing.T) {
 		total := 0
 		for _, o := range out {
 			total += len(o.b)
-			open(t, c, o.b)
+			inner, e := udpwire.Unwrap(o.b)
+			if e != udpwire.OK {
+				t.Fatalf("reply to an opener is not an opener: %v", e)
+			}
+			open(t, c, inner)
 		}
 		if len(out) == 2 {
 			pairs++
@@ -45,9 +48,11 @@ func TestOpenerProbe(t *testing.T) {
 	if pairs == 0 {
 		t.Fatal("no opener got two replies")
 	}
+	// A native retry may be the first request the listener received.
+	r.s.cfg.WrapReplies = true
 	out := r.deliver(1, c.probe(probetest.Probe{Sock: sock, Obs: 1}), srcA)
-	if len(out) != 1 || udpwire.Wrapped(out[0].b) {
-		t.Fatal("a plain probe got no plain reply")
+	if len(out) != 1 || !udpwire.Wrapped(out[0].b) {
+		t.Fatal("a native probe got no STUN reply")
 	}
 	if got := r.stats.openers.Load(); got != 400 {
 		t.Fatalf("openers counted %d", got)
@@ -58,7 +63,6 @@ func TestOpenerProbe(t *testing.T) {
 // foreign before any lookup and never answered.
 func TestOpenerRejects(t *testing.T) {
 	r := newRig(t, rigOpts{})
-	r.s.cfg.AcceptSTUNEnvelope = true
 	register(t, r.reg, "s1", tok(1), rt(1))
 	c := newClient(t, tok(1), rt(1), udpwire.RoleInitiator)
 	w := c.codec.Wrap(nil, c.probe(probetest.Probe{Obs: 0}))
@@ -72,30 +76,5 @@ func TestOpenerRejects(t *testing.T) {
 	}
 	if r.stats.unknownRoute.Load() != 0 || r.stats.badAuth.Load() != 0 {
 		t.Fatal("a malformed opener reached the route lookup")
-	}
-}
-
-func TestNativeObserverReplies(t *testing.T) {
-	r := newRig(t, rigOpts{})
-	register(t, r.reg, "native", tok(1), rt(1))
-	c := newClient(t, tok(1), rt(1), udpwire.RoleInitiator)
-	for _, wrap := range []bool{false, true} {
-		p := c.probe(probetest.Probe{Sock: nat.SocketID(protocol.FamilyUDP4, 0), Obs: 1, Extra: true})
-		if wrap {
-			p = c.codec.Wrap(nil, p)
-		}
-		out := r.deliver(1, p, srcA)
-		if wrap {
-			if len(out) != 0 {
-				t.Fatal("accepted STUN envelope without opt-in")
-			}
-			continue
-		}
-		if len(out) == 0 {
-			t.Fatal("missing native observer reply")
-		}
-		for _, o := range out {
-			open(t, c, o.b)
-		}
 	}
 }

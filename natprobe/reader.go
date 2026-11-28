@@ -55,6 +55,7 @@ type reader struct {
 	soob  [udpsock.ControlSize]byte // the source of a reply
 	plain [udpwire.MaxPlaintext + udpwire.TagSize]byte
 	wbuf  [udpwire.PeerOuterSize + udpwire.MaxPlaintext + udpwire.TagSize]byte
+	obuf  [udpwire.MaxWrapped]byte
 }
 
 func newReader(s *Server, l *listener, st *readerStats) *reader {
@@ -151,7 +152,8 @@ func (rd *reader) process(pkt []byte, src netip.AddrPort, dst netip.Addr) {
 		st.foreign.Add(1) // no address a reply could go to
 		return
 	}
-	wrapped := rd.s.cfg.AcceptSTUNEnvelope && udpwire.Wrapped(pkt)
+	size := len(pkt)
+	wrapped := udpwire.Wrapped(pkt)
 	if wrapped {
 		inner, e := udpwire.Unwrap(pkt)
 		switch e {
@@ -208,7 +210,7 @@ func (rd *reader) process(pkt []byte, src netip.AddrPort, dst netip.Addr) {
 		st.badObserver.Add(1)
 		return
 	}
-	plan, verdict := rd.admit(e, h, src, now, mono, len(pkt))
+	plan, verdict := rd.admit(e, h, src, now, mono, size, wrapped || rd.s.cfg.WrapReplies)
 	if verdict != nil {
 		verdict.Add(1)
 		return
@@ -238,6 +240,7 @@ type replyPlan struct {
 	cookie             uint32
 	sendExtra, sendAlt bool
 	quota              bool
+	wrap               bool
 }
 
 // admit applies the (session, role) limits to an authentic probe whose
@@ -245,7 +248,7 @@ type replyPlan struct {
 // accepted, records it in its slot and plans the replies. It returns the
 // counter of the limit that refused the probe, or nil. Sealing and sending
 // happen after the role lock is released.
-func (rd *reader) admit(e *entry, h *udpwire.Header, src netip.AddrPort, now time.Time, mono int64, size int) (replyPlan, *atomic.Uint64) {
+func (rd *reader) admit(e *entry, h *udpwire.Header, src netip.AddrPort, now time.Time, mono int64, size int, wrapReply bool) (replyPlan, *atomic.Uint64) {
 	st, l, cfg := rd.st, rd.l, &rd.s.reg.cfg
 	ms := uint32(min(max(now.Sub(e.created)/time.Millisecond, 0), math.MaxUint32))
 	altPool := rd.s.altPools[l.fam.Index()]
@@ -266,8 +269,8 @@ func (rd *reader) admit(e *entry, h *udpwire.Header, src netip.AddrPort, now tim
 	sl := rs.upsert(h.Sock, uint8(h.Aux), l.flags, src, h.Seq, ms, cfg.SlotsPerRole, rd.rng)
 	wantExtra := h.FA && !rd.s.cfg.NoExtraReply && rs.extraLeft > 0 && l.pool.usable()
 	wantAlt := h.FB && !l.alt && altPool.usable() && rs.altLeft > 0
-	var p replyPlan
-	p.ackLen, p.secLen = udpwire.ReplyLengths(size, wantExtra || wantAlt, rd.rng)
+	p := replyPlan{wrap: wrapReply}
+	p.ackLen, p.secLen = udpwire.ReplyLengths(size, wantExtra || wantAlt, wrapReply, rd.rng)
 	p.sendExtra, p.sendAlt = wantExtra && p.secLen > 0, wantAlt && p.secLen > 0
 	if p.sendExtra {
 		rs.extraLeft--
@@ -322,6 +325,9 @@ func (rd *reader) reply(e *entry, h *udpwire.Header, src netip.AddrPort, dst net
 		st.writeErrs.Add(1)
 		return
 	}
+	if p.wrap {
+		ack = e.codec.Wrap(rd.obuf[:0], ack)
+	}
 	if _, err := rd.write(l.conn, l.msg, ack, from, src); err != nil {
 		st.writeErrs.Add(1)
 	} else {
@@ -342,6 +348,9 @@ func (rd *reader) reply(e *entry, h *udpwire.Header, src netip.AddrPort, dst net
 	if err != nil {
 		st.writeErrs.Add(1)
 		return
+	}
+	if p.wrap {
+		x = e.codec.Wrap(rd.obuf[:0], x)
 	}
 	if p.sendAlt {
 		xmsg = nil // the alt socket is bound to its own address

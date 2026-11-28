@@ -23,8 +23,14 @@ import (
 // Policy is required. Base is borrowed, already bound and initially has no
 // deadlines. Its owner grants exclusive I/O until Close returns.
 type HostConfig struct {
-	Env            holepunch.Env
-	Policy         holepunch.Policy
+	Env    holepunch.Env
+	Policy holepunch.Policy
+	// Announce returns additional observer addresses for one peer. The shared
+	// groups are kept first. Called after authorization, outside locks.
+	//holepunch:callback
+	Announce func(context.Context, AnnounceInfo) []netip.Addr
+	// PortMapping is the default policy sent to both peers of a pair.
+	PortMapping    protocol.PortMappingPolicy
 	Base           net.PacketConn
 	PortCount      int
 	PublicAddrs    []netip.Addr
@@ -46,14 +52,36 @@ type HostConfig struct {
 // Signal must be comparable and equal to itself. A non-nil pointer to a signal
 // implementation satisfies this requirement.
 type Peer struct {
-	ID     holepunch.PeerID
-	Signal holepunch.Signal
+	ID        holepunch.PeerID
+	Signal    holepunch.Signal
+	Addresses PeerAddresses
+}
+
+// PeerAddresses describes the peer's control connection from the caller's view.
+type PeerAddresses struct {
+	// ReportedServer is the address reported by the peer. Leave zero when
+	// the carrier passes through a proxy that makes the report unusable.
+	ReportedServer netip.Addr
+	ControlLocal   netip.Addr
+	Source         netip.Addr
+	Client         netip.Addr
+}
+
+// AnnounceInfo is the detached input to HostConfig.Announce.
+type AnnounceInfo struct {
+	PeerID holepunch.PeerID
+	Shared []netip.Addr
+	PeerAddresses
+	Role         protocol.Role
+	ClientPublic bool
 }
 
 // PairOptions offers a mode and a preferred address family.
 type PairOptions struct {
 	Mode            protocol.SessionMode
 	PreferredFamily protocol.Family
+	// PortMapping, when set, replaces HostConfig.PortMapping for this pair.
+	PortMapping *protocol.PortMappingPolicy
 }
 
 // PairResult freezes the evidence obtained by the coordinator. Arrays are
@@ -145,7 +173,7 @@ func startHost(ctx context.Context, cfg HostConfig) (*Host, error) {
 			_ = obs.close()
 		}
 	}()
-	ec := engineConfig{Clock: cfg.Env.Clock, NoObserver: cfg.NoObserver, Targets: cfg.Targets, Timeouts: cfg.Timeouts, Limits: cfg.Limits, TTL: cfg.TTL, Budget: cfg.Budget, NoWarm: cfg.NoWarm}
+	ec := engineConfig{RequireDirectV2: true, Clock: cfg.Env.Clock, NoObserver: cfg.NoObserver, Targets: cfg.Targets, Timeouts: cfg.Timeouts, Limits: cfg.Limits, TTL: cfg.TTL, Budget: cfg.Budget, NoWarm: cfg.NoWarm}
 	if logger := cfg.Env.Logger; logger != nil {
 		ec.Observer = func(e event) {
 			level := slog.LevelDebug
@@ -164,8 +192,9 @@ func startHost(ctx context.Context, cfg HostConfig) (*Host, error) {
 			_ = logger.Handler().Handle(ctx, rec)
 		}
 	}
+	ec.Policy = &protocol.Policy{PortMapping: cfg.PortMapping.Clone()}
 	if cfg.Budget.AllowExtreme {
-		ec.Policy = &protocol.Policy{Budget: protocol.SessionBudgetLimit(true)}
+		ec.Policy.Budget = protocol.SessionBudgetLimit(true)
 	}
 	if obs != nil {
 		ec.Registry = obs.reg
@@ -276,7 +305,7 @@ func (h *Host) Pair(ctx context.Context, a, b Peer, opt PairOptions) (res PairRe
 			err = argumentError("pair", "invalid peer identities, signals or options")
 			return
 		}
-		res, err = h.pair(ctx, &sigs, a.ID, b.ID, opt)
+		res, err = h.pair(ctx, &sigs, a, b, opt)
 	})
 	if pe != nil {
 		err = pe
@@ -284,7 +313,7 @@ func (h *Host) Pair(ctx context.Context, a, b Peer, opt PairOptions) (res PairRe
 	return res, err
 }
 
-func (h *Host) pair(parent context.Context, sigs *[2]holepunch.Signal, a, b holepunch.PeerID, opt PairOptions) (PairResult, error) {
+func (h *Host) pair(parent context.Context, sigs *[2]holepunch.Signal, a, b Peer, opt PairOptions) (PairResult, error) {
 	ctx, cancel := context.WithCancelCause(parent)
 	defer cancel(nil)
 	stop := context.AfterFunc(h.ctx, func() { cancel(holepunch.ErrClosed) })
@@ -297,17 +326,27 @@ func (h *Host) pair(parent context.Context, sigs *[2]holepunch.Signal, a, b hole
 		return PairResult{}, err
 	}
 	defer h.engine.limiter.leavePending(&pending)
-	keys := [2]string{string(a), string(b)}
-	if err := h.allow(ctx, a, b); err != nil {
+	keys := [2]string{string(a.ID), string(b.ID)}
+	if err := h.allow(ctx, a.ID, b.ID); err != nil {
 		return PairResult{}, err
 	}
 	opts := sessionOptions{admission: &pending, ClientKeys: keys, Parent: ctx, Mode: opt.Mode, PreferredFamily: opt.PreferredFamily}
+	if opt.PortMapping != nil {
+		p := h.engine.cfg.Policy.Clone()
+		p.PortMapping = opt.PortMapping.Clone()
+		opts.Policy = &p
+	}
 	if h.observer != nil {
-		spec, err := h.observer.spec(ctx)
+		spec, addrs, err := h.observer.spec(ctx)
 		if err != nil {
 			return PairResult{}, err
 		}
 		opts.InitiatorProbe, opts.ResponderProbe = &spec, &spec
+		if h.observer.announce != nil {
+			initiator := h.observer.peerSpec(ctx, spec, addrs, a, protocol.RoleInitiator)
+			responder := h.observer.peerSpec(ctx, spec, addrs, b, protocol.RoleResponder)
+			opts.InitiatorProbe, opts.ResponderProbe = &initiator, &responder
+		}
 	}
 	if ctx.Err() != nil {
 		return PairResult{}, life.Cause(ctx)

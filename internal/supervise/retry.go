@@ -34,7 +34,7 @@ func schedule(err error, failures int, jitter func(time.Duration) time.Duration)
 	case reason == protocol.ReasonInvalidArgument || reason == protocol.ReasonTokenMismatch || reason == protocol.ReasonProtocolViolation:
 		return step{}
 	case reason == protocol.ReasonControlVersionMismatch:
-		return step{kind: Parked}
+		return step{}
 	case h.Advice == protocol.AdviceRelayOnly || reason == protocol.ReasonUDPBlocked || reason == protocol.ReasonNoCommonFamily:
 		next.kind, base, ceiling = Parked, time.Hour, 24*time.Hour
 	case h.Advice == protocol.AdviceBackgroundViable:

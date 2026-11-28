@@ -421,7 +421,8 @@ func (e *Endpoint) attempt(ctx context.Context, sig hp.Signal, open OpenFunc, op
 		var session *hp.Session
 		punched = true
 		session, err = hp.Punch(attempt, input, hp.Options{
-			Env: e.cfg.Env, Sockets: sockets, SharedPorts: &e.ports,
+			RequiredFeature: protocol.FeatureDirectV2,
+			Env:             e.cfg.Env, Sockets: sockets, SharedPorts: &e.ports,
 			ExpectRole: opt.ExpectRole, Mode: info.Decided,
 			TransportMode: transportMode, TransportData: e.id.data(),
 		})

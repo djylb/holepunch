@@ -44,6 +44,9 @@ func (s *session) onReportLocked(r int, m *protocol.ProbeReport, now time.Durati
 		return fx
 	}
 	switch {
+	case s.c.cfg.RequireDirectV2 && !m.Control.Has(protocol.FeatureDirectV2):
+		fx.end(directVersionMismatch(r))
+		return fx
 	case m.Early && !s.starts[r].Probe.Warm && !s.starts[r].Probe.Incremental:
 		fx.end(violation(r, detailUnexpected))
 		return fx
@@ -210,33 +213,41 @@ func (s *session) latePortMapLocked(r int, fam protocol.Family, pm protocol.Port
 	s.addPlannerEndpointLocked(r, fam, protocol.Endpoint{Addr: ext, Source: protocol.EndpointPortmap, Verified: true})
 }
 
+func directVersionMismatch(r int) *terminal {
+	return &terminal{code: protocol.ReasonControlVersionMismatch, detail: "direct_generation", failed: roleOf(r), notifyFailed: true}
+}
+
 // onPongLocked takes the RTT sample of a pong (P_k = t_recv − t_flushed −
 // hold) and, from the smallest sample, the client's clock offset (diagnostic
 // only). Pongs of unknown or answered pings are ignored.
-func (s *session) onPongLocked(r int, m *protocol.Pong, now time.Duration) {
+func (s *session) onPongLocked(r int, m *protocol.Pong, now time.Duration) effects {
 	st := &s.st
 	l := st.links[r]
 	seq := int(m.Seq)
 	if seq > int(l.ping.sent) || l.ping.answered[seq] {
-		return
+		return effects{}
+	}
+	if s.c.cfg.RequireDirectV2 && m.Generation != protocol.FeatureDirectV2 {
+		return effects{term: directVersionMismatch(r)}
 	}
 	l.ping.answered[seq] = true
 	sent, ok := sentAt(&l.markPing[seq])
 	if !ok {
-		return
+		return effects{}
 	}
 	sample := now - sent - time.Duration(m.HoldUs)*time.Microsecond
 	if !st.rtt[r].add(sample) {
-		return
+		return effects{}
 	}
 	if st.offsetRTT[r] != 0 && sample >= st.offsetRTT[r] {
-		return
+		return effects{}
 	}
 	st.offsetRTT[r] = sample
 	st.offset[r] = time.UnixMilli(m.ClientUnixMs).Sub(s.at(sent + sample/2))
 	if st.offset[r] > clockSkewWarn || st.offset[r] < -clockSkewWarn {
 		st.addWarn(protocol.WarnClockSkew)
 	}
+	return effects{}
 }
 
 // onProgressLocked records a progress report in the timeline. Progress is

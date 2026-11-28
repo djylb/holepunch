@@ -11,12 +11,16 @@ import (
 // [a-z][a-z0-9_]{0,31}; at most 16 per message; unknown names are ignored.
 type Feature string
 
-// FeatureSandwich is the only feature: an experimental
+// FeatureSandwich offers an experimental
 // capability the operator may enable. Multiple rounds (preemption, rescue
 // round), peer_seen assists, RTT alignment, server plans, ping/pong,
 // round_result/punch_result and handover_ack are behaviour every
 // implementation has, not features.
 const FeatureSandwich Feature = "sandwich" // execute FamilySide.sandwich
+
+// FeatureDirectV2 identifies the current direct-delivery generation, including
+// its QUIC pin encoding. It is exchanged only on the confidential signal.
+const FeatureDirectV2 Feature = "direct_v2"
 
 // Valid reports whether f has the feature-name syntax [a-z][a-z0-9_]{0,31}.
 func (f Feature) Valid() bool { return isName(string(f), maxFeatureName) }
@@ -37,7 +41,7 @@ func DefaultControlSpec() ControlSpec {
 
 // SupportedFeatures are the features this implementation understands.
 func SupportedFeatures() []Feature {
-	return []Feature{FeatureSandwich}
+	return []Feature{FeatureSandwich, FeatureDirectV2}
 }
 
 // AcceptFeatures is the client's echo: offered ∩ supported, exact match,

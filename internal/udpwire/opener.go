@@ -8,9 +8,7 @@ import (
 	"github.com/djylb/holepunch/stun"
 )
 
-// Older peers sent sealed packets inside STUN Binding Requests. Receivers
-// recognize that envelope on input. Current clients and observers send the
-// native encrypted packet from the first datagram.
+// The first datagram of a flow carries the encrypted packet inside a STUN Binding Request.
 // STUN constants of the opener (RFC 8489, section 5; RFC 5780, section 7.6).
 const (
 	stunHeaderSize     = stun.HeaderSize

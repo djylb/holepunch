@@ -30,7 +30,7 @@ func sessionTraffic(tb testing.TB, ini, resp, srv *Codec, punches, others int) m
 	for i := range others {
 		add(resp, respTypes[i%len(respTypes)], 0, nil)
 		add(ini, TProbe, 0, func(h *Header) { h.FA = i%2 == 0 })
-		ack, _ := ReplyLengths(189, false, nil)
+		ack, _ := ReplyLengths(189, false, false, nil)
 		add(srv, TProbeAck, ack, nil)
 	}
 	return groups

@@ -22,7 +22,7 @@
 // TLVs the packet type carries ([TLVs]), then zero padding up to a length
 // drawn from the session's [PadPolicy] or the probe interval.
 //
-// Receivers also accept sealed packets inside older STUN flow openers.
+// A new flow starts with a sealed packet inside a STUN Binding Request.
 //
 // # Receive pipeline
 //

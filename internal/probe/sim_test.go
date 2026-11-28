@@ -325,7 +325,7 @@ func (s *sim) serve(pkt []byte, src, dst netip.AddrPort) {
 	}
 	wantExtra := h.FA && s.extraReply && s.extraLeft > 0
 	wantAlt := h.FB && s.altGroup && s.altLeft > 0 && !o.Alt
-	ackLen, secLen := udpwire.ReplyLengths(len(pkt), wantExtra || wantAlt, s.rng)
+	ackLen, secLen := udpwire.ReplyLengths(len(pkt), wantExtra || wantAlt, false, s.rng)
 	sendExtra, sendAlt := wantExtra && secLen > 0, wantAlt && secLen > 0
 	if sendExtra {
 		s.extraLeft--

@@ -425,11 +425,10 @@ func (cr *cellRun) violations() []string {
 		for _, e := range shapeBytes(r.out[i].host.Sockets) {
 			add("%s: %s", roles[i], e)
 		}
-		if !cr.w.stun.IsValid() {
-			for _, sock := range shapeSockets(r.out[i].host.Sockets) {
-				if sock.STUNPackets != 0 {
-					add("%s: %d unexpected STUN datagrams", roles[i], sock.STUNPackets)
-				}
+		for _, sock := range shapeSockets(r.out[i].host.Sockets) {
+			if sock.PlainFirst != 0 || sock.STUNAfterPlain != 0 {
+				add("%s: %s socket has %d of %d flows without an initial STUN packet, %d late STUN packets",
+					roles[i], sock.Purpose, sock.PlainFirst, sock.Flows, sock.STUNAfterPlain)
 			}
 		}
 	}

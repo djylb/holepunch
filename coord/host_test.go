@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"reflect"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -604,5 +605,126 @@ func TestHostRefreshesWildcardAnnouncement(t *testing.T) {
 		}
 	case <-ctx(t).Done():
 		t.Fatal("Pair did not cancel")
+	}
+}
+
+func TestHostPeerAnnouncementsAndMapping(t *testing.T) {
+	n := nattest.NewNetwork()
+	t.Cleanup(func() { _ = n.Close() })
+	server := n.PublicHost(netip.IPv4Unspecified())
+	public := server.Addrs()[0]
+	local := netip.AddrFrom4([4]byte{10, 0, 0, 1})
+	otherPublic := netip.AddrFrom4([4]byte{198, 51, 100, 2})
+	linkLocal := netip.AddrFrom4([4]byte{169, 254, 1, 1})
+	loopback := netip.AddrFrom4([4]byte{127, 0, 0, 1})
+	off := false
+	h := testHost(t, HostConfig{
+		Env: holepunch.Env{Net: server}, PublicAddrs: []netip.Addr{public}, Policy: holepunchtest.AllowAll(),
+		PortMapping: protocol.PortMappingPolicy{EnablePCP: &off, LeaseSeconds: 120},
+		Announce: func(_ context.Context, info AnnounceInfo) []netip.Addr {
+			if !slices.Equal(info.Shared, []netip.Addr{public}) || info.ClientPublic != (info.Role == protocol.RoleResponder) {
+				t.Errorf("announce input: %+v", info)
+			}
+			return []netip.Addr{info.ReportedServer, info.ControlLocal, public, linkLocal, loopback, info.ReportedServer}
+		},
+	})
+	for _, mapping := range []*protocol.PortMappingPolicy{nil, {EnableUPnP: &off, LeaseSeconds: 60}} {
+		func() {
+			peers, signals := peerSignals(t, [2]holepunch.PeerID{{1}, {2}})
+			peers[0].Addresses = PeerAddresses{Client: local, ReportedServer: local}
+			peers[1].Addresses = PeerAddresses{Client: otherPublic, ReportedServer: local, ControlLocal: otherPublic}
+			run, cancel := context.WithCancel(ctx(t))
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				_, err := h.Pair(run, peers[0], peers[1], PairOptions{PortMapping: mapping})
+				done <- err
+			}()
+			var shared []protocol.ObserverSpec
+			for i, sig := range signals {
+				c, err := simclient.New(sig, roleOf(i), simclient.Options{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = c.Close() })
+				start := expect[protocol.PunchStart](t, c)
+				obs := start.Probe.Observers
+				want := []netip.Addr{public, local}
+				if i == 1 {
+					want = []netip.Addr{public, otherPublic, local}
+				}
+				if len(obs) != len(want)*3 {
+					t.Fatalf("role %d observers = %v, want %v groups", i, obs, want)
+				}
+				for j, o := range obs {
+					if o.Addr.Addr() != want[j/3] || o.Group != obs[j/3*3].Group {
+						t.Fatalf("role %d observer %d = %v, want %v", i, j, o, want[j/3])
+					}
+				}
+				if i == 0 {
+					shared = obs[:3]
+				} else if !slices.Equal(shared, obs[:3]) {
+					t.Fatalf("shared observer IDs changed: %v vs %v", shared, obs[:3])
+				}
+				p := start.Policy.PortMapping
+				if mapping == nil {
+					if p.Enabled(protocol.PortMapPCP) || !p.Enabled(protocol.PortMapUPnP) || p.LeaseSeconds != 120 {
+						t.Fatalf("default mapping policy: %+v", p)
+					}
+				} else if p.Enabled(protocol.PortMapUPnP) || !p.Enabled(protocol.PortMapPCP) || p.LeaseSeconds != 60 {
+					t.Fatalf("pair mapping policy: %+v", p)
+				}
+			}
+			cancel()
+			if err := <-done; !errors.Is(err, context.Canceled) {
+				t.Fatalf("pair finish: %v", err)
+			}
+		}()
+	}
+}
+
+func TestHostRejectsLegacyControlGeneration(t *testing.T) {
+	for _, legacy := range []string{"pong", "probe_report", "disconnect"} {
+		t.Run(legacy, func(t *testing.T) { checkLegacyControl(t, legacy) })
+	}
+}
+
+func checkLegacyControl(t *testing.T, legacy string) {
+	t.Helper()
+	h := testHost(t, HostConfig{NoObserver: true, Policy: holepunchtest.AllowAll()})
+	peers, signals := peerSignals(t, [2]holepunch.PeerID{{1}, {2}})
+	done := make(chan error, 1)
+	go func() { _, err := h.Pair(ctx(t), peers[0], peers[1], PairOptions{}); done <- err }()
+	var clients [2]*simclient.Client
+	var starts [2]*protocol.PunchStart
+	for i, sig := range signals {
+		c, err := simclient.New(sig, roleOf(i), simclient.Options{NoPong: i == 0})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = c.Close() })
+		clients[i], starts[i] = c, expect[protocol.PunchStart](t, c)
+	}
+	switch legacy {
+	case "disconnect":
+		_ = clients[0].Close()
+		if err := <-done; reasonOf(err) != protocol.ReasonPeerOffline {
+			t.Fatalf("ordinary disconnect: %v", err)
+		}
+		return
+	case "pong":
+		send(t, clients[0], protocol.Pong{Seq: 1})
+	default:
+		rep := simclient.Report(*starts[0], 1, "quic", fam(0, simclient.OpenTraits))
+		rep.Control.Features = nil // A legacy client echoes only features it understands.
+		send(t, clients[0], rep)
+	}
+	for _, c := range clients {
+		if got := expect[protocol.Abort](t, c).Reason; got != protocol.ReasonControlVersionMismatch {
+			t.Fatalf("abort: %s", got)
+		}
+	}
+	if err := <-done; reasonOf(err) != protocol.ReasonControlVersionMismatch {
+		t.Fatalf("host result: %v", err)
 	}
 }

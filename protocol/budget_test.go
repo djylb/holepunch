@@ -298,7 +298,7 @@ func TestIdentities(t *testing.T) {
 		}
 	}
 	c := DefaultControlSpec()
-	if c.Version != wiretype.Version || !slices.Equal(c.Features, []Feature{"sandwich"}) {
+	if c.Version != wiretype.Version || !slices.Equal(c.Features, []Feature{"sandwich", "direct_v2"}) {
 		t.Fatalf("DefaultControlSpec = %+v", c)
 	}
 	// Unknown features (including names no implementation offers) are ignored.

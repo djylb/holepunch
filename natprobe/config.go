@@ -90,7 +90,8 @@ type ServerConfig struct {
 	Groups             []ObserverGroup // at least one non-alt group (that starts: ObserverGroup.Optional); ≤ 32 addresses (slots) in all, ≤ 16 observers and ≤ 1 alt group per family
 	BasePort           int             // listeners on BasePort..BasePort+PortCount-1; 0 = ports chosen by the kernel
 	PortCount          int             // default 3, 2..8
-	AcceptSTUNEnvelope bool            // accept probes in the older STUN envelope and send native encrypted replies
+	WrapReplies        bool            // wrap every reply, including replies to native retries
+	ExtraAddressSlots  bool            // reserve spare addresses in each ordinary group for per-session announcements
 	NoExtraReply       bool            // disables extra replies; the ack says so
 	ExtraSockets       int             // extra-reply pool per group, default 4, 1..16; fixed, never rotated
 	ReadersPerListener int             // default 2, 1..8
@@ -147,8 +148,34 @@ func normalize(cfg ServerConfig) (ServerConfig, error) {
 		return cfg, errors.New("natprobe: config: no group")
 	}
 	groups, err := normalizeGroups(cfg.Groups, cfg.PortCount)
+	if err == nil && cfg.ExtraAddressSlots {
+		expandSlots(groups, cfg.PortCount)
+	}
 	cfg.Groups = groups
 	return cfg, err
+}
+
+// expandSlots uses the protocol's existing observer capacity.
+func expandSlots(groups []ObserverGroup, portCount int) {
+	var used [2]int
+	for _, g := range groups {
+		f := protocol.FamilyOf(g.Bind).Index()
+		if g.Alt {
+			used[f]++
+		} else {
+			used[f] += g.Slots * portCount
+		}
+	}
+	for i := range groups {
+		g := &groups[i]
+		if !g.Bind.IsUnspecified() {
+			continue
+		}
+		f := protocol.FamilyOf(g.Bind).Index()
+		extra := (maxFamilyObservers - used[f]) / portCount
+		g.Slots += extra
+		used[f] += extra * portCount
+	}
 }
 
 // normalizeGroups checks every group, fills Advertise from a specific Bind

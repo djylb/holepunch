@@ -302,7 +302,6 @@ func TestParking(t *testing.T) {
 		networkOnly bool
 		timed       bool
 	}{
-		{"version", protocol.ReasonControlVersionMismatch, false, false},
 		{"network only", protocol.ReasonUDPBlocked, true, false},
 		{"timer", protocol.ReasonUDPBlocked, false, true},
 		{"wake early", protocol.ReasonNoCommonFamily, false, true},

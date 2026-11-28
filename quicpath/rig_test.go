@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -320,4 +321,47 @@ func (r *rig) incoming() (quicpath.OpenFunc, <-chan outcome[*quicpath.Direct]) {
 		})
 		return ends[0], nil
 	}, peers
+}
+
+func TestLegacyCoordinatorStopsMaintainedPath(t *testing.T) {
+	r := newRig(t, false, nil)
+	r.frame[0] = func(m protocol.Message) {
+		if start, ok := m.(*protocol.PunchStart); ok {
+			start.Control.Features = slices.DeleteFunc(start.Control.Features, func(f protocol.Feature) bool {
+				return f == protocol.FeatureDirectV2
+			})
+		}
+	}
+	sigs, paired := r.pair()
+	peer := make(chan error, 1)
+	r.wg.Go(func() {
+		d, err := r.ep[1].Connect(r.ctx, sigs[1], r.opt[1])
+		if d != nil {
+			_ = d.Close()
+		}
+		peer <- err
+	})
+	var calls atomic.Int32
+	path := r.ep[0].Maintain(r.ctx, func(context.Context, holepunch.AttemptInfo) (holepunch.Signal, error) {
+		if calls.Add(1) != 1 {
+			return nil, errors.New("retried an incompatible coordinator")
+		}
+		return sigs[0], nil
+	}, r.opt[0])
+	t.Cleanup(func() { _ = path.Close() })
+	_, err := path.Wait(r.ctx)
+	var pe *holepunch.Error
+	if !errors.As(err, &pe) || pe.Reason != protocol.ReasonControlVersionMismatch {
+		t.Fatalf("maintained path: %v", err)
+	}
+	path.NetworkChanged()
+	if ev, ok := <-path.Events(); ok || calls.Load() != 1 {
+		t.Fatalf("version mismatch did not terminate path: event=%v attempts=%d", ev.Kind, calls.Load())
+	}
+	if err := <-peer; !errors.As(err, &pe) || pe.Reason != protocol.ReasonControlVersionMismatch {
+		t.Errorf("other endpoint missed mismatch notice: %v", err)
+	}
+	if got := <-paired; !errors.As(got.err, &pe) || pe.Reason != protocol.ReasonControlVersionMismatch {
+		t.Fatalf("coordinator missed mismatch notice: %v", got.err)
+	}
 }

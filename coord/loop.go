@@ -368,7 +368,7 @@ func (s *session) messageLocked(r int, m protocol.Message, now time.Duration) ef
 	case *protocol.Progress:
 		s.onProgressLocked(r, m, now)
 	case *protocol.Pong:
-		s.onPongLocked(r, m, now)
+		return s.onPongLocked(r, m, now)
 	}
 	return effects{}
 }

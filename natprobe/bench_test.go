@@ -35,7 +35,7 @@ type benchPath struct {
 
 func newBenchPath() *benchPath {
 	reg := NewRegistry(RegistryConfig{ProbeBudgetPerRole: 65535, SessionRate: Rate{PerSec: 1e9, Burst: 1e9}, ExtraQuotaPerRole: 255})
-	s := &Server{cfg: ServerConfig{Registry: reg, AcceptSTUNEnvelope: true}, reg: reg, src: ratelimit.NewPrefixes(Rate{PerSec: 1e9, Burst: 1e9}, 4096)}
+	s := &Server{cfg: ServerConfig{Registry: reg}, reg: reg, src: ratelimit.NewPrefixes(Rate{PerSec: 1e9, Burst: 1e9}, 4096)}
 	p := &pool{conns: []packetConn{discardConn{}}, ports: []uint16{40999}}
 	l := &listener{id: 0, slots: 1, fam: protocol.FamilyUDP4, conn: discardConn{}, pool: p, port: 3478, advs: []netip.Addr{netip.MustParseAddr("198.51.100.1")}}
 	return &benchPath{reg: reg, rd: newReader(s, l, &readerStats{})}

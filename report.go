@@ -12,11 +12,7 @@ import (
 )
 
 // writeResult queues punch_result and flushes it for at most 200 ms.
-// A control_version_mismatch writes nothing.
 func (rt *runtime) writeResult(f *failure, failPhase Phase) {
-	if f != nil && f.reason == protocol.ReasonControlVersionMismatch {
-		return
-	}
 	if dead, _ := rt.ctl.dead(); dead || faultinject.Point(fiResultWrite) != nil {
 		return
 	}

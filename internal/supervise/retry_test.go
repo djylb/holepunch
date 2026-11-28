@@ -51,7 +51,7 @@ func TestSchedule(t *testing.T) {
 		{"relay advice", herr(protocol.ReasonCandidateTimeout, protocol.AdviceRelayOnly, 0), 1, "parked", 30 * time.Minute, time.Hour},
 		{"udp blocked", herr(protocol.ReasonUDPBlocked, "", 0), 2, "parked", time.Hour, 2 * time.Hour},
 		{"relay capped", herr(protocol.ReasonNoCommonFamily, "", 0), 9, "parked", 12 * time.Hour, 24 * time.Hour},
-		{"version", herr(protocol.ReasonControlVersionMismatch, "", 0), 1, "parked", 0, 0},
+		{"version", herr(protocol.ReasonControlVersionMismatch, "", 0), 1, "stop", 0, 0},
 		{"token with advice", herr(protocol.ReasonTokenMismatch, protocol.AdviceBackgroundViable, 0), 1, "stop", 0, 0},
 		{"fatal", herr(protocol.ReasonInvalidArgument, "", 0), 1, "stop", 0, 0},
 		{"internal", herr(protocol.ReasonInternal, "", 0), 1, "retrying", 500 * time.Millisecond, time.Second},

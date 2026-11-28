@@ -30,7 +30,7 @@ func TestDeclaredPin(t *testing.T) {
 			t.Fatalf("unable to decode declaration: %v", err)
 		}
 	}
-	for _, s := range []string{"", plain, pinPrefix, pinPrefix + "zz", pinPrefix + plain[:62], "md5:" + plain} {
+	for _, s := range []string{"", string(id.pin[:]), plain, pinPrefix, pinPrefix + "zz", pinPrefix + plain[:62], "md5:" + plain} {
 		if _, err := peerPin([]byte(s)); !errors.Is(err, ErrNoPin) {
 			t.Fatal("accepted malformed pin")
 		}

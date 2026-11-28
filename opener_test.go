@@ -1,6 +1,7 @@
 package holepunch
 
 import (
+	"bytes"
 	"context"
 	"net"
 	"net/netip"
@@ -21,7 +22,7 @@ type openerRig struct {
 
 func newOpenerRig(t *testing.T, peers int) *openerRig {
 	t.Helper()
-	r := &openerRig{gateRig: gateRigWithOptions(t, bigBudget(), bigSide(), 1000, Options{})}
+	r := &openerRig{gateRig: newGateRig(t, bigBudget(), bigSide(), 1000)}
 	for range peers {
 		ph := r.net.PublicHost(netip.IPv4Unspecified())
 		c, err := ph.ListenPacket(context.Background(), "udp4", netip.AddrPortFrom(ph.Addrs()[0], 4000), "test")
@@ -40,7 +41,13 @@ func newOpenerRig(t *testing.T, peers int) *openerRig {
 // way.
 func (r *openerRig) next(i int) bool {
 	r.t.Helper()
-	pkt, wrapped := r.read(i), false
+	buf := make([]byte, 2048)
+	_ = r.conn[i].SetReadDeadline(time.Now().Add(2 * time.Second))
+	n, _, err := r.conn[i].ReadFrom(buf)
+	if err != nil {
+		r.t.Fatalf("peer %d: %v", i, err)
+	}
+	pkt, wrapped := buf[:n], false
 	if udpwire.Wrapped(pkt) {
 		inner, e := udpwire.Unwrap(pkt)
 		if e != udpwire.OK {
@@ -54,17 +61,6 @@ func (r *openerRig) next(i int) bool {
 	return wrapped
 }
 
-func (r *openerRig) read(i int) []byte {
-	r.t.Helper()
-	buf := make([]byte, 2048)
-	_ = r.conn[i].SetReadDeadline(time.Now().Add(2 * time.Second))
-	n, _, err := r.conn[i].ReadFrom(buf)
-	if err != nil {
-		r.t.Fatalf("peer %d: %v", i, err)
-	}
-	return buf[:n]
-}
-
 func (r *openerRig) punch(i, hops int) {
 	r.t.Helper()
 	h := udpwire.Header{Type: udpwire.TPunch, Round: 1}
@@ -72,6 +68,105 @@ func (r *openerRig) punch(i, hops int) {
 		sendOpt{class: classInitiate, stage: txDirect, round: r.m, quota: quotaPlan, hops: hops})
 	if err != nil {
 		r.t.Fatal(err)
+	}
+}
+
+// TestOpenerFirstDatagramPerFlow checks the flow opener on the sending side:
+// the first datagram of each (socket, remote) flow leaves as an opener and the
+// later ones in the plain sealed form, whatever the packet class; the opener
+// is one packet of its class for the budget; a third party's STUN request
+// leaves as it is.
+func TestOpenerFirstDatagramPerFlow(t *testing.T) {
+	r := newOpenerRig(t, 2)
+	r.punch(0, 0)
+	r.punch(0, 0)
+	r.punch(1, 0)
+	r.punch(0, 0)
+	for i, want := range []bool{true, false, false} {
+		if got := r.next(0); got != want {
+			t.Fatalf("flow 0 datagram %d: opener %v, want %v", i, got, want)
+		}
+	}
+	if !r.next(1) {
+		t.Fatal("the first datagram to a second remote is no opener")
+	}
+	h := udpwire.Header{Type: udpwire.TSuccess}
+	err := r.rt.sender.Send(context.Background(), r.sock, r.dst[1], &h, &udpwire.TLVs{Observed: r.dst[1]},
+		sendOpt{class: classReply, stage: txReply})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.next(1) {
+		t.Fatal("a reply on an opened flow came as an opener")
+	}
+	fc := r.rt.fam(protocol.FamilyUDP4).cnt.snapshot()
+	if fc.TxPackets != 4 {
+		t.Fatalf("counters: %d initiated", fc.TxPackets)
+	}
+	if got := r.sock.op.flows.Load(); got != 2 {
+		t.Fatalf("%d flows remembered", got)
+	}
+}
+
+// TestOpenerLowTTLDoesNotOpen checks that a low-TTL datagram leaves as an
+// opener but does not open its flow: it may die before a classifier, so the
+// first datagram at the normal TTL is an opener again.
+func TestOpenerLowTTLDoesNotOpen(t *testing.T) {
+	r := newOpenerRig(t, 1)
+	r.punch(0, 2) // dies in the simulated core: nothing arrives
+	if _, ok := r.sock.opened[r.dst[0]]; ok {
+		t.Fatal("a low-TTL datagram opened the flow")
+	}
+	r.punch(0, 0)
+	r.punch(0, 0)
+	if !r.next(0) || r.next(0) {
+		t.Fatal("the first normal-TTL datagram after a low-TTL one must be the opener")
+	}
+}
+
+// TestOpenerSTUNRequestOpens checks that a raw STUN request (the prober's
+// sub-probe) is sent unchanged and opens its flow.
+func TestOpenerSTUNRequestOpens(t *testing.T) {
+	r := newOpenerRig(t, 1)
+	req := make([]byte, 20)
+	req[1] = 0x01
+	copy(req[4:], []byte{0x21, 0x12, 0xA4, 0x42})
+	if err := r.rt.sender.SendRaw(context.Background(), r.sock, r.dst[0], req); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 64)
+	_ = r.conn[0].SetReadDeadline(time.Now().Add(2 * time.Second))
+	n, _, err := r.conn[0].ReadFrom(buf)
+	if err != nil || !bytes.Equal(buf[:n], req) {
+		t.Fatalf("STUN request changed on the way: % x, %v", buf[:n], err)
+	}
+	r.punch(0, 0)
+	if r.next(0) {
+		t.Fatal("the flow a STUN request opened got another opener")
+	}
+}
+
+// TestOpenerAblationAndBound checks the NoOpener ablation — no opener at all
+// — and the session bound on remembered flows: beyond it a flow is opened
+// again by its next datagram, never left without an opener.
+func TestOpenerAblationAndBound(t *testing.T) {
+	r := newOpenerRig(t, 1)
+	r.sock.op.flows.Store(maxOpenFlows)
+	r.punch(0, 0)
+	r.punch(0, 0)
+	for i := range 2 {
+		if !r.next(0) {
+			t.Fatalf("past the bound, datagram %d of a new flow is no opener", i)
+		}
+	}
+	if len(r.sock.opened) != 0 || r.sock.op.flows.Load() != maxOpenFlows {
+		t.Fatal("a flow was remembered past the bound")
+	}
+	off := newOpenerRig(t, 1)
+	off.sock.op = nil
+	off.punch(0, 0)
+	if off.next(0) {
+		t.Fatal("an opener with the opener off")
 	}
 }
 
@@ -94,21 +189,7 @@ func TestOpenerReceived(t *testing.T) {
 		t.Fatal(err)
 	}
 	from := netipAP("198.51.100.9", 7000)
-	wrapped := peer.Wrap(nil, pkt)
-	rt.dispatch(s, wrapped, from, nil)
-	if !rt.peerWin.accept(ph.Seq) {
-		t.Fatal("default receive path authenticated a STUN envelope")
-	}
-	rt.opts.Sockets.AcceptSTUNEnvelope = true
-	ph.Seq = peer.NextSeq()
-	pkt, err = peer.Seal(nil, &ph, nil, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
 	rt.dispatch(s, peer.Wrap(nil, pkt), from, nil)
-	if rt.peerWin.accept(ph.Seq) {
-		t.Fatal("opted-in receive path did not authenticate a STUN envelope")
-	}
 	fs := rt.fam(protocol.FamilyUDP4)
 	if got := fs.cnt.drops[dropRole].Load() + fs.cnt.drops[dropForeign].Load() + fs.cnt.drops[dropAuth].Load(); got != 0 {
 		t.Fatalf("opener dropped (%d)", got)
@@ -124,49 +205,5 @@ func TestOpenerReceived(t *testing.T) {
 	rt.dispatch(s, junk, from, nil)
 	if fs.cnt.drops[dropForeign].Load() != 1 {
 		t.Fatal("a STUN-range datagram that is no STUN message is not foreign")
-	}
-}
-
-func TestDefaultPeerWire(t *testing.T) {
-	r := newOpenerRig(t, 2)
-	for _, i := range []int{0, 0, 1} {
-		r.punch(i, 0)
-		if r.next(i) {
-			t.Fatal("default peer packet has a plaintext STUN envelope")
-		}
-	}
-}
-
-func TestDefaultProbeAndReplyWire(t *testing.T) {
-	r := newOpenerRig(t, 2)
-	for _, i := range []int{0, 0, 1} {
-		h := udpwire.Header{Type: udpwire.TProbe, Role: r.rt.codec.Role(), Sock: r.sock.id, Cand: udpwire.NoCand, Seq: r.rt.codec.NextSeq()}
-		b, err := r.rt.codec.Seal(nil, &h, nil, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := r.rt.sender.SendRaw(t.Context(), r.sock, r.dst[i], b); err != nil {
-			t.Fatal(err)
-		}
-		if got := r.rt.codec.OpenProbe(r.read(i), nil, nil, nil); got != udpwire.OK {
-			t.Fatalf("observer received non-native probe: %v", got)
-		}
-	}
-	peer := r.dst[1]
-	h := udpwire.Header{Type: udpwire.TSuccess, EchoSeq: 1}
-	tl := udpwire.TLVs{Observed: peer}
-	if err := r.rt.sender.Send(t.Context(), r.sock, peer, &h, &tl, sendOpt{class: classReply, stage: txReply}); err != nil {
-		t.Fatal(err)
-	}
-	if r.next(1) {
-		t.Fatal("reply used a plaintext envelope")
-	}
-}
-
-func TestEncryptedFlowStart(t *testing.T) {
-	r := newOpenerRig(t, 1)
-	r.punch(0, 0)
-	if d := r.rt.codec.Open(r.read(0), nil, nil, nil); d != udpwire.OK {
-		t.Fatalf("first datagram: %v", d)
 	}
 }

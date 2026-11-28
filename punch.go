@@ -67,8 +67,6 @@ type SocketOptions struct {
 	LocalPort uint16
 	// ThirdPartySTUN permits queries to STUN servers announced by the coordinator.
 	ThirdPartySTUN bool
-	// AcceptSTUNEnvelope accepts authenticated ciphertext in an older STUN envelope.
-	AcceptSTUNEnvelope bool
 	// ExcludeOverlay omits overlay candidates from announcements and attempts.
 	ExcludeOverlay bool
 }
@@ -77,14 +75,16 @@ type SocketOptions struct {
 // assigned by the application. Only a background offer and a local background
 // request permit the longer background probe.
 type Options struct {
-	Env           Env
-	Sockets       SocketOptions
-	SharedPorts   *SharedPorts
-	ExpectRole    protocol.Role
-	Mode          protocol.SessionMode
-	TransportMode string
-	TransportData []byte
-	OnProgress    func(protocol.Progress) //holepunch:callback
+	// RequiredFeature must be offered by the coordinator when nonzero.
+	RequiredFeature protocol.Feature
+	Env             Env
+	Sockets         SocketOptions
+	SharedPorts     *SharedPorts
+	ExpectRole      protocol.Role
+	Mode            protocol.SessionMode
+	TransportMode   string
+	TransportData   []byte
+	OnProgress      func(protocol.Progress) //holepunch:callback
 }
 
 // Punch consumes an authenticated Signal and attempts one UDP handover.
@@ -146,6 +146,8 @@ func argError(detail protocol.Detail, err error) *Error {
 // validateOptions checks and snapshots every mutable input before doing I/O.
 func validateOptions(o *Options) *Error {
 	switch {
+	case o.RequiredFeature != "" && !o.RequiredFeature.Valid():
+		return argError("required_feature", nil)
 	case protocol.CheckTransportMode(o.TransportMode) != nil:
 		return argError("transport_mode", nil)
 	case len(o.TransportData) > protocol.MaxTransportData:
@@ -356,6 +358,11 @@ func (rt *runtime) acceptStart(s startMsg) error {
 	if rt.opts.ExpectRole != "" && m.Role != rt.opts.ExpectRole {
 		return fail(protocol.ReasonProtocolViolation, "role", msgframe.ErrRole)
 	}
+	if feature := rt.opts.RequiredFeature; feature != "" && !m.Control.Has(feature) {
+		rt.start, rt.role, rt.startAt, rt.started = m, m.Role, s.at, true
+		rt.initCounters()
+		return fail(protocol.ReasonControlVersionMismatch, "direct_generation", nil)
+	}
 	m, _ = m.Normalize()
 	if err := rt.setupSession(m, s.at); err != nil {
 		return err
@@ -415,8 +422,12 @@ func (rt *runtime) initCounters() {
 	if limit == 0 {
 		limit = int(protocol.DefaultBudget().MaxSockets)
 	}
-	pin := pinSpec{clock: rt.clk, port: rt.opts.Sockets.LocalPort, shared: rt.opts.SharedPorts, codec: rt.codec, acceptSTUNEnvelope: rt.opts.Sockets.AcceptSTUNEnvelope}
-	rt.socks = newSocketPool(poolDeps{g: rt.g, netw: rt.netw, pace: rt.pace, cnt: cnt,
+	pin := pinSpec{clock: rt.clk, port: rt.opts.Sockets.LocalPort, shared: rt.opts.SharedPorts, codec: rt.codec}
+	var op *opener
+	if rt.codec != nil {
+		op = newOpener(rt.codec)
+	}
+	rt.socks = newSocketPool(poolDeps{op: op, g: rt.g, netw: rt.netw, pace: rt.pace, cnt: cnt,
 		panics: &rt.cnt.callbackPanics, sink: rt, pin: pin}, limit)
 }
 
