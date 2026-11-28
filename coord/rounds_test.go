@@ -595,17 +595,23 @@ func TestNoAdmissibleTarget(t *testing.T) {
 		for i := range 2 {
 			p.windowEnd(i, 1, refused)
 		}
-		testkit.WaitFor(t, "deferred", func() bool {
+		var deadline time.Time
+		// The decision is visible before flushTimer resets the fake timer.
+		// Wait for the reset to finish before advancing the clock.
+		testkit.WaitFor(t, "deferred punch deadline armed", func() bool {
 			p.s.mu.Lock()
 			defer p.s.mu.Unlock()
-			return p.s.st.deferred != nil
+			deadline = p.s.at(p.s.st.rounds.punchDeadline)
+			return p.s.st.deferred != nil && !p.s.timerDirty && !p.s.timerApplying
 		})
-		if p.s.Snapshot().State == stateClosed {
-			t.Fatal("ended early")
+		r.clk.AdvanceTo(deadline.Add(-time.Nanosecond))
+		if p.s.Snapshot().State != statePunching {
+			t.Fatal("ended before the punch deadline")
 		}
-		r.clk.Advance(time.Minute)
-		if res := r.wait(p.s); res.Reason != protocol.ReasonCandidateTimeout || res.Detail != detailNoAdmissible {
-			t.Fatalf("result %+v", res)
+		r.clk.AdvanceTo(deadline)
+		if res := r.wait(p.s); res.Reason != protocol.ReasonCandidateTimeout || res.Detail != detailNoAdmissible ||
+			!res.Timing.Closed.Equal(deadline) {
+			t.Fatalf("at punch deadline %v: %+v", deadline, res)
 		}
 	})
 }
