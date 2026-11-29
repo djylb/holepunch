@@ -9,8 +9,6 @@ import (
 	"strconv"
 	"strings"
 	"testing"
-
-	"github.com/djylb/holepunch/internal/wiretype"
 )
 
 // sample returns a fresh copy of the sample message of type T.
@@ -101,8 +99,6 @@ func TestValidatePunchStart(t *testing.T) {
 		{"role_server", with(func(m *PunchStart) { m.Role = RoleServer }), false, "", "role"},
 		{"token_missing", with(func(m *PunchStart) { m.Token = Token{} }), false, "", "token"},
 		{"route_missing", with(func(m *PunchStart) { m.Wire.RouteID = RouteID{} }), false, "", "wire.route_id"},
-		{"control_version_below", with(func(m *PunchStart) { m.Control.Version = wiretype.Version - 1 }), false, ReasonControlVersionMismatch, "control.version"},
-		{"control_version_above", with(func(m *PunchStart) { m.Control.Version = wiretype.Version + 1 }), false, ReasonControlVersionMismatch, "control.version"},
 		{"features_16", with(func(m *PunchStart) { m.Control.Features = features(16) }), true, "", ""},
 		{"features_17", with(func(m *PunchStart) { m.Control.Features = features(17) }), false, "", "control.features"},
 		{"feature_unknown_ok", with(func(m *PunchStart) { m.Control.Features = []Feature{"future_thing"} }), true, "", ""},

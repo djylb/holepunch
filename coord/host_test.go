@@ -821,6 +821,9 @@ func TestPendingPairDone(t *testing.T) {
 	if zero.Done() != nil {
 		t.Fatal("zero pair has a completion channel")
 	}
+	if _, err := zero.Result(); reasonOf(err) != protocol.ReasonInvalidArgument {
+		t.Fatalf("zero pair Result: %v", err)
+	}
 	for _, tc := range []struct {
 		name   string
 		end    func(*testing.T, *PendingPair, holepunch.Signal)
@@ -860,6 +863,10 @@ func TestPendingPairDone(t *testing.T) {
 			case <-done:
 			case <-ctx(t).Done():
 				t.Fatal("pair did not signal termination")
+			}
+			ended, err := p.Result()
+			if ended.SessionID != start.SessionID || reasonOf(err) != tc.reason {
+				t.Fatalf("Result = %q, %v, want %q", ended.SessionID, err, tc.reason)
 			}
 			result, err := p.Join(peers[1].Signal, JoinOptions{})
 			if result.SessionID != start.SessionID || reasonOf(err) != tc.reason {

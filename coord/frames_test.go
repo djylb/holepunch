@@ -2,7 +2,6 @@ package coord
 
 import (
 	"encoding/binary"
-	"encoding/json"
 	"slices"
 	"testing"
 
@@ -51,27 +50,11 @@ func TestFrameLimitPerType(t *testing.T) {
 	}
 }
 
-// TestVersionMismatchRejected: a header major other than 1, or a report's
-// control.version other than 1, is control_version_mismatch.
+// TestVersionMismatchRejected: a header major other than 1 is
+// control_version_mismatch.
 func TestVersionMismatchRejected(t *testing.T) {
 	t.Run("header", func(t *testing.T) {
 		violates(t, rawFrame(2, wiretype.Pong, 2, []byte("{}")), protocol.ReasonControlVersionMismatch, "")
-	})
-	t.Run("control.version", func(t *testing.T) {
-		r := newRig(t)
-		p := r.pair(sessionOptions{})
-		rep := simclient.Report(*p.starts[0], 1, "", fam(0, simclient.OpenTraits))
-		rep.Control.Version = 2
-		b, _ := json.Marshal(rep)
-		if err := p.cl[0].SendFrame(ctx(t), wiretype.ProbeReport, b); err != nil {
-			t.Fatal(err)
-		}
-		if a := expectAbort(t, p.cl[1]); a.Reason != protocol.ReasonControlVersionMismatch || a.By != protocol.RoleInitiator {
-			t.Fatalf("abort %+v", a)
-		}
-		if res := r.wait(p.s); res.Reason != protocol.ReasonControlVersionMismatch {
-			t.Fatalf("result %+v", res)
-		}
 	})
 	t.Run("bad magic", func(t *testing.T) {
 		violates(t, []byte("GET / HTTP/1.1\r\n"), protocol.ReasonProtocolViolation, "bad_magic")

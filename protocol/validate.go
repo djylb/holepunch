@@ -6,7 +6,6 @@ import (
 	"slices"
 
 	"github.com/djylb/holepunch/internal/netaddr"
-	"github.com/djylb/holepunch/internal/wiretype"
 )
 
 // ---- messages ----
@@ -413,10 +412,6 @@ func (m Assist) origin() (string, Role, bool) { return m.SessionID, m.Role, true
 // ---- sub-structures ----
 
 func (c ControlSpec) validate(path string) error {
-	if c.Version != wiretype.Version {
-		return &ValidationError{Reason: ReasonControlVersionMismatch, Detail: Detail(path + ".version"),
-			Msg: fmt.Sprintf("%d != frame major %d", c.Version, wiretype.Version)}
-	}
 	if len(c.Features) > maxFeatures {
 		return violation(path+".features", "%d > %d", len(c.Features), maxFeatures)
 	}

@@ -64,30 +64,6 @@ func TestVersionMismatchWritesNothing(t *testing.T) {
 	so.checkSignalClosed()
 }
 
-// control.version != 1 inside a well-formed frame is a version mismatch too,
-// and even a ping that came with it is not answered.
-func TestControlVersionInStart(t *testing.T) {
-	t.Parallel()
-	w := newWorld(t)
-	so := newSolo(t, w, nil)
-	ps := w.startFor(so.s, so.role, testTimeouts(), nil)
-	ps.Control.Version = 2
-	body, err := json.Marshal(ps)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ping, _ := msgframe.Encode(protocol.Ping{Seq: 1})
-	frames := append(rawFrame(1, byte(wiretype.PunchStart), body), rawFrame(1, byte(wiretype.Ping), ping.Payload)...)
-	if _, err := so.srvEnd.Write(frames); err != nil {
-		t.Fatal(err)
-	}
-	so.wantFailure(so.result(5*time.Second), protocol.ReasonControlVersionMismatch)
-	_ = so.srvEnd.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
-	if n, _ := so.srvEnd.Read(make([]byte, 64)); n != 0 {
-		t.Fatalf("client wrote %d bytes", n)
-	}
-}
-
 // An invalid punch_start that names its session is answered with
 // punch_result{ok:false, protocol_violation}.
 func TestInvalidStart(t *testing.T) {

@@ -422,6 +422,17 @@ func (p *PendingPair) Done() <-chan struct{} {
 	return p.s.quit
 }
 
+// Result waits for the pairing to end and its cleanup to complete, then
+// returns the same outcome Join reports. Use it after Done when no responder
+// joined, for example when the initiator left while waiting.
+func (p *PendingPair) Result() (PairResult, error) {
+	if p == nil || p.s == nil {
+		return PairResult{}, argumentError("pair", "invalid pending pair")
+	}
+	<-p.done
+	return p.result(nil)
+}
+
 // Abort ends the pairing and sends the reason and detail to each attached
 // peer that is still awaiting a path. It waits for cleanup and is idempotent.
 func (p *PendingPair) Abort(reason protocol.Reason, detail protocol.Detail) {
