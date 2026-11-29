@@ -145,6 +145,13 @@ func (s *stream) Send(ctx context.Context, msg []byte) error {
 	if err != nil {
 		return err
 	}
+	// If shutdown interrupted a zero-byte write, preserve the cause that
+	// triggered it instead of reporting the resulting write error.
+	if unwritten != nil {
+		if cause := s.stopped.Load(); cause != nil {
+			return *cause
+		}
+	}
 	return unwritten
 }
 

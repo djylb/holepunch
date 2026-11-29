@@ -212,6 +212,52 @@ type failingWrite struct {
 
 func (c failingWrite) Write([]byte) (int, error) { return c.count, errWriteBroken }
 
+type writeInterruptedByClose struct {
+	net.Conn
+	writing chan struct{}
+	closed  chan struct{}
+}
+
+func (c writeInterruptedByClose) Write([]byte) (int, error) {
+	close(c.writing)
+	<-c.closed
+	return 0, net.ErrClosed
+}
+
+func (c writeInterruptedByClose) Close() error {
+	close(c.closed)
+	return c.Conn.Close()
+}
+
+func TestReadFailureSurvivesInterruptedWrite(t *testing.T) {
+	a, b := net.Pipe()
+	defer func() { _ = b.Close() }()
+	conn := writeInterruptedByClose{a, make(chan struct{}), make(chan struct{})}
+	sig := Stream(conn, nil)
+	defer func() { _ = sig.Close() }()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	sent := make(chan error, 1)
+	go func() { sent <- sig.Send(ctx, frameBytes(wiretype.Pong, "{}")) }()
+	select {
+	case <-conn.writing:
+	case <-ctx.Done():
+		t.Fatal("write did not start")
+	}
+	must(t, b.Close())
+	if _, err := sig.Recv(ctx); !errors.Is(err, io.EOF) {
+		t.Fatalf("Recv = %v, want EOF", err)
+	}
+	select {
+	case err := <-sent:
+		if !errors.Is(err, io.EOF) {
+			t.Fatalf("Send = %v, want the read-side EOF", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("write did not return")
+	}
+}
+
 func TestFinalFrameAfterWriteError(t *testing.T) {
 	msg := frameBytes(wiretype.Abort, "{}")
 	for _, tc := range []struct {
