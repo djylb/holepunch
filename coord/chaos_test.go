@@ -58,7 +58,9 @@ func TestChaosRandom(t *testing.T) {
 			case 1:
 				_ = r.c.Close()
 			default:
+				// Give timers already requested by the script a chance to fire.
 				for range 20 {
+					p.waitTimer("session timer settled", nil)
 					r.clk.Advance(5 * time.Second)
 					if p.s.Snapshot().State == stateClosed {
 						break

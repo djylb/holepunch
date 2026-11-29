@@ -62,7 +62,7 @@ func TestDeadlines(t *testing.T) {
 			}
 			for _, i := range c.reports {
 				p.report(i)
-				testkit.WaitFor(t, "report", func() bool { return s.Snapshot().Reported[i] })
+				p.waitTimer("report timer armed", func(st *sessionState) bool { return st.reports[i] != nil })
 			}
 			r.clk.Advance(c.advance - time.Millisecond)
 			if snap := s.Snapshot(); snap.State == stateClosed {
@@ -93,7 +93,7 @@ func TestSummarizedDeadline(t *testing.T) {
 	p := r.pair(readyGated())
 	sums := p.summaries()
 	send(t, p.cl[0], simclient.Ready(sums[0], protocol.RoleInitiator, 1))
-	testkit.WaitFor(t, "ready", func() bool { return p.s.Snapshot().Ready[0] })
+	p.waitTimer("ready ping armed", func(st *sessionState) bool { return st.ready[0] })
 	r.clk.Advance(5 * time.Second)
 	if a := expectAbort(t, p.cl[0]); a.By != protocol.RoleResponder || a.Reason != protocol.ReasonNotSynchronized {
 		t.Fatalf("abort %+v", a)
@@ -113,6 +113,7 @@ func TestRoundDeadline(t *testing.T) {
 	r := newRig(t)
 	p := r.pair(sessionOptions{})
 	gos := p.punching()
+	p.waitTimer("round deadline armed", nil)
 	next, ok := r.clk.Next()
 	if !ok {
 		t.Fatal("no timer")
@@ -143,19 +144,12 @@ func TestPunchDeadline(t *testing.T) {
 	p := r.pair(sessionOptions{Timeouts: &to})
 	p.punching()
 	for range 8 {
+		p.waitTimer("punch timer armed", func(st *sessionState) bool { return st.state == stateClosed || !st.plan.planning })
 		next, ok := r.clk.Next()
-		if !ok {
+		if !ok || p.s.Snapshot().State == stateClosed {
 			break
 		}
 		r.clk.AdvanceTo(next)
-		if snap := p.s.Snapshot(); snap.State == stateClosed {
-			break
-		}
-		testkit.WaitFor(t, "round planned", func() bool {
-			p.s.mu.Lock()
-			defer p.s.mu.Unlock()
-			return !p.s.st.plan.planning
-		})
 	}
 	res := r.wait(p.s)
 	if res.Reason != protocol.ReasonNotSynchronized || res.Outcome != outcomeFailed {
@@ -178,6 +172,7 @@ func TestSessionExpired(t *testing.T) {
 	p.s.rearmLocked(p.s.since(now))
 	p.s.mu.Unlock()
 	p.s.flushTimer()
+	p.waitTimer("lifetime cap armed", nil)
 	r.clk.Advance(time.Second)
 	if a := expectAbort(t, p.cl[0]); a.Reason != protocol.ReasonSessionExpired {
 		t.Fatalf("abort %+v", a)
@@ -209,10 +204,17 @@ func (b *blockPlanner) Round(_ plan.RoundInput) plan.RoundDecision { return plan
 func TestPlannerBlockedDoesNotLeakResources(t *testing.T) {
 	bp := &blockPlanner{release: make(chan struct{}), entered: make(chan struct{})}
 	r := newRig(t, func(c *engineConfig) { c.Planner = bp })
+	release := sync.OnceFunc(func() { close(bp.release) })
+	t.Cleanup(release)
 	p := r.pair(sessionOptions{ClientKeys: [2]string{"a", "b"}})
 	p.report(0)
 	p.report(1)
-	<-bp.entered
+	select {
+	case <-bp.entered:
+	case <-ctx(t).Done():
+		t.Fatal("planner did not enter")
+	}
+	p.waitTimer("probing deadline armed", func(st *sessionState) bool { return st.plan.planning })
 	r.clk.Advance(5 * time.Second)
 	for i := range 2 {
 		if a := expectAbort(t, p.cl[i]); a.Reason != protocol.ReasonInternal || a.Detail != detailPlannerTimeout {
@@ -225,7 +227,7 @@ func TestPlannerBlockedDoesNotLeakResources(t *testing.T) {
 		t.Fatal("Done before the planner returned")
 	default:
 	}
-	close(bp.release)
+	release()
 	res := r.wait(p.s)
 	if res.Reason != protocol.ReasonInternal || res.Detail != detailPlannerTimeout {
 		t.Fatalf("result %+v", res)

@@ -596,13 +596,9 @@ func TestNoAdmissibleTarget(t *testing.T) {
 			p.windowEnd(i, 1, refused)
 		}
 		var deadline time.Time
-		// The decision is visible before flushTimer resets the fake timer.
-		// Wait for the reset to finish before advancing the clock.
-		testkit.WaitFor(t, "deferred punch deadline armed", func() bool {
-			p.s.mu.Lock()
-			defer p.s.mu.Unlock()
-			deadline = p.s.at(p.s.st.rounds.punchDeadline)
-			return p.s.st.deferred != nil && !p.s.timerDirty && !p.s.timerApplying
+		p.waitTimer("deferred punch deadline armed", func(st *sessionState) bool {
+			deadline = p.s.at(st.rounds.punchDeadline)
+			return st.deferred != nil
 		})
 		r.clk.AdvanceTo(deadline.Add(-time.Nanosecond))
 		if p.s.Snapshot().State != statePunching {

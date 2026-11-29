@@ -128,7 +128,7 @@ func TestPingSchedule(t *testing.T) {
 	p.starts[0] = expect[protocol.PunchStart](t, p.cl[0])
 	testkit.WaitFor(t, "ping#1", func() bool { return p.cl[0].Pings() == 1 })
 	p.report(0)
-	testkit.WaitFor(t, "report", func() bool { return s.Snapshot().Reported[0] })
+	p.waitTimer("report ping armed", func(st *sessionState) bool { return st.reports[0] != nil })
 	for want := 2; want <= 4; want++ {
 		r.clk.Advance(pingEvery)
 		if want <= 3 {
@@ -146,7 +146,7 @@ func TestPingSchedule(t *testing.T) {
 	sum := expect[protocol.ProbeSummary](t, p.cl[0])
 	expect[protocol.ProbeSummary](t, p.cl[1])
 	send(t, p.cl[0], simclient.Ready(sum, protocol.RoleInitiator, 0))
-	testkit.WaitFor(t, "ready", func() bool { return s.Snapshot().Ready[0] })
+	p.waitTimer("ready ping armed", func(st *sessionState) bool { return st.ready[0] })
 	for range 3 {
 		r.clk.Advance(pingEvery)
 	}

@@ -191,6 +191,17 @@ func (r *rig) pair(opts sessionOptions) *pair {
 	return p
 }
 
+// waitTimer waits for the requested state and its timer update together.
+// The state is visible under mu before flushTimer applies the reset.
+func (p *pair) waitTimer(what string, ready func(*sessionState) bool) {
+	p.r.t.Helper()
+	testkit.WaitFor(p.r.t, what, func() bool {
+		p.s.mu.Lock()
+		defer p.s.mu.Unlock()
+		return !p.s.timerDirty && !p.s.timerApplying && (ready == nil || ready(&p.s.st))
+	})
+}
+
 // fam is the default scripted family of side i: open NAT, one observer.
 func fam(i int, traits func(netip.AddrPort) protocol.Traits) simclient.Family {
 	pub, local := pubI, localI

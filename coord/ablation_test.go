@@ -9,7 +9,6 @@ import (
 	"github.com/djylb/holepunch/coord/internal/simclient"
 	"github.com/djylb/holepunch/internal/ablation"
 	engine "github.com/djylb/holepunch/internal/plan"
-	"github.com/djylb/holepunch/internal/testkit"
 	"github.com/djylb/holepunch/natprobe"
 	"github.com/djylb/holepunch/plan"
 	"github.com/djylb/holepunch/protocol"
@@ -88,7 +87,9 @@ func TestAblationSwitches(t *testing.T) {
 		p := r.pair(ablated(ablation.Set{NoEarlyAbort: true}))
 		send(t, p.cl[1], simclient.Failure(p.s.ID(), protocol.RoleResponder, protocol.ReasonProbeTimeout, protocol.PhaseProbing))
 		p.report(0)
-		testkit.WaitFor(t, "report", func() bool { return p.s.Snapshot().Reported[0] })
+		p.waitTimer("report and deferred failure", func(st *sessionState) bool {
+			return st.reports[0] != nil && st.deferred != nil
+		})
 		if p.s.Snapshot().State == stateClosed {
 			t.Fatal("ended early")
 		}
@@ -102,11 +103,7 @@ func TestAblationSwitches(t *testing.T) {
 		p := r.pair(ablated(ablation.Set{NoEarlyAbort: true}))
 		p.report(0)
 		send(t, p.cl[1], simclient.Report(*p.starts[1], 1, "kcp", fam(1, simclient.OpenTraits)))
-		testkit.WaitFor(t, "planned", func() bool {
-			p.s.mu.Lock()
-			defer p.s.mu.Unlock()
-			return p.s.st.deferred != nil
-		})
+		p.waitTimer("deferred deadline armed", func(st *sessionState) bool { return st.deferred != nil })
 		r.clk.Advance(5 * time.Second)
 		if res := r.wait(p.s); res.Reason != protocol.ReasonTransportMismatch {
 			t.Fatalf("result %+v", res)
@@ -121,11 +118,7 @@ func TestAblationSwitches(t *testing.T) {
 		for i := range 2 {
 			p.windowEnd(i, 1, fired(5))
 		}
-		testkit.WaitFor(t, "deferred", func() bool {
-			p.s.mu.Lock()
-			defer p.s.mu.Unlock()
-			return p.s.st.deferred != nil
-		})
+		p.waitTimer("deferred deadline armed", func(st *sessionState) bool { return st.deferred != nil })
 		// Had a round followed, its go would have come with round 1's end.
 		for i := range 2 {
 			if m, _, err := p.cl[i].Next(ctxShort(t)); err == nil {
