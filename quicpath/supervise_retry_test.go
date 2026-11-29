@@ -1,4 +1,4 @@
-package supervise
+package quicpath
 
 import (
 	"context"
@@ -60,7 +60,7 @@ func TestSchedule(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, upper := range []bool{false, true} {
-				a := schedule(tc.err, tc.attempt, extremeSample(upper))
+				a := superviseSchedule(tc.err, tc.attempt, superviseExtremeSample(upper))
 				action := a.kind.String()
 				if a.kind == 0 {
 					action = "stop"
@@ -80,9 +80,9 @@ func TestSchedule(t *testing.T) {
 	}
 }
 
-type extremeSample bool
+type superviseExtremeSample bool
 
-func (upper extremeSample) Int64N(n int64) int64 {
+func (upper superviseExtremeSample) Int64N(n int64) int64 {
 	if upper {
 		return n - 1
 	}

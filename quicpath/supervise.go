@@ -1,4 +1,4 @@
-package supervise
+package quicpath
 
 import (
 	"context"
@@ -14,43 +14,43 @@ import (
 	"github.com/djylb/timeshim"
 )
 
-// Handle is an owned transport instance. Done signals completed cleanup.
-type Handle interface {
+// superviseHandle is an owned transport instance. Done signals completed cleanup.
+type superviseHandle interface {
 	comparable
 	Done() <-chan struct{}
 	Err() error
 	Close() error
 }
 
-type Kind uint8
+type superviseEventKind uint8
 
 const (
-	Up Kind = iota + 1
-	Down
-	Parked
-	Retrying
-	Blocked
+	superviseUp superviseEventKind = iota + 1
+	superviseDown
+	superviseParked
+	superviseRetrying
+	superviseBlocked
 )
 
-func (k Kind) String() string {
+func (k superviseEventKind) String() string {
 	switch k {
-	case Up:
+	case superviseUp:
 		return "up"
-	case Down:
+	case superviseDown:
 		return "down"
-	case Parked:
+	case superviseParked:
 		return "parked"
-	case Retrying:
+	case superviseRetrying:
 		return "retrying"
-	case Blocked:
+	case superviseBlocked:
 		return "blocked"
 	default:
 		return "unknown"
 	}
 }
 
-type Event[T Handle] struct {
-	Kind    Kind
+type superviseEvent[T superviseHandle] struct {
+	Kind    superviseEventKind
 	Attempt uint64
 	Direct  T
 	Err     error
@@ -60,7 +60,7 @@ type Event[T Handle] struct {
 	Mode    protocol.SessionMode
 }
 
-type State[T Handle] struct {
+type superviseState[T superviseHandle] struct {
 	Current      T
 	Err          error
 	Generation   uint64
@@ -70,7 +70,7 @@ type State[T Handle] struct {
 	Closed       bool
 }
 
-type Config[T Handle, E any] struct {
+type superviseConfig[T superviseHandle, E any] struct {
 	Clock           timeshim.Clock
 	GenerationsBusy error
 	random          backoff.Source
@@ -78,65 +78,65 @@ type Config[T Handle, E any] struct {
 	Ending          func(T) <-chan struct{}
 	Track           func(T, func(), func(bool))
 	Fatal           func(error) bool
-	Event           func(Event[T]) E
+	Event           func(superviseEvent[T]) E
 	Finish          func(error)
 	Attempt         hp.AttemptInfo
 	WaitForNetwork  bool
 }
 
-type view[T Handle] struct {
-	state   State[T]
+type superviseView[T superviseHandle] struct {
+	state   superviseState[T]
 	changed <-chan struct{}
 }
 
 // During an Up send, snapshot requests rendezvous with the publisher. This
 // orders observing a newly received event with borrowing its current handle,
 // without holding a mutex across a potentially blocked send.
-type publication struct {
+type supervisePublication struct {
 	inspect  chan func()
 	finished chan struct{}
 }
 
-const generationLimit = 2
+const superviseGenerationLimit = 2
 
-type Path[T Handle, E any] struct {
-	cfg    Config[T, E]
+type supervisePath[T superviseHandle, E any] struct {
+	cfg    superviseConfig[T, E]
 	group  *life.Group
 	events chan E
 	done   chan struct{}
 
 	stopOnce        sync.Once
-	stopped         terminal
+	stopped         superviseTerminalError
 	mu              sync.Mutex
-	state           State[T]
+	state           superviseState[T]
 	currentEnding   <-chan struct{}
 	inflight        context.CancelFunc
 	changed         chan struct{}
 	netChange       chan struct{}
-	publishing      *publication
+	publishing      *supervisePublication
 	cleanup         error
 	chargedFailures int // failure count at the current generation's terminal receipt, under mu
 }
 
-type terminal struct{ err error }
+type superviseTerminalError struct{ err error }
 
-func (e *terminal) Error() string { return "path stopped" }
-func (e *terminal) Unwrap() error { return e.err }
+func (e *superviseTerminalError) Error() string { return "path stopped" }
+func (e *superviseTerminalError) Unwrap() error { return e.err }
 
-func (p *Path[T, E]) stop(cause error) {
+func (p *supervisePath[T, E]) stop(cause error) {
 	p.stopOnce.Do(func() {
 		p.stopped.err = errs.Snapshot(cause)
 		p.group.Fail(&p.stopped)
 	})
 }
 
-func New[T Handle, E any](ctx context.Context, cfg Config[T, E]) *Path[T, E] {
-	p := &Path[T, E]{
+func newSupervisePath[T superviseHandle, E any](ctx context.Context, cfg superviseConfig[T, E]) *supervisePath[T, E] {
+	p := &supervisePath[T, E]{
 		cfg: cfg, group: life.New(ctx),
-		events: make(chan E, generationLimit), done: make(chan struct{}),
+		events: make(chan E, superviseGenerationLimit), done: make(chan struct{}),
 		changed: make(chan struct{}), netChange: make(chan struct{}),
 	}
-	r := runner[T, E]{p: p, mode: cfg.Attempt.Mode, pending: true}
+	r := superviseRunner[T, E]{p: p, mode: cfg.Attempt.Mode, pending: true}
 	if r.mode == "" {
 		r.mode = protocol.ModeInteractive
 	}
@@ -149,22 +149,22 @@ func New[T Handle, E any](ctx context.Context, cfg Config[T, E]) *Path[T, E] {
 	return p
 }
 
-func Ended[T Handle, E any](err error) *Path[T, E] {
-	p := &Path[T, E]{state: State[T]{Closed: true, Err: err}, events: make(chan E, generationLimit), done: make(chan struct{})}
+func endedSupervisePath[T superviseHandle, E any](err error) *supervisePath[T, E] {
+	p := &supervisePath[T, E]{state: superviseState[T]{Closed: true, Err: err}, events: make(chan E, superviseGenerationLimit), done: make(chan struct{})}
 	close(p.events)
 	close(p.done)
 	return p
 }
 
-func (p *Path[T, E]) Events() <-chan E { return p.events }
+func (p *supervisePath[T, E]) eventsChannel() <-chan E { return p.events }
 
 // notifyLocked releases all waiters subscribed to the old snapshot.
-func (p *Path[T, E]) notifyLocked() {
+func (p *supervisePath[T, E]) notifyLocked() {
 	close(p.changed)
 	p.changed = make(chan struct{})
 }
 
-func (p *Path[T, E]) viewLocked() view[T] {
+func (p *supervisePath[T, E]) viewLocked() superviseView[T] {
 	s := p.state
 	if p.group != nil && p.group.Context().Err() != nil {
 		s.Closed = true
@@ -174,12 +174,12 @@ func (p *Path[T, E]) viewLocked() view[T] {
 		var zero T
 		s.Current = zero
 	}
-	return view[T]{s, p.changed}
+	return superviseView[T]{s, p.changed}
 }
 
 // observe orders library-owned state operations with publishing Up. fn runs
 // under mu and may only access the path's in-memory state.
-func (p *Path[T, E]) observe(fn func()) {
+func (p *supervisePath[T, E]) observe(fn func()) {
 	for {
 		p.mu.Lock()
 		pub := p.publishing
@@ -199,19 +199,19 @@ func (p *Path[T, E]) observe(fn func()) {
 	}
 }
 
-func (p *Path[T, E]) snapshot() view[T] {
-	var v view[T]
+func (p *supervisePath[T, E]) snapshot() superviseView[T] {
+	var v superviseView[T]
 	p.observe(func() { v = p.viewLocked() })
 	return v
 }
 
-func (p *Path[T, E]) State() State[T] {
+func (p *supervisePath[T, E]) snapshotState() superviseState[T] {
 	s := p.snapshot().state
 	s.Err = errs.Snapshot(s.Err)
 	return s
 }
 
-func (p *Path[T, E]) Wait(ctx context.Context) (T, error) {
+func (p *supervisePath[T, E]) wait(ctx context.Context) (T, error) {
 	var zero T
 	if life.IsNil(ctx) {
 		return zero, &hp.Error{Reason: protocol.ReasonInvalidArgument}
@@ -239,7 +239,7 @@ func (p *Path[T, E]) Wait(ctx context.Context) (T, error) {
 	}
 }
 
-func (p *Path[T, E]) terminalCause() error {
+func (p *supervisePath[T, E]) terminalCause() error {
 	cause := context.Cause(p.group.Context())
 	// Match the cancellation marker by identity. A parent can cancel with a
 	// wrapped marker from another path, or an error with a user-defined Is.
@@ -249,7 +249,7 @@ func (p *Path[T, E]) terminalCause() error {
 	return life.Cause(p.group.Context())
 }
 
-func (p *Path[T, E]) NetworkChanged() {
+func (p *supervisePath[T, E]) networkChanged() {
 	p.mu.Lock()
 	var cancel context.CancelFunc
 	if p.group != nil && p.group.Context().Err() == nil && !isClosed(p.netChange) {
@@ -263,16 +263,16 @@ func (p *Path[T, E]) NetworkChanged() {
 	}
 }
 
-func (p *Path[T, E]) Revoke(cause error) {
+func (p *supervisePath[T, E]) revoke(cause error) {
 	p.stopAndWait(errors.Join(hp.ErrDenied, cause))
 }
 
-func (p *Path[T, E]) Close() error {
+func (p *supervisePath[T, E]) close() error {
 	p.stopAndWait(nil)
 	return p.cleanup
 }
 
-func (p *Path[T, E]) stopAndWait(cause error) {
+func (p *supervisePath[T, E]) stopAndWait(cause error) {
 	if p.group != nil {
 		p.stop(cause)
 		<-p.done

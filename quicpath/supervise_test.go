@@ -1,4 +1,4 @@
-package supervise
+package quicpath
 
 import (
 	"context"
@@ -13,7 +13,7 @@ import (
 	"github.com/djylb/timeshim"
 )
 
-type fixtureHandle struct {
+type superviseFixtureHandle struct {
 	done, ending, tracked chan struct{}
 	closeGate             <-chan struct{}
 	mu                    sync.Mutex
@@ -23,12 +23,12 @@ type fixtureHandle struct {
 	local, confirmed      bool
 }
 
-func handle() *fixtureHandle {
-	return &fixtureHandle{done: make(chan struct{}), ending: make(chan struct{}), tracked: make(chan struct{})}
+func newSuperviseFixtureHandle() *superviseFixtureHandle {
+	return &superviseFixtureHandle{done: make(chan struct{}), ending: make(chan struct{}), tracked: make(chan struct{})}
 }
-func (h *fixtureHandle) Done() <-chan struct{} { return h.done }
-func (h *fixtureHandle) Err() error            { h.mu.Lock(); defer h.mu.Unlock(); return h.err }
-func (h *fixtureHandle) finish(cause error, local bool) {
+func (h *superviseFixtureHandle) Done() <-chan struct{} { return h.done }
+func (h *superviseFixtureHandle) Err() error            { h.mu.Lock(); defer h.mu.Unlock(); return h.err }
+func (h *superviseFixtureHandle) finish(cause error, local bool) {
 	h.mu.Lock()
 	if h.err != nil {
 		h.mu.Unlock()
@@ -44,21 +44,21 @@ func (h *fixtureHandle) finish(cause error, local bool) {
 	}
 	close(h.done)
 }
-func (h *fixtureHandle) Close() error {
+func (h *superviseFixtureHandle) Close() error {
 	if h.closeGate != nil {
 		<-h.closeGate
 	}
 	h.finish(hp.ErrClosed, true)
 	return nil
 }
-func (h *fixtureHandle) track(f func(), end func(bool)) {
+func (h *superviseFixtureHandle) track(f func(), end func(bool)) {
 	h.mu.Lock()
 	h.onConfirm = f
 	h.onEnd = end
 	close(h.tracked)
 	h.mu.Unlock()
 }
-func (h *fixtureHandle) confirm() bool {
+func (h *superviseFixtureHandle) confirm() bool {
 	h.mu.Lock()
 	if h.err != nil || h.confirmed {
 		h.mu.Unlock()
@@ -71,35 +71,35 @@ func (h *fixtureHandle) confirm() bool {
 	return true
 }
 
-type request struct {
+type superviseRequest struct {
 	ctx   context.Context
 	info  hp.AttemptInfo
-	reply chan outcome[*fixtureHandle]
+	reply chan superviseOutcome[*superviseFixtureHandle]
 }
 
-type fixture struct {
+type superviseFixture struct {
 	t     *testing.T
-	path  *Path[*fixtureHandle, Event[*fixtureHandle]]
+	path  *supervisePath[*superviseFixtureHandle, superviseEvent[*superviseFixtureHandle]]
 	clock *timeshim.Fake
-	calls chan request
+	calls chan superviseRequest
 	busy  error
 }
 
-func newFixture(t *testing.T, park bool) *fixture {
+func newSuperviseFixture(t *testing.T, park bool) *superviseFixture {
 	t.Helper()
-	return fixtureContext(t, t.Context(), park)
+	return superviseFixtureContext(t, t.Context(), park)
 }
 
-func fixtureContext(t *testing.T, parent context.Context, park bool) *fixture {
+func superviseFixtureContext(t *testing.T, parent context.Context, park bool) *superviseFixture {
 	t.Helper()
-	f := &fixture{t: t, clock: timeshim.NewFake(time.Unix(5, 0)), calls: make(chan request, 1), busy: errors.New("busy")}
-	cfg := Config[*fixtureHandle, Event[*fixtureHandle]]{
+	f := &superviseFixture{t: t, clock: timeshim.NewFake(time.Unix(5, 0)), calls: make(chan superviseRequest, 1), busy: errors.New("busy")}
+	cfg := superviseConfig[*superviseFixtureHandle, superviseEvent[*superviseFixtureHandle]]{
 		Clock: f.clock, WaitForNetwork: park, GenerationsBusy: f.busy,
 		Attempt: hp.AttemptInfo{Peer: hp.PeerID("fixture")},
-		Deliver: func(ctx context.Context, info hp.AttemptInfo) (*fixtureHandle, error) {
-			reply := make(chan outcome[*fixtureHandle], 1)
+		Deliver: func(ctx context.Context, info hp.AttemptInfo) (*superviseFixtureHandle, error) {
+			reply := make(chan superviseOutcome[*superviseFixtureHandle], 1)
 			select {
-			case f.calls <- request{ctx, info, reply}:
+			case f.calls <- superviseRequest{ctx, info, reply}:
 			case <-ctx.Done():
 				return nil, context.Cause(ctx)
 			}
@@ -110,20 +110,20 @@ func fixtureContext(t *testing.T, parent context.Context, park bool) *fixture {
 				return nil, context.Cause(ctx)
 			}
 		},
-		Event: func(ev Event[*fixtureHandle]) Event[*fixtureHandle] { return ev },
-		Track: (*fixtureHandle).track, Ending: func(h *fixtureHandle) <-chan struct{} { return h.ending },
-		random: extremeSample(false),
+		Event: func(ev superviseEvent[*superviseFixtureHandle]) superviseEvent[*superviseFixtureHandle] { return ev },
+		Track: (*superviseFixtureHandle).track, Ending: func(h *superviseFixtureHandle) <-chan struct{} { return h.ending },
+		random: superviseExtremeSample(false),
 	}
-	f.path = New(parent, cfg)
+	f.path = newSupervisePath(parent, cfg)
 	t.Cleanup(func() {
-		if err := f.path.Close(); err != nil {
+		if err := f.path.close(); err != nil {
 			t.Error(err)
 		}
 	})
 	return f
 }
 
-func (f *fixture) call(number uint64, failures int) request {
+func (f *superviseFixture) call(number uint64, failures int) superviseRequest {
 	f.t.Helper()
 	select {
 	case q := <-f.calls:
@@ -136,30 +136,30 @@ func (f *fixture) call(number uint64, failures int) request {
 	case <-time.After(5 * time.Second):
 		f.t.Fatal("timed out waiting for attempt")
 	}
-	return request{}
+	return superviseRequest{}
 }
 
-func (f *fixture) event(kind Kind, number uint64) Event[*fixtureHandle] {
+func (f *superviseFixture) event(kind superviseEventKind, number uint64) superviseEvent[*superviseFixtureHandle] {
 	f.t.Helper()
 	select {
-	case e, ok := <-f.path.Events():
+	case e, ok := <-f.path.eventsChannel():
 		if !ok || e.Kind != kind || e.Attempt != number {
-			f.t.Fatalf("got %+v (open %v, err %v), want %s %d", e, ok, f.path.State().Err, kind, number)
+			f.t.Fatalf("got %+v (open %v, err %v), want %s %d", e, ok, f.path.snapshotState().Err, kind, number)
 		}
 		return e
 	case <-time.After(5 * time.Second):
 		f.t.Fatalf("timed out waiting for %s %d", kind, number)
 	}
-	return Event[*fixtureHandle]{}
+	return superviseEvent[*superviseFixtureHandle]{}
 }
 
-func (f *fixture) up(number uint64, failures int) *fixtureHandle {
+func (f *superviseFixture) up(number uint64, failures int) *superviseFixtureHandle {
 	f.t.Helper()
-	h := handle()
-	f.call(number, failures).reply <- outcome[*fixtureHandle]{handle: h}
-	e := f.event(Up, number)
-	borrowed, err := f.path.Wait(f.t.Context())
-	if e.Direct != h || borrowed != h || err != nil || f.path.State().Generation != number {
+	h := newSuperviseFixtureHandle()
+	f.call(number, failures).reply <- superviseOutcome[*superviseFixtureHandle]{handle: h}
+	e := f.event(superviseUp, number)
+	borrowed, err := f.path.wait(f.t.Context())
+	if e.Direct != h || borrowed != h || err != nil || f.path.snapshotState().Generation != number {
 		f.t.Fatalf("inconsistent Up, Wait, State: %+v %v %v", e, borrowed, err)
 	}
 	return h
@@ -173,12 +173,12 @@ func TestGenerationOperations(t *testing.T) {
 				name = "draining"
 			}
 			t.Run(name+"/"+op, func(t *testing.T) {
-				f := newFixture(t, false)
+				f := newSuperviseFixture(t, false)
 				first := f.up(1, 0)
-				f.path.NetworkChanged()
+				f.path.networkChanged()
 				cause := errors.New("test failure")
-				f.call(2, 0).reply <- outcome[*fixtureHandle]{err: cause}
-				wait := f.event(Retrying, 2)
+				f.call(2, 0).reply <- superviseOutcome[*superviseFixtureHandle]{err: cause}
+				wait := f.event(superviseRetrying, 2)
 				f.clock.Advance(wait.Delay)
 				current := f.up(3, 1)
 				target, gen := current, uint64(3)
@@ -187,7 +187,7 @@ func TestGenerationOperations(t *testing.T) {
 				}
 				switch op {
 				case "confirm":
-					if !target.confirm() || target.confirm() || f.path.State().Failures != 0 {
+					if !target.confirm() || target.confirm() || f.path.snapshotState().Failures != 0 {
 						t.Fatal("confirmation was not counted exactly once")
 					}
 					return
@@ -196,7 +196,7 @@ func TestGenerationOperations(t *testing.T) {
 				case "reject", "peer lost":
 					target.finish(cause, false)
 				}
-				ev := f.event(Down, gen)
+				ev := f.event(superviseDown, gen)
 				if op != "close" && !errors.Is(ev.Err, cause) {
 					t.Fatalf("Down lost cause: %+v", ev)
 				}
@@ -204,19 +204,19 @@ func TestGenerationOperations(t *testing.T) {
 					t.Fatal("confirmed ended generation")
 				}
 				if old {
-					if s := f.path.State(); s.Current != current || s.Failures != 1 || s.Generation != 3 {
+					if s := f.path.snapshotState(); s.Current != current || s.Failures != 1 || s.Generation != 3 {
 						t.Fatalf("old Down changed current: %+v", s)
 					}
 					return
 				}
-				if s := f.path.State(); s.Current != nil || s.Generation != 3 {
+				if s := f.path.snapshotState(); s.Current != nil || s.Generation != 3 {
 					t.Fatalf("current reverted: %+v", s)
 				}
 				if op == "close" {
 					f.up(4, 1)
 					return
 				}
-				ev = f.event(Retrying, 3)
+				ev = f.event(superviseRetrying, 3)
 				f.clock.Advance(ev.Delay)
 				f.up(4, 2)
 			})
@@ -225,7 +225,7 @@ func TestGenerationOperations(t *testing.T) {
 }
 
 func TestLateRemoteCloseAfterSlotReuse(t *testing.T) {
-	f := newFixture(t, false)
+	f := newSuperviseFixture(t, false)
 	first := f.up(1, 0)
 	first.mu.Lock()
 	late := first.onEnd
@@ -233,12 +233,12 @@ func TestLateRemoteCloseAfterSlotReuse(t *testing.T) {
 	first.mu.Unlock()
 	cause := errors.New("peer closed")
 	first.finish(cause, false)
-	f.event(Down, 1)
+	f.event(superviseDown, 1)
 	current := f.up(2, 0)
 
 	// The first transport's receipt arrives after Done and slot reuse.
 	late(false)
-	if s := f.path.State(); s.Generation != 2 || s.Current != current || s.Failures != 0 {
+	if s := f.path.snapshotState(); s.Generation != 2 || s.Current != current || s.Failures != 0 {
 		t.Fatalf("late receipt changed the replacement: %+v", s)
 	}
 }
@@ -248,30 +248,30 @@ func TestBlockedCoalescesAndRevokeReclaimsBoth(t *testing.T) {
 }
 
 func checkBlockedCoalescesAndRevokeReclaimsBoth(t *testing.T) {
-	f := newFixture(t, false)
+	f := newSuperviseFixture(t, false)
 	a := f.up(1, 0)
-	f.path.NetworkChanged()
+	f.path.networkChanged()
 	b := f.up(2, 0)
-	f.path.NetworkChanged()
-	ev := f.event(Blocked, 2)
+	f.path.networkChanged()
+	ev := f.event(superviseBlocked, 2)
 	if !errors.Is(ev.Err, f.busy) {
 		t.Fatal(ev)
 	}
 	for range 10 {
-		f.path.NetworkChanged()
+		f.path.networkChanged()
 	}
 	f.clock.Advance(48 * time.Hour)
-	if s := f.path.State(); s.Current != b || !s.Blocked || s.BlockedCount != 1 || isClosed(a.done) {
+	if s := f.path.snapshotState(); s.Current != b || !s.Blocked || s.BlockedCount != 1 || isClosed(a.done) {
 		t.Fatalf("blocked: %+v", s)
 	}
 	_ = a.Close()
-	f.event(Down, 1)
+	f.event(superviseDown, 1)
 	c := f.up(3, 0)
-	if s := f.path.State(); s.Blocked || s.BlockedCount != 1 || s.Generation != 3 {
+	if s := f.path.snapshotState(); s.Blocked || s.BlockedCount != 1 || s.Generation != 3 {
 		t.Fatal(s)
 	}
 	// Leave the next Blocked event unconsumed.
-	f.path.NetworkChanged()
+	f.path.networkChanged()
 	cleanup := make(chan struct{})
 	release := sync.OnceFunc(func() { close(cleanup) })
 	defer release()
@@ -280,7 +280,7 @@ func checkBlockedCoalescesAndRevokeReclaimsBoth(t *testing.T) {
 	revoked := errors.New("withdrawn")
 	returned := make(chan struct{})
 	go func() {
-		f.path.Revoke(revoked)
+		f.path.revoke(revoked)
 		close(returned)
 	}()
 	synctest.Wait()
@@ -289,7 +289,7 @@ func checkBlockedCoalescesAndRevokeReclaimsBoth(t *testing.T) {
 	}
 	release()
 	<-returned
-	_, err := f.path.Wait(t.Context())
+	_, err := f.path.wait(t.Context())
 	if !errors.Is(err, revoked) || !errors.Is(err, hp.ErrDenied) || !isClosed(b.done) || !isClosed(c.done) || !isClosed(f.path.done) {
 		t.Fatalf("revoke left generations or lost cause: %v", err)
 	}
@@ -307,9 +307,9 @@ func TestParking(t *testing.T) {
 		{"wake early", protocol.ReasonNoCommonFamily, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := newFixture(t, tc.networkOnly)
-			f.call(1, 0).reply <- outcome[*fixtureHandle]{err: &hp.Error{Reason: tc.reason}}
-			e := f.event(Parked, 1)
+			f := newSuperviseFixture(t, tc.networkOnly)
+			f.call(1, 0).reply <- superviseOutcome[*superviseFixtureHandle]{err: &hp.Error{Reason: tc.reason}}
+			e := f.event(superviseParked, 1)
 			if e.Until.IsZero() == tc.timed {
 				t.Fatal(e)
 			}
@@ -321,7 +321,7 @@ func TestParking(t *testing.T) {
 				if !tc.timed {
 					f.clock.Advance(48 * time.Hour)
 				}
-				f.path.NetworkChanged()
+				f.path.networkChanged()
 			}
 			f.up(2, fails)
 		})
@@ -330,104 +330,104 @@ func TestParking(t *testing.T) {
 
 func TestSlowReaderAndWaitCancellation(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		f := newFixture(t, false)
+		f := newSuperviseFixture(t, false)
 		for n := range 2 {
-			f.call(uint64(n+1), n).reply <- outcome[*fixtureHandle]{err: context.DeadlineExceeded}
+			f.call(uint64(n+1), n).reply <- superviseOutcome[*superviseFixtureHandle]{err: context.DeadlineExceeded}
 			synctest.Wait()
 			f.clock.Advance(time.Hour)
 		}
-		h := handle()
-		f.call(3, 2).reply <- outcome[*fixtureHandle]{handle: h}
+		h := newSuperviseFixtureHandle()
+		f.call(3, 2).reply <- superviseOutcome[*superviseFixtureHandle]{handle: h}
 		synctest.Wait()
-		if len(f.path.Events()) != 2 || !isClosed(h.tracked) {
+		if len(f.path.eventsChannel()) != 2 || !isClosed(h.tracked) {
 			t.Fatal("expected two queued events and a waiting Up")
 		}
 		ctx, cancel := context.WithCancelCause(t.Context())
 		cause := errors.New("waiter left")
 		cancel(cause)
-		if _, err := f.path.Wait(ctx); !errors.Is(err, cause) || !errors.Is(err, context.Canceled) {
+		if _, err := f.path.wait(ctx); !errors.Is(err, cause) || !errors.Is(err, context.Canceled) {
 			t.Fatal(err)
 		}
-		if s := f.path.State(); s.Generation != 0 || s.Current != nil {
+		if s := f.path.snapshotState(); s.Generation != 0 || s.Current != nil {
 			t.Fatalf("borrowed unpublished candidate: %+v", s)
 		}
 		// A network change withdraws the blocked Up even with a full queue.
-		f.path.NetworkChanged()
+		f.path.networkChanged()
 		q := f.call(4, 0)
 		if !isClosed(h.done) {
 			t.Fatal("started replacement before retiring stale result")
 		}
-		newer := handle()
-		q.reply <- outcome[*fixtureHandle]{handle: newer}
+		newer := newSuperviseFixtureHandle()
+		q.reply <- superviseOutcome[*superviseFixtureHandle]{handle: newer}
 		synctest.Wait()
-		if s := f.path.State(); s.Generation != 0 || s.Current != nil {
+		if s := f.path.snapshotState(); s.Generation != 0 || s.Current != nil {
 			t.Fatalf("published replacement into a full queue: %+v", s)
 		}
-		f.event(Retrying, 1)
-		f.event(Retrying, 2)
-		f.event(Up, 4)
+		f.event(superviseRetrying, 1)
+		f.event(superviseRetrying, 2)
+		f.event(superviseUp, 4)
 		_ = newer.Close()
-		if f.path.State().Current != nil {
+		if f.path.snapshotState().Current != nil {
 			t.Fatal("borrowed ended connection before reading Down")
 		}
-		_ = f.path.Close()
-		if err := f.path.State().Err; err != nil {
+		_ = f.path.close()
+		if err := f.path.snapshotState().Err; err != nil {
 			t.Fatal(err)
 		}
 	})
 }
 
 func TestAttemptAndParentCancellation(t *testing.T) {
-	f := newFixture(t, false)
+	f := newSuperviseFixture(t, false)
 	q := f.call(1, 0)
-	f.path.NetworkChanged()
+	f.path.networkChanged()
 	<-q.ctx.Done()
 	q = f.call(2, 0)
-	q.reply <- outcome[*fixtureHandle]{err: context.DeadlineExceeded}
-	retry := f.event(Retrying, 2)
+	q.reply <- superviseOutcome[*superviseFixtureHandle]{err: context.DeadlineExceeded}
+	retry := f.event(superviseRetrying, 2)
 	if retry.Delay != time.Second/2 {
 		t.Fatal(retry)
 	}
 	f.clock.Advance(retry.Delay)
 	q = f.call(3, 1)
-	f.path.Revoke(nil)
+	f.path.revoke(nil)
 	<-q.ctx.Done()
-	if err := f.path.Close(); err != nil {
+	if err := f.path.close(); err != nil {
 		t.Fatal(err)
 	}
-	if !errors.Is(f.path.State().Err, hp.ErrDenied) {
-		t.Fatal(f.path.State())
+	if !errors.Is(f.path.snapshotState().Err, hp.ErrDenied) {
+		t.Fatal(f.path.snapshotState())
 	}
 }
 
 func TestParentCauseAndClosedWait(t *testing.T) {
 	cause := errors.New("parent stopped")
 	ctx, cancel := context.WithCancelCause(t.Context())
-	f := fixtureContext(t, ctx, false)
+	f := superviseFixtureContext(t, ctx, false)
 	q := f.call(1, 0)
 	cancel(cause)
 	<-q.ctx.Done()
-	if err := f.path.Close(); err != nil {
+	if err := f.path.close(); err != nil {
 		t.Fatal(err)
 	}
-	s := f.path.State()
+	s := f.path.snapshotState()
 	if !s.Closed || !errors.Is(s.Err, cause) || !errors.Is(s.Err, context.Canceled) {
 		t.Fatal(s)
 	}
-	if _, err := f.path.Wait(t.Context()); !errors.Is(err, cause) {
+	if _, err := f.path.wait(t.Context()); !errors.Is(err, cause) {
 		t.Fatal(err)
 	}
-	g := newFixture(t, false)
-	if err := g.path.Close(); err != nil {
+	g := newSuperviseFixture(t, false)
+	if err := g.path.close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := g.path.Wait(t.Context()); !errors.Is(err, hp.ErrClosed) {
+	if _, err := g.path.wait(t.Context()); !errors.Is(err, hp.ErrClosed) {
 		t.Fatal(err)
 	}
 }
 
 func TestKindString(t *testing.T) {
-	for k, s := range map[Kind]string{Up: "up", Down: "down", Parked: "parked", Retrying: "retrying", Blocked: "blocked", 0: "unknown"} {
+	for k, s := range map[superviseEventKind]string{superviseUp: "up", superviseDown: "down", superviseParked: "parked", superviseRetrying: "retrying", superviseBlocked: "blocked", 0: "unknown"} {
 		if k.String() != s {
 			t.Errorf("%d: got %q", k, k)
 		}
@@ -435,31 +435,31 @@ func TestKindString(t *testing.T) {
 }
 
 func TestEvidenceBeforeDownIsRead(t *testing.T) {
-	f := newFixture(t, false)
+	f := newSuperviseFixture(t, false)
 	draining := f.up(1, 0)
-	f.path.NetworkChanged()
+	f.path.networkChanged()
 	current := f.up(2, 0)
 	failure := errors.New("admission failed")
 	current.finish(failure, false)
-	if s := f.path.State(); s.Current != nil || s.Failures != 1 {
+	if s := f.path.snapshotState(); s.Current != nil || s.Failures != 1 {
 		t.Fatalf("terminal decision not visible before reading Down: %+v", s)
 	}
-	if !draining.confirm() || f.path.State().Failures != 0 {
+	if !draining.confirm() || f.path.snapshotState().Failures != 0 {
 		t.Fatal("later evidence did not clear the failure")
 	}
-	f.event(Down, 2)
-	retry := f.event(Retrying, 2)
+	f.event(superviseDown, 2)
+	retry := f.event(superviseRetrying, 2)
 	f.clock.Advance(retry.Delay)
 	f.up(3, 0)
 }
 
 func TestConcurrentWaitersBorrowSameGeneration(t *testing.T) {
-	f := newFixture(t, false)
-	results := make(chan *fixtureHandle, 8)
+	f := newSuperviseFixture(t, false)
+	results := make(chan *superviseFixtureHandle, 8)
 	var waiters sync.WaitGroup
 	for range cap(results) {
 		waiters.Go(func() {
-			d, _ := f.path.Wait(t.Context())
+			d, _ := f.path.wait(t.Context())
 			results <- d
 		})
 	}

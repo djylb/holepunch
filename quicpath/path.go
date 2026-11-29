@@ -8,7 +8,6 @@ import (
 	"time"
 
 	hp "github.com/djylb/holepunch"
-	"github.com/djylb/holepunch/internal/supervise"
 	"github.com/djylb/holepunch/protocol"
 )
 
@@ -16,15 +15,15 @@ import (
 type EventKind uint8
 
 // String returns the event name, or unknown for an unrecognized kind.
-func (k EventKind) String() string { return supervise.Kind(k).String() }
+func (k EventKind) String() string { return superviseEventKind(k).String() }
 
 // Path events report deliveries, losses, scheduled waits and occupied generation slots.
 const (
-	Up       = EventKind(supervise.Up)
-	Down     = EventKind(supervise.Down)
-	Parked   = EventKind(supervise.Parked)
-	Retrying = EventKind(supervise.Retrying)
-	Blocked  = EventKind(supervise.Blocked)
+	Up       = EventKind(superviseUp)
+	Down     = EventKind(superviseDown)
+	Parked   = EventKind(superviseParked)
+	Retrying = EventKind(superviseRetrying)
+	Blocked  = EventKind(superviseBlocked)
 )
 
 // ErrGenerationsBusy means both delivered generations are still in use.
@@ -56,12 +55,12 @@ type PathState struct {
 // Path owns the attempts and live generations of one pairing intent.
 type Path struct {
 	once sync.Once
-	path *supervise.Path[*Direct, PathEvent]
+	path *supervisePath[*Direct, PathEvent]
 }
 
-func (p *Path) core() *supervise.Path[*Direct, PathEvent] {
-	invalid := func() *supervise.Path[*Direct, PathEvent] {
-		return supervise.Ended[*Direct, PathEvent](&hp.Error{Reason: protocol.ReasonInvalidArgument})
+func (p *Path) core() *supervisePath[*Direct, PathEvent] {
+	invalid := func() *supervisePath[*Direct, PathEvent] {
+		return endedSupervisePath[*Direct, PathEvent](&hp.Error{Reason: protocol.ReasonInvalidArgument})
 	}
 	if p == nil {
 		return invalid()
@@ -79,15 +78,15 @@ func (p *Path) core() *supervise.Path[*Direct, PathEvent] {
 func (e *Endpoint) Maintain(ctx context.Context, open OpenFunc, opt PathOptions) *Path {
 	ctx, release, err := e.pathContext(ctx, opt)
 	if err != nil {
-		return &Path{path: supervise.Ended[*Direct, PathEvent](err)}
+		return &Path{path: endedSupervisePath[*Direct, PathEvent](err)}
 	}
 	if open == nil {
 		release()
-		return &Path{path: supervise.Ended[*Direct, PathEvent](invalid("open"))}
+		return &Path{path: endedSupervisePath[*Direct, PathEvent](invalid("open"))}
 	}
 	opt.Peer = bytes.Clone(opt.Peer)
 	var skip uint64
-	cfg := supervise.Config[*Direct, PathEvent]{
+	cfg := superviseConfig[*Direct, PathEvent]{
 		Clock:   e.pathClock(),
 		Attempt: hp.AttemptInfo{Peer: opt.Peer, Role: opt.ExpectRole, Mode: opt.Mode},
 		Deliver: func(ctx context.Context, info hp.AttemptInfo) (*Direct, error) {
@@ -97,38 +96,38 @@ func (e *Endpoint) Maintain(ctx context.Context, open OpenFunc, opt PathOptions)
 		Fatal: func(err error) bool {
 			return errors.Is(err, ErrPin) || errors.Is(err, ErrNoPin) || errors.Is(err, ErrRole)
 		},
-		Event: func(ev supervise.Event[*Direct]) PathEvent {
+		Event: func(ev superviseEvent[*Direct]) PathEvent {
 			return PathEvent{Kind: EventKind(ev.Kind), Attempt: ev.Attempt, Direct: ev.Direct, Err: ev.Err, At: ev.At, Delay: ev.Delay, Until: ev.Until, Mode: ev.Mode}
 		},
 		Finish:          func(err error) { e.noteCleanup(err); release() },
 		GenerationsBusy: ErrGenerationsBusy,
 		WaitForNetwork:  opt.WaitForNetworkOnLongBackoff,
 	}
-	return &Path{path: supervise.New(ctx, cfg)}
+	return &Path{path: newSupervisePath(ctx, cfg)}
 }
 
 // Current borrows the latest published generation while it remains live.
 func (p *Path) Current() *Direct { return p.State().Current }
 
 // Wait waits for a current generation or termination of the path or ctx.
-func (p *Path) Wait(ctx context.Context) (*Direct, error) { return p.core().Wait(ctx) }
+func (p *Path) Wait(ctx context.Context) (*Direct, error) { return p.core().wait(ctx) }
 
 // State returns a consistent snapshot of the path.
-func (p *Path) State() PathState { return PathState(p.core().State()) }
+func (p *Path) State() PathState { return PathState(p.core().snapshotState()) }
 
 // Revoke withdraws authorization, stops the path and waits for all owned
 // generations to close. Call it from outside the path's attempt callbacks.
-func (p *Path) Revoke(cause error) { p.core().Revoke(cause) }
+func (p *Path) Revoke(cause error) { p.core().revoke(cause) }
 
 // Events returns the ordered stream for the path's single event owner.
 // Its buffer holds two events. A send that finds it full pauses supervision.
-func (p *Path) Events() <-chan PathEvent { return p.core().Events() }
+func (p *Path) Events() <-chan PathEvent { return p.core().eventsChannel() }
 
 // NetworkChanged invalidates the in-flight attempt and requests a replacement.
-func (p *Path) NetworkChanged() { p.core().NetworkChanged() }
+func (p *Path) NetworkChanged() { p.core().networkChanged() }
 
 // Err returns the terminal cause. A normal Close leaves it nil.
 func (p *Path) Err() error { return p.State().Err }
 
 // Close stops the path and waits for all owned generations to be released.
-func (p *Path) Close() error { return p.core().Close() }
+func (p *Path) Close() error { return p.core().close() }

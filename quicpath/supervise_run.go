@@ -1,4 +1,4 @@
-package supervise
+package quicpath
 
 import (
 	"context"
@@ -11,24 +11,24 @@ import (
 	"github.com/djylb/timeshim"
 )
 
-type slot[T Handle] struct {
+type superviseSlot[T superviseHandle] struct {
 	handle T
 	number uint64
 	done   <-chan struct{}
 	ending <-chan struct{}
 }
 
-type outcome[T Handle] struct {
+type superviseOutcome[T superviseHandle] struct {
 	handle T
 	err    error
 }
 
 // The runner alone starts attempts, assigns generation numbers, publishes
 // events and reaps slots. The transport decides which termination won.
-type runner[T Handle, E any] struct {
-	p                      *Path[T, E]
-	slots                  [generationLimit]slot[T]
-	result                 chan outcome[T]
+type superviseRunner[T superviseHandle, E any] struct {
+	p                      *supervisePath[T, E]
+	slots                  [superviseGenerationLimit]superviseSlot[T]
+	result                 chan superviseOutcome[T]
 	cancel                 context.CancelFunc
 	timer                  timeshim.Timer
 	tick                   <-chan struct{}
@@ -37,7 +37,7 @@ type runner[T Handle, E any] struct {
 	pending, stale, parked bool
 }
 
-func (r *runner[T, E]) run() {
+func (r *superviseRunner[T, E]) run() {
 	p := r.p
 	ctx := p.group.Context()
 	for ctx.Err() == nil {
@@ -69,7 +69,7 @@ func (r *runner[T, E]) run() {
 			number := p.state.Generation
 			p.mu.Unlock()
 			if first {
-				r.emit(Event[T]{Kind: Blocked, Attempt: number, Err: p.cfg.GenerationsBusy}, nil)
+				r.emit(superviseEvent[T]{Kind: superviseBlocked, Attempt: number, Err: p.cfg.GenerationsBusy}, nil)
 			}
 		}
 		select {
@@ -90,7 +90,7 @@ func (r *runner[T, E]) run() {
 	}
 }
 
-func (r *runner[T, E]) resetNetwork() {
+func (r *superviseRunner[T, E]) resetNetwork() {
 	p := r.p
 	p.mu.Lock()
 	p.netChange = make(chan struct{})
@@ -105,7 +105,7 @@ func (r *runner[T, E]) resetNetwork() {
 	r.mode = protocol.ModeInteractive
 }
 
-func (r *runner[T, E]) start() {
+func (r *superviseRunner[T, E]) start() {
 	p := r.p
 	ctx, cancel := context.WithCancel(p.group.Context())
 	p.mu.Lock()
@@ -123,10 +123,10 @@ func (r *runner[T, E]) start() {
 	r.number++
 	info.Number, info.Mode = r.number, r.mode
 	r.cancel = cancel
-	results := make(chan outcome[T], 1)
+	results := make(chan superviseOutcome[T], 1)
 	r.result = results
 	p.group.Go("path-attempt", func(context.Context) {
-		var result outcome[T]
+		var result superviseOutcome[T]
 		if err := life.Safe("deliver", func() { result.handle, result.err = p.cfg.Deliver(ctx, info) }); err != nil {
 			result.err = err
 		}
@@ -134,7 +134,7 @@ func (r *runner[T, E]) start() {
 	})
 }
 
-func (r *runner[T, E]) completed(result outcome[T]) {
+func (r *superviseRunner[T, E]) completed(result superviseOutcome[T]) {
 	p := r.p
 	r.result = nil
 	p.mu.Lock()
@@ -161,7 +161,7 @@ func (r *runner[T, E]) completed(result outcome[T]) {
 		i = 1
 	}
 	s := &r.slots[i]
-	*s = slot[T]{handle: result.handle, number: r.number, done: result.handle.Done(), ending: p.cfg.Ending(result.handle)}
+	*s = superviseSlot[T]{handle: result.handle, number: r.number, done: result.handle.Done(), ending: p.cfg.Ending(result.handle)}
 	number := s.number
 	p.cfg.Track(s.handle, func() {
 		p.mu.Lock()
@@ -184,7 +184,7 @@ func (r *runner[T, E]) completed(result outcome[T]) {
 	} else {
 		r.release(s.handle)
 		cause := s.handle.Err()
-		*s = slot[T]{}
+		*s = superviseSlot[T]{}
 		// A dead candidate that never reached a consumer has no Down.
 		if p.group.Context().Err() == nil && !isClosed(p.netChange) {
 			r.failed(number, cause)
@@ -192,10 +192,10 @@ func (r *runner[T, E]) completed(result outcome[T]) {
 	}
 }
 
-func (r *runner[T, E]) publishUp(s *slot[T]) bool {
+func (r *superviseRunner[T, E]) publishUp(s *superviseSlot[T]) bool {
 	p := r.p
-	ev := p.cfg.Event(Event[T]{Kind: Up, Attempt: s.number, Direct: s.handle, At: p.cfg.Clock.Now()})
-	pub := &publication{inspect: make(chan func()), finished: make(chan struct{})}
+	ev := p.cfg.Event(superviseEvent[T]{Kind: superviseUp, Attempt: s.number, Direct: s.handle, At: p.cfg.Clock.Now()})
+	pub := &supervisePublication{inspect: make(chan func()), finished: make(chan struct{})}
 	p.mu.Lock()
 	p.publishing = pub
 	p.mu.Unlock()
@@ -231,10 +231,10 @@ func (r *runner[T, E]) publishUp(s *slot[T]) bool {
 	return false
 }
 
-func (r *runner[T, E]) down(i int) {
+func (r *superviseRunner[T, E]) down(i int) {
 	p := r.p
 	s := r.slots[i]
-	r.slots[i] = slot[T]{}
+	r.slots[i] = superviseSlot[T]{}
 	r.release(s.handle)
 	p.mu.Lock()
 	current := s.number == p.state.Generation
@@ -248,7 +248,7 @@ func (r *runner[T, E]) down(i int) {
 	p.state.Blocked = false
 	p.mu.Unlock()
 	cause := s.handle.Err()
-	r.emit(Event[T]{Kind: Down, Attempt: s.number, Err: cause}, nil)
+	r.emit(superviseEvent[T]{Kind: superviseDown, Attempt: s.number, Err: cause}, nil)
 	if !current || p.group.Context().Err() != nil {
 		return
 	}
@@ -263,7 +263,7 @@ func (r *runner[T, E]) down(i int) {
 	r.retry(s.number, cause, chargedFailures)
 }
 
-func (r *runner[T, E]) failed(number uint64, err error) {
+func (r *superviseRunner[T, E]) failed(number uint64, err error) {
 	p := r.p
 	p.mu.Lock()
 	p.state.Failures++
@@ -272,13 +272,13 @@ func (r *runner[T, E]) failed(number uint64, err error) {
 	r.retry(number, err, n)
 }
 
-func (r *runner[T, E]) retry(number uint64, err error, n int) {
+func (r *superviseRunner[T, E]) retry(number uint64, err error, n int) {
 	p := r.p
 	if p.cfg.Fatal != nil && p.cfg.Fatal(err) {
 		p.stop(err)
 		return
 	}
-	next := schedule(err, n, p.cfg.random)
+	next := superviseSchedule(err, n, p.cfg.random)
 	if next.kind == 0 {
 		if err == nil {
 			err = hp.ErrClosed
@@ -291,14 +291,14 @@ func (r *runner[T, E]) retry(number uint64, err error, n int) {
 	}
 	r.stopTimer()
 	at := p.cfg.Clock.Now()
-	event := Event[T]{Kind: next.kind, Attempt: number, At: at, Err: err}
+	event := superviseEvent[T]{Kind: next.kind, Attempt: number, At: at, Err: err}
 	r.mode = next.mode
 	if r.mode == "" {
 		r.mode = protocol.ModeInteractive
 	}
 	delay := next.delay
 	switch {
-	case next.kind == Retrying:
+	case next.kind == superviseRetrying:
 		event.Delay, event.Mode = delay, r.mode
 	case !p.cfg.WaitForNetwork && delay > 0:
 		event.Until = at.Add(delay)
@@ -317,7 +317,7 @@ func (r *runner[T, E]) retry(number uint64, err error, n int) {
 	r.emit(event, p.netChange)
 }
 
-func (r *runner[T, E]) emit(event Event[T], obsolete <-chan struct{}) {
+func (r *superviseRunner[T, E]) emit(event superviseEvent[T], obsolete <-chan struct{}) {
 	p := r.p
 	if p.group.Context().Err() != nil || isClosed(obsolete) {
 		return
@@ -333,7 +333,7 @@ func (r *runner[T, E]) emit(event Event[T], obsolete <-chan struct{}) {
 	}
 }
 
-func (r *runner[T, E]) stopTimer() {
+func (r *superviseRunner[T, E]) stopTimer() {
 	if r.timer != nil {
 		r.timer.Stop()
 		r.timer = nil
@@ -342,7 +342,7 @@ func (r *runner[T, E]) stopTimer() {
 	r.parked = false
 }
 
-func (r *runner[T, E]) release(handle T) {
+func (r *superviseRunner[T, E]) release(handle T) {
 	var zero T
 	if handle == zero {
 		return
@@ -356,7 +356,7 @@ func (r *runner[T, E]) release(handle T) {
 	}
 }
 
-func (r *runner[T, E]) finish() {
+func (r *superviseRunner[T, E]) finish() {
 	p := r.p
 	if err := life.Safe("path.timer.stop", r.stopTimer); err != nil {
 		p.cleanup = errors.Join(p.cleanup, err)
