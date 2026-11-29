@@ -728,6 +728,8 @@ func TestOpenProbeAndAbort(t *testing.T) {
 	if err == nil {
 		t.Fatal("Join after Abort succeeded")
 	}
+	// Join reports the ended pair's result together with its error.
+	//goland:noinspection GoDfaErrorMayBeNotNil
 	if result.SessionID != start.SessionID || reasonOf(err) != abort.Reason {
 		t.Fatalf("Join after Abort: %+v, %v", result, err)
 	}

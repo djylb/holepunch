@@ -8,8 +8,8 @@ import (
 	"time"
 
 	hp "github.com/djylb/holepunch"
+	"github.com/djylb/holepunch/internal/supervise"
 	"github.com/djylb/holepunch/protocol"
-	"github.com/djylb/holepunch/quicpath/internal/supervise"
 )
 
 // EventKind identifies an update on a maintained path.
