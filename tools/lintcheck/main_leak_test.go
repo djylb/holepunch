@@ -22,7 +22,7 @@ func TestPackageLeakChecks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, dir := range []string{root, filepath.Join(root, "standalone"), filepath.Join(root, "quicpath")} {
+	for _, dir := range []string{root, filepath.Join(root, "standalone")} {
 		m, err := loadModule(dir)
 		if err != nil {
 			t.Fatal(err)

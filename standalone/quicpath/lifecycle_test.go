@@ -13,7 +13,7 @@ import (
 	"github.com/djylb/holepunch"
 	"github.com/djylb/holepunch/internal/udpwire"
 	"github.com/djylb/holepunch/protocol"
-	"github.com/djylb/holepunch/quicpath"
+	"github.com/djylb/holepunch/standalone/quicpath"
 )
 
 // Verify both ends derived fresh packet keys from the actual successive starts.

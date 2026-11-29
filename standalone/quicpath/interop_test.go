@@ -20,8 +20,8 @@ import (
 	"github.com/djylb/holepunch/internal/msgframe"
 	"github.com/djylb/holepunch/natprobe"
 	"github.com/djylb/holepunch/protocol"
-	"github.com/djylb/holepunch/quicpath"
-	fixture "github.com/djylb/holepunch/quicpath/e2e/interopfixture"
+	fixture "github.com/djylb/holepunch/standalone/e2e/interopfixture"
+	"github.com/djylb/holepunch/standalone/quicpath"
 )
 
 func TestReleaseInterop(t *testing.T) {
@@ -44,7 +44,7 @@ func TestReleaseInterop(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := os.CopyFS(filepath.Join(src, "fixture"), os.DirFS(filepath.Join("e2e", "interopfixture"))); err != nil {
+	if err := os.CopyFS(filepath.Join(src, "fixture"), os.DirFS(filepath.Join("..", "e2e", "interopfixture"))); err != nil {
 		t.Fatal(err)
 	}
 	build := exec.CommandContext(buildCtx, "go", "build", "-mod=readonly", "-o", client, ".")

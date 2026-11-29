@@ -15,13 +15,13 @@ import (
 	"github.com/djylb/holepunch/holepunchtest"
 	"github.com/djylb/holepunch/nattest"
 	"github.com/djylb/holepunch/protocol"
-	"github.com/djylb/holepunch/quicpath"
 	"github.com/djylb/holepunch/standalone/broker"
 	"github.com/djylb/holepunch/standalone/client"
 	"github.com/djylb/holepunch/standalone/internal/testkit"
 	"github.com/djylb/holepunch/standalone/internal/testworld"
 	"github.com/djylb/holepunch/standalone/proto"
 	"github.com/djylb/holepunch/standalone/quicforward"
+	"github.com/djylb/holepunch/standalone/quicpath"
 	"github.com/djylb/holepunch/standalone/server"
 )
 

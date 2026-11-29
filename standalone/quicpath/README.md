@@ -4,7 +4,7 @@
 paths. Install it alongside the root module when your application needs QUIC.
 
 ```sh
-go get github.com/djylb/holepunch/quicpath
+go get github.com/djylb/holepunch/standalone/quicpath
 ```
 
 ## One dedicated signal

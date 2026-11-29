@@ -11,10 +11,10 @@ import (
 	"github.com/djylb/holepunch"
 	"github.com/djylb/holepunch/hostaddr"
 	"github.com/djylb/holepunch/protocol"
-	"github.com/djylb/holepunch/quicpath"
 	"github.com/djylb/holepunch/standalone/client"
 	"github.com/djylb/holepunch/standalone/internal/life"
 	"github.com/djylb/holepunch/standalone/proto"
+	"github.com/djylb/holepunch/standalone/quicpath"
 )
 
 // ConnectConfig configures the dialer side.

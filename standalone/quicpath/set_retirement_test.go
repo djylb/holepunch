@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/djylb/holepunch"
-	"github.com/djylb/holepunch/quicpath"
+	"github.com/djylb/holepunch/standalone/quicpath"
 )
 
 // A pin refusal on a subsequent connection closes the entire set, including

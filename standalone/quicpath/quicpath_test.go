@@ -18,7 +18,7 @@ import (
 	"github.com/djylb/holepunch"
 	"github.com/djylb/holepunch/holepunchtest"
 	"github.com/djylb/holepunch/protocol"
-	"github.com/djylb/holepunch/quicpath"
+	"github.com/djylb/holepunch/standalone/quicpath"
 )
 
 func TestConnectAcrossNAT(t *testing.T) {

@@ -16,8 +16,8 @@ import (
 	"context"
 	"log/slog"
 
-	"github.com/djylb/holepunch/quicpath"
 	"github.com/djylb/holepunch/standalone/internal/life"
+	"github.com/djylb/holepunch/standalone/quicpath"
 )
 
 // ALPN identifies the forward stream request and receipt protocol.

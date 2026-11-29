@@ -24,7 +24,7 @@ func main() {
 }
 
 func check(tags string) error {
-	cmd := exec.Command("go", "run", analyzer, "-json", "-tags="+tags, "./...", "./standalone/...", "./quicpath/...")
+	cmd := exec.Command("go", "run", analyzer, "-json", "-tags="+tags, "./...", "./standalone/...")
 	cmd.Stderr = os.Stderr
 	out, err := cmd.Output()
 	if err != nil {

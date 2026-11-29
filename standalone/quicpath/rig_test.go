@@ -23,7 +23,7 @@ import (
 	"github.com/djylb/holepunch/natprobe"
 	"github.com/djylb/holepunch/nattest"
 	"github.com/djylb/holepunch/protocol"
-	"github.com/djylb/holepunch/quicpath"
+	"github.com/djylb/holepunch/standalone/quicpath"
 )
 
 func TestMain(m *testing.M) { goroutines.VerifyTestMain(m) }

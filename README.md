@@ -68,7 +68,7 @@ go get github.com/djylb/holepunch
 | `github.com/djylb/holepunch/hostaddr`       | the host's addresses classified as loopback, LAN, public or overlay   |
 | `github.com/djylb/holepunch/nattest`        | in-process NAT and network simulator for tests                        |
 | `github.com/djylb/holepunch/holepunchtest`  | bounded in-memory signaling and an explicit test authorization policy |
-| `github.com/djylb/holepunch/quicpath`       | separate module: QUIC over the punched paths, with pinned peers       |
+| `github.com/djylb/holepunch/standalone/quicpath`       | part of the standalone module: QUIC over the punched paths, with pinned peers       |
 | `github.com/djylb/holepunch/standalone/...` | separate module: a complete server and clients built on the library   |
 
 `stun`, `udpsock` and `hostaddr` have no external dependencies and are
@@ -211,7 +211,7 @@ while the replacement connects. When two generations are still in use,
 can call `Wait(ctx)` to borrow the current direct connection. End the
 authorization scope with `Revoke(cause)` or release the path with `Close()`.
 
-The [QUIC module guide](quicpath/README.md) includes the event loop and
+The [QUIC module guide](standalone/quicpath/README.md) includes the event loop and
 explicit multi-path operations.
 
 ### Deliver native UDP

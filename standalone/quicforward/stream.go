@@ -12,9 +12,9 @@ import (
 
 	"github.com/quic-go/quic-go"
 
-	"github.com/djylb/holepunch/quicpath"
 	"github.com/djylb/holepunch/standalone/internal/life"
 	"github.com/djylb/holepunch/standalone/proto"
+	"github.com/djylb/holepunch/standalone/quicpath"
 )
 
 const (

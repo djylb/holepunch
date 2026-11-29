@@ -5,12 +5,12 @@ import (
 	"flag"
 	"os"
 
-	"github.com/djylb/holepunch/quicpath"
 	"github.com/djylb/holepunch/standalone"
 	"github.com/djylb/holepunch/standalone/client"
 	"github.com/djylb/holepunch/standalone/cmd/internal/cli"
 	"github.com/djylb/holepunch/standalone/cmd/internal/clientcfg"
 	"github.com/djylb/holepunch/standalone/quicforward"
+	"github.com/djylb/holepunch/standalone/quicpath"
 )
 
 const usage = `usage:
