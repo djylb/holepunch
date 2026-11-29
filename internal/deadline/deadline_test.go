@@ -28,3 +28,34 @@ func TestStopDuringArm(t *testing.T) {
 		t.Fatal("a stopped deadline retained a timer or signaled expiry")
 	}
 }
+
+type advancingClock struct {
+	*timeshim.Fake
+	step time.Duration
+}
+
+func (c *advancingClock) Now() time.Time {
+	now := c.Fake.Now()
+	if c.step > 0 {
+		step := c.step
+		c.step = 0
+		c.Advance(step)
+	}
+	return now
+}
+
+func TestSignalKeepsAbsoluteDeadlineWhenClockMoves(t *testing.T) {
+	c := &advancingClock{Fake: timeshim.NewFake(time.Time{}), step: 300 * time.Millisecond}
+	d := New()
+	defer d.Stop()
+	at := c.Fake.Now().Add(time.Second)
+	d.Set(c, at)
+	c.AdvanceTo(at.Add(-time.Nanosecond))
+	if d.Expired() {
+		t.Fatal("expired before the deadline")
+	}
+	c.AdvanceTo(at)
+	if !d.Expired() {
+		t.Fatal("missed the deadline")
+	}
+}

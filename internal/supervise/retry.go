@@ -10,6 +10,7 @@ import (
 
 	hp "github.com/djylb/holepunch"
 	"github.com/djylb/holepunch/protocol"
+	"github.com/djylb/lifecycle/backoff"
 )
 
 type step struct {
@@ -18,7 +19,7 @@ type step struct {
 	mode  protocol.SessionMode
 }
 
-func schedule(err error, failures int, jitter func(time.Duration) time.Duration) step {
+func schedule(err error, failures int, source backoff.Source) step {
 	if err == nil || errors.Is(err, hp.ErrClosed) || errors.Is(err, hp.ErrDenied) || errors.Is(err, context.Canceled) {
 		return step{}
 	}
@@ -46,15 +47,17 @@ func schedule(err error, failures int, jitter func(time.Duration) time.Duration)
 	case reason.Class() == protocol.ClassFatal && reason != protocol.ReasonLocalPortBindFailed && reason != protocol.ReasonInternal:
 		return step{kind: Parked}
 	}
-	for n := 1; n < failures && base < ceiling; n++ {
-		base = min(2*base, ceiling)
+	if source == nil {
+		source = retrySource{}
 	}
-	if jitter == nil {
-		jitter = rand.N[time.Duration]
-	}
-	next.delay = base/2 + jitter(base/2+1)
+	delay := backoff.Config{Initial: base, Max: ceiling, Factor: 2, Jitter: 0.5, Below: true}
+	next.delay = delay.Delay(failures, source)
 	if floor := min(h.RetryAfter, ceiling); floor > 0 {
-		next.delay = max(next.delay, floor+jitter(floor/4+1))
+		next.delay = max(next.delay, floor+time.Duration(source.Int64N(int64(floor/4)+1)))
 	}
 	return next
 }
+
+type retrySource struct{}
+
+func (retrySource) Int64N(n int64) int64 { return rand.Int64N(n) }

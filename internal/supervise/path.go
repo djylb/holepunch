@@ -10,6 +10,7 @@ import (
 	"github.com/djylb/holepunch/internal/errs"
 	"github.com/djylb/holepunch/internal/life"
 	"github.com/djylb/holepunch/protocol"
+	"github.com/djylb/lifecycle/backoff"
 	"github.com/djylb/timeshim"
 )
 
@@ -71,16 +72,16 @@ type State[T Handle] struct {
 
 type Config[T Handle, E any] struct {
 	Clock           timeshim.Clock
-	Attempt         hp.AttemptInfo
+	GenerationsBusy error
+	random          backoff.Source
 	Deliver         func(context.Context, hp.AttemptInfo) (T, error)
 	Ending          func(T) <-chan struct{}
 	Track           func(T, func(), func(bool))
 	Fatal           func(error) bool
 	Event           func(Event[T]) E
 	Finish          func(error)
-	GenerationsBusy error
+	Attempt         hp.AttemptInfo
 	WaitForNetwork  bool
-	jitter          func(time.Duration) time.Duration
 }
 
 type view[T Handle] struct {

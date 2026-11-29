@@ -733,3 +733,17 @@ func TestClientKey(t *testing.T) {
 		t.Fatalf("%q", got)
 	}
 }
+
+func TestAcceptRetryDefaults(t *testing.T) {
+	retry := acceptRetries()
+	for range 2 {
+		var previous time.Duration
+		for attempt := range 12 {
+			previous = min(max(2*previous, 5*time.Millisecond), time.Second)
+			if got := retry.Next(); got != previous {
+				t.Fatalf("attempt %d: wait = %v, want %v", attempt, got, previous)
+			}
+		}
+		retry.Reset()
+	}
+}

@@ -174,11 +174,8 @@ type BudgetConfig struct {
 }
 
 // Limits are the coordinator's admission and anti-abuse limits. A zero field
-// takes the default; a negative count or rate removes the limit, except for
-// the bounds of the coordinator's memory — MaxSessions, MaxKeys,
-// ObserverQueue and FramesPerLink — and WriteTimeout and AbortTimeout, which
-// keep a client that does not read from holding the coordinator: these
-// cannot be lifted, and a negative value is an error.
+// takes a safe default; a negative count or rate removes the limit.
+// Burst sizes and deadlines must be non-negative.
 type Limits struct {
 	// DestinationPacketsPerMinute bounds initiated packet grants to one IP
 	// across sessions, with a full minute of burst. Each possible destination
@@ -204,8 +201,8 @@ type Limits struct {
 	// MaxKeys bounds the per-key quota table (default 65536). Each entry
 	// retains a peer identity bounded by MaxPeerIDBytes. A new key
 	// in a full table evicts the entry idle the longest; with every entry in
-	// use a new pair receives server_busy. 0 takes the default; it cannot be
-	// removed, so a negative value is an error.
+	// use a new pair receives server_busy. A negative value removes the
+	// cap on the quota table and the number of destination IP buckets.
 	MaxKeys int
 
 	// WriteTimeout is the deadline of one control frame: 3 s. A negative
@@ -277,10 +274,6 @@ func (l Limits) validate() error {
 		name string
 		v    int64
 	}{
-		{"MaxSessions", int64(l.MaxSessions)},
-		{"MaxKeys", int64(l.MaxKeys)},
-		{"ObserverQueue", int64(l.ObserverQueue)},
-		{"FramesPerLink", int64(l.FramesPerLink)},
 		{"WriteTimeout", int64(l.WriteTimeout)},
 		{"AbortTimeout", int64(l.AbortTimeout)},
 		{"NewSessions.Burst", int64(l.NewSessions.Burst)},
@@ -330,20 +323,10 @@ func (l Limits) withDefaults() Limits {
 	l.AssistPerRound = defaultCount(l.AssistPerRound, defAssistPerRound)
 	l.AssistRelay = defaultRate(l.AssistRelay, 30, 60)
 	l.TargetsPerRound = defaultCount(l.TargetsPerRound, defTargetsPerRound)
-	// The session index, the key table, the event queue and the per-link
-	// frame limit bound the coordinator's memory: they cannot be removed.
-	if l.MaxSessions == 0 {
-		l.MaxSessions = defMaxSessions
-	}
-	if l.ObserverQueue == 0 {
-		l.ObserverQueue = defObserverQueue
-	}
-	if l.MaxKeys == 0 {
-		l.MaxKeys = defMaxKeys
-	}
-	if l.FramesPerLink == 0 {
-		l.FramesPerLink = defFramesPerLink
-	}
+	l.MaxSessions = defaultCount(l.MaxSessions, defMaxSessions)
+	l.ObserverQueue = defaultCount(l.ObserverQueue, defObserverQueue)
+	l.MaxKeys = defaultCount(l.MaxKeys, defMaxKeys)
+	l.FramesPerLink = defaultCount(l.FramesPerLink, defFramesPerLink)
 	if l.WriteTimeout == 0 {
 		l.WriteTimeout = defWriteTimeout
 	}

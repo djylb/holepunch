@@ -4,6 +4,7 @@ import (
 	"context"
 	"maps"
 	"net/netip"
+	"sync"
 	"time"
 
 	"github.com/djylb/holepunch/plan"
@@ -140,7 +141,12 @@ type panicInfo struct {
 
 // dispatcher delivers events to engineConfig.Observer from one goroutine.
 type dispatcher struct {
-	q       chan event
+	wake    chan struct{}
+	queue   []event
+	mu      sync.Mutex
+	head    int
+	size    int
+	limit   int
 	fn      func(event)
 	dropped func()
 	panics  func()
@@ -157,30 +163,63 @@ func (d *dispatcher) emit(ev event) {
 		snapshot := ev.Result.clone()
 		ev.Result = &snapshot
 	}
-	select {
-	case d.q <- ev:
-	default:
+	d.mu.Lock()
+	if d.limit > 0 && d.size >= d.limit {
+		d.mu.Unlock()
 		d.dropped()
+		return
+	}
+	if d.size == len(d.queue) {
+		capacity := max(1, 2*d.size)
+		if d.limit > 0 {
+			capacity = min(capacity, d.limit)
+		}
+		next := make([]event, capacity)
+		n := copy(next, d.queue[d.head:])
+		copy(next[n:], d.queue[:d.head])
+		d.queue, d.head = next, 0
+	}
+	d.queue[(d.head+d.size)%len(d.queue)] = ev
+	d.size++
+	d.mu.Unlock()
+	select {
+	case d.wake <- struct{}{}:
+	default:
 	}
 }
 
 // run delivers events until ctx ends, then delivers what is already queued.
 func (d *dispatcher) run(ctx context.Context) {
 	for {
-		select {
-		case ev := <-d.q:
+		if ev, ok := d.pop(); ok {
 			d.deliver(ev)
+			continue
+		}
+		select {
+		case <-d.wake:
 		case <-ctx.Done():
 			for {
-				select {
-				case ev := <-d.q:
-					d.deliver(ev)
-				default:
+				ev, ok := d.pop()
+				if !ok {
 					return
 				}
+				d.deliver(ev)
 			}
 		}
 	}
+}
+
+func (d *dispatcher) pop() (event, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.size == 0 {
+		return event{}, false
+	}
+	ev := d.queue[d.head]
+	d.queue[d.head] = event{}
+	d.head = (d.head + 1) % len(d.queue)
+	d.size--
+	return ev, true
 }
 
 func (d *dispatcher) deliver(ev event) {

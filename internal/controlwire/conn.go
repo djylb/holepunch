@@ -31,7 +31,7 @@ type ConnOptions struct {
 	// WriteTimeout is the deadline for writing one frame (0: DefaultWriteTimeout;
 	// coord uses 3 s). A frame that misses it fails the write side.
 	WriteTimeout time.Duration
-	// MaxFrames bounds the frames received on the link (0: DefaultMaxFrames).
+	// MaxFrames bounds received frames. Zero uses DefaultMaxFrames, negative is unlimited.
 	MaxFrames int
 	// InboxSize bounds the frames waiting for ReadFrame (0: DefaultInboxSize).
 	// When the inbox is full the reading goroutine waits, which applies
@@ -105,7 +105,7 @@ func NewConn(sig Signal, opts ConnOptions) (*Conn, error) {
 	if c.wtimeout <= 0 {
 		c.wtimeout = DefaultWriteTimeout
 	}
-	if c.maxFrames <= 0 {
+	if c.maxFrames == 0 {
 		c.maxFrames = DefaultMaxFrames
 	}
 	inbox := opts.InboxSize

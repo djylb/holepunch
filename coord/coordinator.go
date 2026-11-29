@@ -102,7 +102,8 @@ func newCoordinator(cfg engineConfig) (*coordinator, error) {
 	c.sessCtx, c.cancelSessions = context.WithCancelCause(context.Background())
 	if cfg.Observer != nil {
 		c.disp = &dispatcher{
-			q:       make(chan event, set.limits.ObserverQueue),
+			wake:    make(chan struct{}, 1),
+			limit:   set.limits.ObserverQueue,
 			fn:      cfg.Observer,
 			dropped: func() { c.ctr.eventsDropped.Add(1) },
 			panics:  func() { c.ctr.panics.Add(1) },

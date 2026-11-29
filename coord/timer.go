@@ -9,6 +9,7 @@ import (
 	"github.com/djylb/holepunch/internal/msgframe"
 	"github.com/djylb/holepunch/internal/trunc"
 	"github.com/djylb/holepunch/protocol"
+	"github.com/djylb/timeshim"
 )
 
 // sendMarkedLocked queues m on link r with an RTT mark. An encoding failure
@@ -106,12 +107,12 @@ func (s *session) flushTimer() {
 			}
 			continue
 		}
-		d := max(s.at(at).Sub(s.c.set.clock.Now()), 0)
+		deadline := s.at(at)
 		if t != nil {
-			t.Reset(d)
+			timeshim.ResetAt(s.c.set.clock, t, deadline)
 			continue
 		}
-		t = s.c.set.clock.AfterFunc(d, s.onTimer)
+		t = timeshim.AfterFuncAt(s.c.set.clock, deadline, s.onTimer)
 		s.mu.Lock()
 		s.timer = t
 		s.mu.Unlock()

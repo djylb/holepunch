@@ -278,7 +278,7 @@ func (r *runner[T, E]) retry(number uint64, err error, n int) {
 		p.stop(err)
 		return
 	}
-	next := schedule(err, n, p.cfg.jitter)
+	next := schedule(err, n, p.cfg.random)
 	if next.kind == 0 {
 		if err == nil {
 			err = hp.ErrClosed

@@ -125,7 +125,7 @@ func (c *Conn) writeFrame(ctx context.Context, f Frame) error {
 		return life.Cause(ctx)
 	}
 	deadline := c.clock.Now().Add(c.wtimeout)
-	t := timeshim.NewTimer(c.clock, timeshim.Until(c.clock, deadline)+stallSlack)
+	t := timeshim.NewTimerAt(c.clock, deadline.Add(stallSlack))
 	defer t.Stop()
 	of := &outFrame{typ: f.Type, payload: f.Payload, deadline: deadline, done: make(chan error, 1)}
 	if err := c.enqueue(of, false, nil); err != nil {
@@ -441,7 +441,7 @@ func (c *Conn) writeOut(f *outFrame) bool {
 
 	ctx, cancel := context.WithCancelCause(c.g.Context())
 	defer cancel(nil)
-	timer := c.clock.AfterFunc(deadline.Sub(now), func() { cancel(writeTimeout(f.typ)) })
+	timer := timeshim.AfterFuncAt(c.clock, deadline, func() { cancel(writeTimeout(f.typ)) })
 	defer timer.Stop()
 	var werr error
 	pe := life.Safe("ctl-write:write", func() {

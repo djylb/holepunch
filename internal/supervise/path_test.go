@@ -112,7 +112,7 @@ func fixtureContext(t *testing.T, parent context.Context, park bool) *fixture {
 		},
 		Event: func(ev Event[*fixtureHandle]) Event[*fixtureHandle] { return ev },
 		Track: (*fixtureHandle).track, Ending: func(h *fixtureHandle) <-chan struct{} { return h.ending },
-		jitter: func(time.Duration) time.Duration { return 0 },
+		random: extremeSample(false),
 	}
 	f.path = New(parent, cfg)
 	t.Cleanup(func() {

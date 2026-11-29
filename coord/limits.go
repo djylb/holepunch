@@ -88,15 +88,14 @@ const (
 // few times per session and round, far below the rate at which it would
 // contend, and one consistent view of the key table is what bounds it.
 //
-// The key table holds at most Limits.MaxKeys entries of a fixed size (the
-// key length is bounded on admission), so its memory is bounded whatever the callers'
-// keys. An entry no session holds is idle; the housekeeping drops it after 2
+// With a positive Limits.MaxKeys, the key table holds at most that many
+// entries. The key length is bounded on admission. An entry no session holds is idle; the housekeeping drops it after 2
 // minutes once its buckets are full, so that "create and close at once"
 // cannot reset the new-session rate. A new key in a full table evicts the
 // entry idle the longest; when every entry is held, session creation is refused
 // with server_busy (dimension "keys").
 type limiter struct {
-	dest               map[uint64]*bucket
+	dest               map[destinationKey]*bucket
 	seed               maphash.Seed
 	destinationLimited atomic.Int64
 	lim                Limits
@@ -177,7 +176,7 @@ type quota struct {
 const keyIdleKeep = 2 * time.Minute
 
 func newLimiter(lim Limits, now time.Time) *limiter {
-	return &limiter{dest: make(map[uint64]*bucket), seed: maphash.MakeSeed(), lim: lim, newRate: newBucket(lim.NewSessions, now), idleKeep: keyIdleKeep,
+	return &limiter{dest: make(map[destinationKey]*bucket), seed: maphash.MakeSeed(), lim: lim, newRate: newBucket(lim.NewSessions, now), idleKeep: keyIdleKeep,
 		keys: make(map[limitKey]*keyEntry)}
 }
 
@@ -251,7 +250,7 @@ func (l *limiter) reserveSession(now time.Time, keys [2]string, permit *quota) (
 		held = append(held, e)
 	}
 	switch {
-	case l.active >= l.lim.MaxSessions:
+	case l.lim.MaxSessions >= 0 && l.active >= l.lim.MaxSessions:
 		return refuse("sessions", time.Second)
 	case !prepaid && l.lim.MaxPending >= 0 && l.pending >= l.lim.MaxPending:
 		return refuse("pending", time.Second)
@@ -278,7 +277,7 @@ func (l *limiter) entryLocked(k limitKey, now time.Time) *keyEntry {
 	if e := l.keys[k]; e != nil {
 		return e
 	}
-	if len(l.keys) >= l.lim.MaxKeys {
+	if l.lim.MaxKeys >= 0 && len(l.keys) >= l.lim.MaxKeys {
 		old := l.idle.head
 		if old == nil {
 			l.full++
@@ -432,6 +431,13 @@ func (l *limiter) noteOutcome(key string, timeout bool) int {
 func (l *limiter) sweep(now time.Time) int {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.lim.MaxKeys < 0 {
+		for key, b := range l.dest {
+			if now.Sub(b.last) >= time.Minute {
+				delete(l.dest, key)
+			}
+		}
+	}
 	n := 0
 	for e := l.idle.head; e != nil && now.Sub(e.idle) >= l.idleKeep; {
 		next := e.next
@@ -451,6 +457,11 @@ func (l *limiter) keyStats() (entries, active, evicted, full int64) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return int64(len(l.keys)), int64(len(l.keys) - l.idle.n), l.evicted, l.full
+}
+
+type destinationKey struct {
+	ip   netip.Addr
+	slot uint64
 }
 
 // grantDestinations reserves n packets for each distinct destination IP in
@@ -473,9 +484,13 @@ func (l *limiter) withDestinationGrant(now time.Time, ips map[netip.Addr]struct{
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	slots := make(map[uint64]struct{}, len(ips))
+	slots := make(map[destinationKey]struct{}, len(ips))
 	for ip := range ips {
-		slot := maphash.Comparable(l.seed, ip.Unmap()) % uint64(l.lim.MaxKeys)
+		ip = ip.Unmap().WithZone("")
+		slot := destinationKey{ip: ip}
+		if l.lim.MaxKeys > 0 {
+			slot = destinationKey{slot: maphash.Comparable(l.seed, ip) % uint64(l.lim.MaxKeys)}
+		}
 		b := l.dest[slot]
 		if b == nil {
 			next := allowance(l.lim.DestinationPacketsPerMinute, time.Minute, now)

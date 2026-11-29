@@ -100,7 +100,7 @@ func (rt *runtime) punchLoop() (*candidate.Action, error) {
 				next = earliest(next, cur.fireAt)
 			}
 		}
-		timer.Reset(max(next.Sub(rt.clk.Now()), 0))
+		timer.ResetAt(next)
 		select {
 		case <-ctx.Done():
 			return nil, context.Cause(ctx)
@@ -501,7 +501,10 @@ func (rt *runtime) reportConfirmed(cur *roundRun) {
 
 // sleepUntil waits for t on the session clock, or for ctx.
 func (rt *runtime) sleepUntil(ctx context.Context, t time.Time) error {
-	return rt.sleep(ctx, t.Sub(rt.clk.Now()))
+	if !t.After(rt.clk.Now()) {
+		return ctx.Err()
+	}
+	return waitSleep(ctx, timeshim.NewTimerAt(rt.clk, t))
 }
 
 // sleep waits for d on the session clock, or for ctx.
@@ -512,7 +515,10 @@ func sleepOn(ctx context.Context, clk timeshim.Clock, d time.Duration) error {
 	if d <= 0 {
 		return ctx.Err()
 	}
-	t := timeshim.NewTimer(clk, d)
+	return waitSleep(ctx, timeshim.NewTimer(clk, d))
+}
+
+func waitSleep(ctx context.Context, t *timeshim.ChanTimer) error {
 	defer t.Stop()
 	select {
 	case <-ctx.Done():

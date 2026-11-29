@@ -1,6 +1,7 @@
 package controlwire
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/hex"
@@ -368,3 +369,14 @@ type rawMessage struct{ msg []byte }
 func (r *rawMessage) Recv(context.Context) ([]byte, error) { return r.msg, nil }
 func (*rawMessage) Send(context.Context, []byte) error     { return nil }
 func (*rawMessage) Close() error                           { return nil }
+
+func TestUnlimitedFrames(t *testing.T) {
+	n := DefaultMaxFrames + 1
+	data := bytes.Repeat(frameBytes(wiretype.PunchGo, "{}"), n)
+	c := mustConn(t, newMemConn(data, 0), ConnOptions{MaxFrames: -1})
+	for range n {
+		if _, err := c.ReadFrame(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

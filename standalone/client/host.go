@@ -12,6 +12,7 @@ import (
 	"github.com/djylb/holepunch"
 	"github.com/djylb/holepunch/standalone/internal/life"
 	"github.com/djylb/holepunch/standalone/proto"
+	"github.com/djylb/lifecycle/backoff"
 )
 
 // Backoff of Serve's re-registration: from retryFirst doubling to retryMax,
@@ -21,6 +22,10 @@ const (
 	retryMax   = 30 * time.Second
 	retryReset = time.Minute
 )
+
+func registrationRetries() *backoff.Backoff {
+	return backoff.New(backoff.Config{Initial: retryFirst, Max: retryMax, Factor: 2}, nil)
+}
 
 // Registration registers this client as a host.
 type Registration struct {
@@ -78,7 +83,7 @@ func (c *Client) Serve(ctx context.Context, reg Registration, h Handler) (retErr
 	}()
 	sctx := g.Context()
 	var credential string
-	backoff := retryFirst
+	retry := registrationRetries()
 	for {
 		start := time.Now()
 		l, regd, err := c.register(sctx, reg, credential)
@@ -86,7 +91,7 @@ func (c *Client) Serve(ctx context.Context, reg Registration, h Handler) (retErr
 			credential = regd.Credential
 			err = c.runLink(g, l, regd, reg, h)
 			if time.Since(start) >= retryReset {
-				backoff = retryFirst
+				retry.Reset()
 			}
 		}
 		if sctx.Err() != nil {
@@ -95,11 +100,11 @@ func (c *Client) Serve(ctx context.Context, reg Registration, h Handler) (retErr
 		if permanent(err) {
 			return err
 		}
-		c.logEvent(slog.LevelInfo, "registration link lost", "host", reg.HostID, "err", err, "retry_in", backoff)
-		if !pause(sctx, backoff) {
+		delay := retry.Next()
+		c.logEvent(slog.LevelInfo, "registration link lost", "host", reg.HostID, "err", err, "retry_in", delay)
+		if !pause(sctx, delay) {
 			return nil
 		}
-		backoff = min(2*backoff, retryMax)
 	}
 }
 

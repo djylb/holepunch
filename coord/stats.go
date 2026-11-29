@@ -35,7 +35,7 @@ type engineStats struct {
 	Panics                        int64
 	RateLimited                   int64 // refused session creation calls
 	ActiveByKey                   int64 // key entries in use (leak check: 0 when idle)
-	KeyEntries                    int64 // key table entries, idle ones included (≤ Limits.MaxKeys)
+	KeyEntries                    int64 // key table entries, idle ones included
 	KeysEvicted                   int64 // idle key entries evicted for a new key in a full table
 	KeyTableFull                  int64 // session creation calls refused because every key entry was in use
 }

@@ -250,19 +250,44 @@ func TestFinalFrameAfterWriteError(t *testing.T) {
 	}
 }
 
+type writeStepClock struct {
+	*timeshim.Fake
+	step atomic.Int64
+}
+
+func (c *writeStepClock) Now() time.Time {
+	now := c.Fake.Now()
+	if d := c.step.Swap(0); d > 0 {
+		c.Advance(time.Duration(d))
+	}
+	return now
+}
+
 func TestInjectedWriteTimeout(t *testing.T) {
 	a, b := net.Pipe()
 	defer func() { _ = b.Close() }()
 	start := time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
-	clk := timeshim.NewFake(start)
+	clk := &writeStepClock{Fake: timeshim.NewFake(start)}
 	rc := faultconn.Wrap(a)
 	entered := make(chan struct{})
 	rc.OnWrite(func([]byte) { close(entered) })
 	c := mustConn(t, rc, ConnOptions{Clock: clk, WriteTimeout: time.Second})
+	clk.step.Store(int64(300 * time.Millisecond))
 	must(t, c.Send(Frame{Type: wiretype.Pong, Payload: []byte("{}")}))
 	<-entered
-	clk.Advance(time.Second)
-	<-c.Done()
+	at := start.Add(time.Second)
+	clk.AdvanceTo(at.Add(-time.Nanosecond))
+	select {
+	case <-c.Done():
+		t.Fatal("write timed out early")
+	default:
+	}
+	clk.AdvanceTo(at)
+	select {
+	case <-c.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("write timer missed the deadline")
+	}
 	if !errors.Is(c.Err(), os.ErrDeadlineExceeded) {
 		t.Fatalf("write timeout: %v", c.Err())
 	}

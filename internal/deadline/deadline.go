@@ -37,10 +37,7 @@ func ChannelClosed(c <-chan struct{}) bool {
 // Set moves the deadline to t; the zero t removes it. After Stop it does
 // nothing, so that a call racing with Close leaves no timer behind.
 func (d *Signal) Set(clock timeshim.Clock, t time.Time) {
-	var delay time.Duration
-	if !t.IsZero() {
-		delay = t.Sub(clock.Now())
-	}
+	future := !t.IsZero() && t.After(clock.Now())
 	d.mu.Lock()
 	if d.stopped {
 		d.mu.Unlock()
@@ -50,7 +47,7 @@ func (d *Signal) Set(clock timeshim.Clock, t time.Time) {
 	rev := d.revision
 	old := d.timer
 	d.timer = nil
-	if !t.IsZero() && delay <= 0 {
+	if !t.IsZero() && !future {
 		if !ChannelClosed(d.cancel) {
 			close(d.cancel)
 		}
@@ -61,12 +58,12 @@ func (d *Signal) Set(clock timeshim.Clock, t time.Time) {
 	if old != nil {
 		old.Stop()
 	}
-	if delay <= 0 {
+	if !future {
 		return
 	}
 
 	// A concurrent Set or Stop invalidates both this timer and its callback.
-	timer := clock.AfterFunc(delay, func() {
+	timer := timeshim.AfterFuncAt(clock, t, func() {
 		d.mu.Lock()
 		defer d.mu.Unlock()
 		if rev == d.revision && !ChannelClosed(d.cancel) {

@@ -236,10 +236,8 @@ func TestTTLResolve(t *testing.T) {
 		l.FramesPerLink != defFramesPerLink || l.WriteTimeout != defWriteTimeout {
 		t.Fatalf("limits %+v", l)
 	}
-	for _, l := range []Limits{{ObserverQueue: -5}, {FramesPerLink: -1}, {WriteTimeout: -1}} {
-		if l.validate() == nil {
-			t.Errorf("%+v valid", l)
-		}
+	if l := (Limits{WriteTimeout: -1}); l.validate() == nil {
+		t.Errorf("%+v valid", l)
 	}
 }
 

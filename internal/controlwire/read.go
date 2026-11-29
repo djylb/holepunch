@@ -35,7 +35,7 @@ func (c *Conn) readFrames(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		if c.framesIn.Add(1) > uint64(c.maxFrames) {
+		if n := c.framesIn.Add(1); c.maxFrames > 0 && n > uint64(c.maxFrames) {
 			return fmt.Errorf("%w: more than %d frames", ErrFlood, c.maxFrames)
 		}
 		if !c.side.Receives(f.Type) {

@@ -151,7 +151,7 @@ func (n *nominator) run(ctx context.Context, cfg candidate.Config) {
 			n.perform(ctx, n.mgr.Tick(n.clk.Now()))
 		}
 		if at, ok := n.mgr.NextDeadline(); ok {
-			t.Reset(max(at.Sub(n.clk.Now()), 0))
+			t.ResetAt(at)
 		} else {
 			t.Stop()
 		}

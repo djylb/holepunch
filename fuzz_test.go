@@ -70,8 +70,8 @@ func FuzzIntercept(f *testing.F) {
 
 // The client runtime links neither the server side nor a port-mapping
 // implementation, and the module, tests included, links nothing but the
-// standard library, its own packages and timeshim — never the quicpath or
-// standalone modules.
+// standard library, its own packages, and the clock and retry primitives.
+// It never links the optional transport modules.
 func TestDependencies(t *testing.T) {
 	out, err := exec.CommandContext(t.Context(), "go", "list", "-deps", ".").Output()
 	if err != nil {
@@ -92,8 +92,8 @@ func TestDependencies(t *testing.T) {
 	for line := range strings.SplitSeq(strings.TrimSpace(string(out)), "\n") {
 		dep, _, _ := strings.Cut(line, " ") // a test variant: "pkg [pkg.test]"
 		ours := dep == mod || strings.HasPrefix(dep, mod+"/") || dep == mod+"_test" || dep == mod+".test"
-		if dep == "github.com/djylb/timeshim" {
-			continue // the only dependency allowed
+		if dep == "github.com/djylb/timeshim" || dep == "github.com/djylb/lifecycle/backoff" {
+			continue
 		}
 		if !ours || strings.HasPrefix(dep, mod+"/quicpath") || strings.HasPrefix(dep, mod+"/standalone") {
 			t.Errorf("the module links %s", dep)

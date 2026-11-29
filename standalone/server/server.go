@@ -18,6 +18,7 @@ import (
 	"github.com/djylb/holepunch/standalone/broker"
 	"github.com/djylb/holepunch/standalone/internal/life"
 	"github.com/djylb/holepunch/standalone/proto"
+	"github.com/djylb/lifecycle/backoff"
 )
 
 // Defaults of Config.
@@ -171,6 +172,10 @@ func New(cfg Config) (*Server, error) {
 	return s, nil
 }
 
+func acceptRetries() *backoff.Backoff {
+	return backoff.New(backoff.Config{Initial: 5 * time.Millisecond, Max: time.Second, Factor: 2}, nil)
+}
+
 // Serve accepts connections on l and serves each one (ServeConn) until the
 // server is closed, when it returns nil; l is closed when Serve returns.
 // Accept errors other than a closed listener are retried with a backoff
@@ -182,7 +187,7 @@ func (s *Server) Serve(l net.Listener) error {
 		return ErrClosed
 	}
 	defer s.untrackListener(ref)
-	var delay time.Duration
+	retry := acceptRetries()
 	for {
 		conn, err := l.Accept()
 		if err != nil {
@@ -198,14 +203,14 @@ func (s *Server) Serve(l net.Listener) error {
 			if closed {
 				return err
 			}
-			delay = min(max(2*delay, 5*time.Millisecond), time.Second)
+			delay := retry.Next()
 			s.log.Debug("accept failed", "err", err, "retry_in", delay)
 			if !s.pause(delay) {
 				return nil
 			}
 			continue
 		}
-		delay = 0
+		retry.Reset()
 		_ = s.ServeConn(conn)
 	}
 }

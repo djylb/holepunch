@@ -312,7 +312,7 @@ func dropTarget(items []sendItem, to netip.AddrPort) []sendItem {
 // waitUntil sleeps until t, an injected target or the end of the round.
 func (fr *familyRound) waitUntil(ctx context.Context, t time.Time) {
 	rt := fr.rt
-	tm := timeshim.NewTimer(rt.clk, max(t.Sub(rt.clk.Now()), 0))
+	tm := timeshim.NewTimerAt(rt.clk, t)
 	defer tm.Stop()
 	select {
 	case <-ctx.Done():

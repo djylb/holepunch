@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"strconv"
 	"testing"
 	"time"
 
@@ -232,8 +233,8 @@ func (l *limiter) hasKey(key string) bool {
 // TestKeyTableBound: the quota table never holds more than MaxKeys entries,
 // however many keys come and go; the default is 65536 and cannot be removed.
 func TestKeyTableBound(t *testing.T) {
-	if got := (Limits{}).withDefaults().MaxKeys; got != 65536 || (Limits{MaxKeys: -1}).validate() == nil {
-		t.Fatalf("MaxKeys default %d, or a negative MaxKeys valid", got)
+	if got := (Limits{}).withDefaults().MaxKeys; got != 65536 {
+		t.Fatalf("MaxKeys default %d", got)
 	}
 	l := keyLimiter(8)
 	now := time.Unix(100, 0)
@@ -390,15 +391,8 @@ func TestOutcomeOf(t *testing.T) {
 	}
 }
 
-// TestMemoryBounds: every table of the coordinator that grows with its
-// input has an explicit cap. The session index (MaxSessions) and the key
-// table (MaxKeys) cannot be removed; a session queues at most four
-// port-mapping and four drift peer_targets per side and pushes at most 16
-// drifted mappings in all.
+// TestMemoryBounds checks the protocol caps on queued assists and drifted mappings.
 func TestMemoryBounds(t *testing.T) {
-	if (Limits{MaxSessions: -1}).validate() == nil || (Limits{MaxKeys: -1}).validate() == nil {
-		t.Fatal("negative MaxSessions or MaxKeys valid")
-	}
 	s := testSession(t)
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -438,5 +432,35 @@ func TestDestinationGrantAcrossSessions(t *testing.T) {
 	// move the refill point back and replenish the same minute twice.
 	if l.grantDestinations(now, ips, 1) || l.grantDestinations(now.Add(time.Minute), ips, 1) {
 		t.Fatal("late clock sample reopened the allowance")
+	}
+}
+
+func TestUnlimitedAdmission(t *testing.T) {
+	now := time.Unix(0, 0)
+	l := newLimiter((Limits{
+		MaxSessions: -1, MaxPending: -1, MaxKeys: -1,
+		MaxPerInitiatorKey: -1, MaxPerResponderKey: -1, NewSessions: Rate{PerSec: -1},
+	}).withDefaults(), now)
+	n := defMaxSessions + 1
+	for i := range n {
+		if _, dim, err := l.reserve(now, [2]string{strconv.Itoa(i), "responder"}); err != nil {
+			t.Fatalf("reserve at %d (%s): %v", l.active, dim, err)
+		}
+	}
+	if l.active != n || l.pending != n {
+		t.Fatalf("active=%d pending=%d, want %d each", l.active, l.pending, n)
+	}
+	// Unlimited key admission uses the exact destination IP for rate tracking.
+	ip1 := netip.MustParseAddr("192.0.2.1")
+	ip2 := ip1.Next()
+	one := map[netip.Addr]struct{}{ip1: {}}
+	two := map[netip.Addr]struct{}{ip2: {}}
+	capacity := l.lim.DestinationPacketsPerMinute
+	if !l.grantDestinations(now, one, capacity) || l.grantDestinations(now, one, 1) || !l.grantDestinations(now, two, capacity) {
+		t.Fatal("unlimited key slots lost per-address packet limits")
+	}
+	l.sweep(now.Add(time.Minute))
+	if got := len(l.dest); got != 0 {
+		t.Fatalf("%d idle destination buckets", got)
 	}
 }

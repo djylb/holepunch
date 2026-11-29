@@ -378,7 +378,7 @@ func (rt *runtime) acceptStart(s startMsg) error {
 	rt.ctl.accept(m.SessionID)
 	rt.logStart(rt.start)
 	deadline := rt.waits.total
-	rt.deadline = rt.clk.AfterFunc(max(s.at.Add(deadline).Sub(rt.clk.Now()), 0), func() {
+	rt.deadline = timeshim.AfterFuncAt(rt.clk, s.at.Add(deadline), func() {
 		_ = life.Safe("session_deadline", func() { rt.g.Fail(fail(protocol.ReasonControlTimeout, "session_deadline", nil)) })
 	})
 	now := rt.clk.Now()
@@ -479,8 +479,7 @@ func (rt *runtime) waitSummary() (stamped[protocol.ProbeSummary], error) {
 	t := timeshim.NewTimer(rt.clk, time.Hour)
 	defer t.Stop()
 	for {
-		now := rt.clk.Now()
-		t.Reset(max(earliest(deadline, keepalive).Sub(now), 0))
+		t.ResetAt(earliest(deadline, keepalive))
 		s, w, err := waitControl(ctx, rt.ctl, rt.ctl.summaryCh, t.C, func(a stamped[protocol.Assist]) {
 			// Round 1's anchor refresh follows the summary on the link: when
 			// both wait here, the select may take it first.
@@ -494,7 +493,7 @@ func (rt *runtime) waitSummary() (stamped[protocol.ProbeSummary], error) {
 		case w == wokeValue:
 			return s, nil
 		case w == wokeTick:
-			now = rt.clk.Now()
+			now := rt.clk.Now()
 			if !now.Before(deadline) {
 				return zero, fail(protocol.ReasonControlTimeout, "summary_wait", nil)
 			}

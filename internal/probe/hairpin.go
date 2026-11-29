@@ -91,7 +91,7 @@ func (p *Prober) runHairpin(ctx context.Context) protocol.Tri {
 			if !second {
 				second = true
 				send()
-				timer.Reset(hairpinWindow - p.clk.Now().Sub(t0))
+				timer.ResetAt(t0.Add(hairpinWindow))
 				continue
 			}
 			if len(pending) == 0 {
