@@ -15,11 +15,11 @@ import (
 
 	hp "github.com/djylb/holepunch"
 	"github.com/djylb/holepunch/coord"
-	fixture "github.com/djylb/holepunch/quicpath/internal/interopfixture"
 	"github.com/djylb/holepunch/holepunchtest"
 	"github.com/djylb/holepunch/natprobe"
 	"github.com/djylb/holepunch/protocol"
 	"github.com/djylb/holepunch/quicpath"
+	fixture "github.com/djylb/holepunch/quicpath/internal/interopfixture"
 )
 
 func TestReleaseInterop(t *testing.T) {
