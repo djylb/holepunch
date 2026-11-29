@@ -15,7 +15,7 @@ import (
 
 	hp "github.com/djylb/holepunch"
 	"github.com/djylb/holepunch/coord"
-	fixture "github.com/djylb/holepunch/e2e/interopfixture"
+	fixture "github.com/djylb/holepunch/quicpath/internal/interopfixture"
 	"github.com/djylb/holepunch/holepunchtest"
 	"github.com/djylb/holepunch/natprobe"
 	"github.com/djylb/holepunch/protocol"
@@ -30,11 +30,19 @@ func TestReleaseInterop(t *testing.T) {
 		client += ".exe"
 	}
 	src := t.TempDir()
-	e2e := filepath.Join("..", "e2e")
-	if err := os.CopyFS(src, os.DirFS(filepath.Join(e2e, "legacyclient"))); err != nil {
-		t.Fatal(err)
+	// The pinned client is kept as text so it stays outside every module
+	// and package of this repository.
+	legacy := filepath.Join("testdata", "legacyclient")
+	for _, name := range []string{"go.mod", "go.sum", "main.go"} {
+		data, err := os.ReadFile(filepath.Join(legacy, name+".txt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(src, name), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if err := os.CopyFS(filepath.Join(src, "fixture"), os.DirFS(filepath.Join(e2e, "interopfixture"))); err != nil {
+	if err := os.CopyFS(filepath.Join(src, "fixture"), os.DirFS(filepath.Join("internal", "interopfixture"))); err != nil {
 		t.Fatal(err)
 	}
 	build := exec.CommandContext(buildCtx, "go", "build", "-mod=readonly", "-o", client, ".")

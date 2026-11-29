@@ -16,7 +16,7 @@ import (
 
 func main() {
 	if err := run(); err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		_, _ = fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
@@ -37,7 +37,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	defer carrier.Close()
+	defer func() { _ = carrier.Close() }()
 	side := byte(1)
 	if role == protocol.RoleResponder {
 		side = 2

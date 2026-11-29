@@ -715,6 +715,9 @@ func TestOpenProbeAndAbort(t *testing.T) {
 		t.Fatalf("abort = %+v", abort)
 	}
 	result, err := p.Join(peers[1].Signal)
+	if err == nil {
+		t.Fatal("Join after Abort succeeded")
+	}
 	if result.SessionID != start.SessionID || reasonOf(err) != abort.Reason {
 		t.Fatalf("Join after Abort: %+v, %v", result, err)
 	}
