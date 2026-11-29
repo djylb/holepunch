@@ -92,7 +92,7 @@ func TestDependencies(t *testing.T) {
 	for line := range strings.SplitSeq(strings.TrimSpace(string(out)), "\n") {
 		dep, _, _ := strings.Cut(line, " ") // a test variant: "pkg [pkg.test]"
 		ours := dep == mod || strings.HasPrefix(dep, mod+"/") || dep == mod+"_test" || dep == mod+".test"
-		if dep == "github.com/djylb/timeshim" {
+		if dep == "github.com/djylb/timeshim" || strings.HasPrefix(dep, "github.com/djylb/lifecycle/") {
 			continue
 		}
 		if !ours || strings.HasPrefix(dep, mod+"/quicpath") || strings.HasPrefix(dep, mod+"/standalone") {

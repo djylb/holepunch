@@ -73,8 +73,9 @@ go get github.com/djylb/holepunch
 
 `stun`, `udpsock` and `hostaddr` have no external dependencies and are
 useful on their own. The time source is a `timeshim.Clock` from
-`github.com/djylb/timeshim`, the root module's only dependency; a nil clock
-is the real one.
+`github.com/djylb/timeshim`; with `github.com/djylb/lifecycle` for retry
+backoff, these are the root module's only dependencies. A nil clock is the
+real one.
 
 ## Usage
 
