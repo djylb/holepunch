@@ -13,6 +13,7 @@ import (
 	"github.com/djylb/holepunch/internal/nat"
 	"github.com/djylb/holepunch/internal/netaddr"
 	"github.com/djylb/holepunch/internal/probe"
+	"github.com/djylb/holepunch/internal/socketconfig"
 	"github.com/djylb/holepunch/internal/udpwire"
 	"github.com/djylb/holepunch/protocol"
 	"github.com/djylb/holepunch/udpsock"
@@ -207,7 +208,7 @@ func (rt *runtime) probePhase() error {
 		ready := earlyFamilies(warm, multipath, acked.Load(), complete)
 		progress := ready | complete<<2
 		summary, selected := rt.ctl.probeSummary()
-		if ready != 0 && progress != reported && !summary {
+		if ready != 0 && !summary && (reported == 0 || incremental && progress != reported) {
 			var readyFamilies []*famState
 			for _, fs := range bound {
 				if ready&(1<<fs.fam.Index()) != 0 {
@@ -337,7 +338,7 @@ func (rt *runtime) bindSiblings(ctx context.Context, fs *famState) {
 }
 
 func (rt *runtime) allowsFamily(f protocol.Family) bool {
-	return len(rt.opts.Sockets.Families) == 0 || slices.Contains(rt.opts.Sockets.Families, f)
+	return socketconfig.AllowsFamily(f, rt.opts.Sockets.Families, rt.start.Probe.Families)
 }
 
 // preferredAddr is the bind address of a family's primary socket.

@@ -138,7 +138,6 @@ func ExamplePunch() {
 }
 
 func pairPeers(ctx context.Context, host *coord.Host, initiator, responder coord.Peer, opt coord.PairOptions) (coord.PairResult, error) {
-	opt.ResponderAddresses = responder.Addresses
 	p, err := host.Open(ctx, initiator, responder.ID, opt)
 	if err != nil {
 		if responder.Signal != nil && responder.Signal != initiator.Signal {
@@ -146,5 +145,5 @@ func pairPeers(ctx context.Context, host *coord.Host, initiator, responder coord
 		}
 		return coord.PairResult{}, err
 	}
-	return p.Join(responder.Signal)
+	return p.Join(responder.Signal, coord.JoinOptions{Addresses: responder.Addresses})
 }

@@ -338,7 +338,7 @@ func TestJoinAttachFailureAbortsInitiator(t *testing.T) {
 	}
 	defer func() { _ = client.Close() }()
 	start := expect[protocol.PunchStart](t, client)
-	result, err := pair.Join(peers[1].Signal)
+	result, err := pair.Join(peers[1].Signal, JoinOptions{})
 	if !errors.Is(err, faultinject.ErrInjected) || result.SessionID != start.SessionID || result.Rounds != 0 || result.Reported != [2]bool{} {
 		t.Fatalf("second link failure: %+v, %v", result, err)
 	}

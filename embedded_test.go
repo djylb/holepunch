@@ -91,24 +91,34 @@ func checkEmbeddedPair(t *testing.T, noObserver bool) {
 }
 
 func TestEmbeddedAddressFamilies(t *testing.T) {
-	for _, explicit := range []bool{false, true} {
-		name := "inferred"
-		if explicit {
-			name = "explicit"
-		}
-		t.Run(name, func(t *testing.T) {
-			checkEmbeddedFamilies(t, explicit)
+	v4 := []protocol.Family{protocol.FamilyUDP4}
+	both := []protocol.Family{protocol.FamilyUDP4, protocol.FamilyUDP6}
+	for _, tc := range []struct {
+		name               string
+		host, pair, client []protocol.Family
+		inferred           bool
+	}{
+		{name: "client inferred", inferred: true},
+		{name: "client explicit", client: v4},
+		{name: "host restricts both clients", host: v4, client: both},
+		{name: "pair narrows host", host: both, pair: v4, client: both},
+		{name: "pair inherits host intersection", host: v4, pair: both, client: both},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkEmbeddedFamilies(t, tc.host, tc.pair, tc.client, tc.inferred)
 		})
 	}
 }
 
-func checkEmbeddedFamilies(t *testing.T, explicit bool) {
+func checkEmbeddedFamilies(t *testing.T, hostFamilies, pairFamilies, clientFamilies []protocol.Family, inferred bool) {
 	t.Helper()
 	run, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	n := nattest.NewNetwork()
 	defer func() { _ = n.Close() }()
-	host, err := coord.NewHost(run, coord.HostConfig{Policy: holepunchtest.AllowAll(), NoObserver: true})
+	host, err := coord.NewHost(run, coord.HostConfig{
+		Policy: holepunchtest.AllowAll(), NoObserver: true, Targets: coord.TargetsBounded, Families: hostFamilies,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -120,11 +130,10 @@ func checkEmbeddedFamilies(t *testing.T, explicit bool) {
 	for i := range peers {
 		machine := n.PublicHost(netip.IPv4Unspecified(), netip.IPv6Unspecified())
 		opts := holepunch.Options{Env: holepunch.Env{Net: machine}}
-		if i == 0 {
+		if i == 0 || len(hostFamilies) != 0 {
 			opts.Env.Net = ipv4OnlyNetwork{Network: machine, t: t}
-			if explicit {
-				opts.Sockets.Families = []protocol.Family{protocol.FamilyUDP4}
-			} else {
+			opts.Sockets.Families = clientFamilies
+			if inferred {
 				opts.Sockets.LocalAddrs = machine.Addrs()[:1]
 			}
 		}
@@ -132,11 +141,14 @@ func checkEmbeddedFamilies(t *testing.T, explicit bool) {
 		peers[i] = coord.Peer{ID: holepunch.PeerID{byte(i + 1)}, Signal: server}
 		wg.Go(func() { sessions[i], errs[i] = holepunch.Punch(run, client, opts) })
 	}
-	result, pairErr := pairPeers(run, host, peers[0], peers[1], coord.PairOptions{PreferredFamily: protocol.FamilyUDP6})
+	result, pairErr := pairPeers(run, host, peers[0], peers[1], coord.PairOptions{PreferredFamily: protocol.FamilyUDP6, Families: pairFamilies})
 	wg.Wait()
 	for i, s := range sessions {
 		if s == nil {
 			continue
+		}
+		if !slices.Contains(s.Diagnostics().Warn, protocol.WarnUnverifiedTargets) {
+			t.Errorf("peer %d missing bounded-target warning", i)
 		}
 		if path := s.Result().Path; path.Family != protocol.FamilyUDP4 {
 			t.Errorf("peer %d used %v", i, path.Family)

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/djylb/holepunch/internal/netaddr"
+	"github.com/djylb/holepunch/internal/socketconfig"
 	"github.com/djylb/holepunch/internal/trunc"
 	"github.com/djylb/holepunch/plan"
 	"github.com/djylb/holepunch/protocol"
@@ -43,11 +44,19 @@ func (s *session) onReportLocked(r int, m *protocol.ProbeReport, now time.Durati
 		fx.end(violation(r, detailUnexpected))
 		return fx
 	}
+	probe := &s.starts[r].Probe
+	m.Families = slices.DeleteFunc(m.Families, func(f protocol.FamilyReport) bool {
+		return !socketconfig.AllowsFamily(f.Family, probe.Families)
+	})
+	if len(m.Families) == 0 {
+		fx.end(&terminal{code: protocol.ReasonNoProbeEndpoint, failed: roleOf(r), notifyFailed: true})
+		return fx
+	}
 	switch {
-	case m.Early && !s.starts[r].Probe.Warm && !s.starts[r].Probe.Incremental:
+	case m.Early && !probe.Warm && !probe.Incremental:
 		fx.end(violation(r, detailUnexpected))
 		return fx
-	case st.reports[r] != nil || m.Early && st.early[r] != nil && !extendsReport(st.early[r], m):
+	case st.reports[r] != nil || m.Early && st.early[r] != nil && (!probe.Incremental || !extendsReport(st.early[r], m)):
 		fx.end(violation(r, detailDuplicate))
 		return fx
 	}

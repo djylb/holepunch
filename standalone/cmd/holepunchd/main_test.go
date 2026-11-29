@@ -2,11 +2,13 @@ package main
 
 import (
 	"log/slog"
+	"net/netip"
 	"slices"
 	"testing"
 
 	"github.com/djylb/holepunch/coord"
 	"github.com/djylb/holepunch/holepunchtest"
+	"github.com/djylb/holepunch/protocol"
 )
 
 func TestMain(m *testing.M) { holepunchtest.VerifyTestMain(m) }
@@ -93,3 +95,14 @@ func TestServerTLS(t *testing.T) {
 }
 
 func discard() *slog.Logger { return slog.New(slog.DiscardHandler) }
+
+func TestIPv4OnlyKeepsBoundedTargets(t *testing.T) {
+	o, err := parse([]string{"-probe-ip", netip.IPv4Unspecified().String(), "-ipv4-only"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := hostConfig(o, nil, nil)
+	if !slices.Equal(cfg.Families, []protocol.Family{protocol.FamilyUDP4}) || cfg.Targets != coord.TargetsBounded {
+		t.Fatalf("families = %v, targets = %v", cfg.Families, cfg.Targets)
+	}
+}

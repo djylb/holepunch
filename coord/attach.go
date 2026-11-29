@@ -9,11 +9,12 @@ import (
 	"github.com/djylb/holepunch/internal/controlwire"
 	"github.com/djylb/holepunch/internal/faultinject"
 	"github.com/djylb/holepunch/internal/life"
+	"github.com/djylb/holepunch/protocol"
 )
 
 // attachSignal reports whether the control connection took ownership.
-func (s *session) attachSignal(r int, signal holepunch.Signal) (consumed bool, err error) {
-	if !s.acquire() {
+func (s *session) attachSignal(r int, signal holepunch.Signal, probe *protocol.ProbeSpec) (consumed bool, err error) {
+	if !s.acquireOpen() {
 		return false, errSessionDone
 	}
 	defer s.release()
@@ -44,6 +45,9 @@ func (s *session) attachSignal(r int, signal holepunch.Signal) (consumed bool, e
 			}
 			s.st.links[r] = l
 			attached = true
+			if probe != nil {
+				s.updateProbeLocked(r, *probe)
+			}
 			fx = s.commitAttachLocked(l, now)
 			return nil
 		}()
@@ -61,6 +65,20 @@ func (s *session) attachSignal(r int, signal holepunch.Signal) (consumed bool, e
 		s.finish(internalTerm(panicErr))
 	}
 	return consumed, err
+}
+
+// updateProbeLocked installs the per-peer announcement before punch_start.
+func (s *session) updateProbeLocked(r int, probe protocol.ProbeSpec) {
+	start := &s.starts[r]
+	probe = prepareProbe(probe, start.Probe.Families, s.ablate.SinglePortProbe)
+	probe.Warm = start.Probe.Warm
+	probe.Incremental = s.c.incrementalFor(probe)
+	start.Probe = probe
+	start.Control = s.c.controlSpec(probe, s.ablate)
+	if s.handle != nil {
+		s.unobserved = unobservedFamilies([2]protocol.ProbeSpec{s.starts[0].Probe, s.starts[1].Probe})
+		s.handle.Announce(roleOf(r), probe.Observers)
+	}
 }
 
 // commitAttach installs the link unless the session ended: it queues

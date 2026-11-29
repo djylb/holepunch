@@ -181,7 +181,7 @@ func TestProtocolTable(t *testing.T) {
 	checkFields(t, "round_result.families.remap", typeOf[Remap](), "o", "a", "c")
 	checkFields(t, "stats", typeOf[Stats](), "sent", "recv", "replies", "rounds", "hits", "drops", "budget_hit?")
 	checkFields(t, "timing", typeOf[Timing](), "probe_ms", "summary_wait_ms", "go_wait_ms", "punch_ms", "handover_ms")
-	checkFields(t, "ProbeSpec", typeOf[ProbeSpec](), "v", "observers", "extra", "second_socket", "siblings", "stun?", "rtt_hint_ms?", "warm?", "incremental?")
+	checkFields(t, "ProbeSpec", typeOf[ProbeSpec](), "families?", "v", "observers", "extra", "second_socket", "siblings", "stun?", "rtt_hint_ms?", "warm?", "incremental?")
 	checkFields(t, "PunchGo.retry", typeOf[RetryHint](), "pair_class?", "advice?")
 	checkFields(t, "ProbeSpec.observers", typeOf[ObserverSpec](), "id", "addr", "group", "alt?")
 	checkFields(t, "FamilyReport", typeOf[FamilyReport](), "family", "failure?", "sockets", "filters", "stun?", "port_map?", "port_map_failed?", "local_addrs", "overlay?", "traits")

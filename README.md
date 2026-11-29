@@ -104,18 +104,19 @@ if err != nil {
 }
 
 // The initiator can probe while the authenticated responder connects.
-connB, err := awaitResponder(ctx, responderID)
+connB, addresses, err := awaitResponder(ctx, responderID, pair.Done())
 if err != nil {
 	pair.Abort(protocol.ReasonPeerOffline, "responder_unavailable")
 	return err
 }
-result, err := pair.Join(holepunch.StreamSignal(connB))
+result, err := pair.Join(holepunch.StreamSignal(connB), coord.JoinOptions{Addresses: addresses})
 ```
 
 `Open` authorizes both identities before sharing probe addresses or keys and
 takes ownership of the initiator's signal. Call `Join` with the expected
 responder's authenticated signal before the bind deadline. `Join` takes
-ownership of that signal and waits for the UDP protocol to finish.
+ownership of that signal and waits for the UDP protocol to finish. Select on
+`pair.Done()` while waiting for the responder to stop waiting if the pair ends.
 `Abort` sends a reason and detail to any attached peer awaiting a path.
 Use `result.SessionID` to correlate the outcome and `result.Reported` to see
 which peers supplied final path and packet statistics. Measure application-level
@@ -174,9 +175,16 @@ checks the signaled certificate pin without calling `VerifyPeer`.
 
 `coord.HostConfig.Announce` returns explicit observer addresses for each peer.
 The callback receives the initiator's `Peer.Addresses` or the responder's
-`PairOptions.ResponderAddresses`. Explicit addresses, including loopback and
+`JoinOptions.Addresses`. Explicit addresses, including loopback and
 link-local addresses, precede automatically discovered addresses. Only pass a
 peer's reported server address when the control carrier reaches the host directly.
+
+Set `HostConfig.Families` to `[]protocol.Family{protocol.FamilyUDP4}` for
+IPv4-only punching. `PairOptions.Families` can narrow the host's selection
+for one pair. Empty lists add no restriction. If the host and pair lists
+have no common family, `Open` returns an error. Each client uses the families
+allowed by both the host's offer and its own `SocketOptions.Families`.
+The address-family settings also work with `TargetsBounded`.
 
 `HostConfig.PortMapping` sets the switches and lease limit sent to both peers.
 `PairOptions.PortMapping` can replace that policy for one pair. Each peer's
@@ -300,6 +308,8 @@ holepunchd -listen :4343 -probe-ip "$PROBE_IP" -auth-token "$AUTH_TOKEN"
 holepunch host    -server "$SERVER" -pin "$PIN" -auth-token "$AUTH_TOKEN" -id "$HOST_ID" -target "$TARGET"
 holepunch connect -server "$SERVER" -pin "$PIN" -auth-token "$AUTH_TOKEN" -id "$HOST_ID" -listen "$LISTEN"
 ```
+
+Pass `-ipv4-only` to `holepunchd` to restrict punching to IPv4.
 
 The server needs TCP 4343 and UDP 3478-3480 (`-probe-port`, `-probe-ports`)
 open. For optional third-party measurements set `-stun HOST:PORT` on the server

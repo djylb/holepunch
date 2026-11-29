@@ -19,12 +19,12 @@ func ExampleHost_Open() {
 			return err
 		}
 		defer func() { _ = host.Close() }()
-		pair, err := host.Open(ctx, left, right.ID, coord.PairOptions{ResponderAddresses: right.Addresses})
+		pair, err := host.Open(ctx, left, right.ID, coord.PairOptions{})
 		if err != nil {
 			_ = right.Signal.Close()
 			return err
 		}
-		result, err := pair.Join(right.Signal)
+		result, err := pair.Join(right.Signal, coord.JoinOptions{Addresses: right.Addresses})
 		if err == nil {
 			log.Printf("paired in %d rounds", result.Rounds)
 		}

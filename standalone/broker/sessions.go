@@ -293,5 +293,5 @@ func (s *Session) run(timer *timeshim.ChanTimer) {
 		closeSignal(signals[1])
 		return
 	}
-	result, err = pair.Join(signals[1])
+	result, err = pair.Join(signals[1], coord.JoinOptions{})
 }

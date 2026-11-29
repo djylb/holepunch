@@ -462,6 +462,11 @@ func (p ProbeSpec) validate(path string) error {
 		return &ValidationError{Reason: ReasonControlVersionMismatch, Detail: "probe_v",
 			Msg: fmt.Sprintf("probe spec v%d, want v%d", p.V, ProbeSpecVersion)}
 	}
+	for i, f := range p.Families {
+		if !f.Valid() || slices.Contains(p.Families[:i], f) {
+			return violation(path+".families", "invalid or duplicate address family")
+		}
+	}
 	if len(p.Observers) > MaxObservers {
 		return violation(path+".observers", "%d > %d", len(p.Observers), MaxObservers)
 	}

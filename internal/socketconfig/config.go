@@ -62,3 +62,13 @@ func Families(families []protocol.Family, addrs []netip.Addr) ([]protocol.Family
 	}
 	return slices.Clone(families), nil
 }
+
+// AllowsFamily reports whether every restriction allows f. Empty lists allow both families.
+func AllowsFamily(f protocol.Family, restrictions ...[]protocol.Family) bool {
+	for _, list := range restrictions {
+		if len(list) > 0 && !slices.Contains(list, f) {
+			return false
+		}
+	}
+	return true
+}

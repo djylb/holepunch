@@ -1,15 +1,18 @@
-// Command legacyclient exercises the original UDP and QUIC public APIs.
+// Command legacyclient exercises the pinned coordinator, UDP and QUIC APIs.
 package main
 
 import (
 	"context"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"time"
 
 	hp "github.com/djylb/holepunch"
+	"github.com/djylb/holepunch/coord"
 	fixture "github.com/djylb/holepunch/e2e/legacyclient/fixture"
+	"github.com/djylb/holepunch/natprobe"
 	"github.com/djylb/holepunch/protocol"
 	"github.com/djylb/holepunch/quicpath"
 )
@@ -22,7 +25,10 @@ func main() {
 }
 
 func run() error {
-	if len(os.Args) != 3 {
+	if len(os.Args) == 4 && os.Args[1] == "serve" {
+		return serve(os.Args[2:])
+	}
+	if len(os.Args) != 3 && len(os.Args) != 4 {
 		return fmt.Errorf("expected signal address and role")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -42,8 +48,12 @@ func run() error {
 	if role == protocol.RoleResponder {
 		side = 2
 	}
+	network := fixture.Network{IP: fixture.Addr(side)}
+	if len(os.Args) == 4 {
+		network.IPv6 = fixture.Addr6(side)
+	}
 	sess, err := hp.Punch(ctx, carrier, hp.Options{
-		Network:         fixture.Network{IP: fixture.Addr(side)},
+		Network:         network,
 		ControlSecurity: protocol.ControlSecurityDeclared, TransportMode: "quic", TransportData: id.TransportData(),
 	})
 	if err != nil {
@@ -92,4 +102,53 @@ func run() error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+func serve(addresses []string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	network := fixture.Network{IP: fixture.Addr(3), IPv6: fixture.Addr6(3)}
+	reg := natprobe.NewRegistry(natprobe.RegistryConfig{})
+	obs, err := natprobe.NewServer(natprobe.ServerConfig{
+		Registry: reg,
+		Groups:   []natprobe.ObserverGroup{{Bind: network.IP}, {Bind: network.IPv6}},
+		Listen: func(family string, addr netip.AddrPort) (net.PacketConn, error) {
+			return network.ListenPacket(ctx, family, addr, "")
+		},
+	})
+	if err != nil {
+		return err
+	}
+	if err := obs.Start(); err != nil {
+		return err
+	}
+	defer obs.Close()
+	host, err := coord.New(coord.Config{Registry: reg, DefaultProbe: obs.ProbeSpec()})
+	if err != nil {
+		return err
+	}
+	defer host.Close()
+	pair, err := host.NewSession(coord.SessionOptions{Parent: ctx, ClientKeys: [2]string{"first", "second"}})
+	if err != nil {
+		return err
+	}
+	var dialer net.Dialer
+	for i, role := range []protocol.Role{protocol.RoleInitiator, protocol.RoleResponder} {
+		conn, err := dialer.DialContext(ctx, "tcp", addresses[i])
+		if err != nil {
+			return err
+		}
+		if err := pair.Attach(role, conn, coord.AttachOptions{Security: protocol.ControlSecurityDeclared}); err != nil {
+			_ = conn.Close()
+			return err
+		}
+	}
+	result, err := pair.Wait(ctx)
+	if err != nil {
+		return err
+	}
+	if result.Reason != "" || result.Clients[0] == nil || result.Clients[1] == nil {
+		return fmt.Errorf("pair: %s/%s", result.Reason, result.Detail)
+	}
+	return nil
 }

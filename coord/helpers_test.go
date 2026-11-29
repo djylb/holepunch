@@ -376,6 +376,6 @@ func waitLimit(tb testing.TB) time.Duration {
 
 func (s *session) bindSignal(role protocol.Role, signal holepunch.Signal) error {
 	r, _ := roleIndex(role)
-	_, err := s.attachSignal(r, signal)
+	_, err := s.attachSignal(r, signal, nil)
 	return err
 }

@@ -8,12 +8,14 @@ import (
 	"net"
 	"net/netip"
 	"reflect"
+	"slices"
 	"sync"
 	"time"
 
 	"github.com/djylb/holepunch"
 	"github.com/djylb/holepunch/internal/authorize"
 	"github.com/djylb/holepunch/internal/life"
+	"github.com/djylb/holepunch/internal/socketconfig"
 	"github.com/djylb/holepunch/natprobe"
 	"github.com/djylb/holepunch/protocol"
 	"github.com/djylb/timeshim"
@@ -25,8 +27,11 @@ import (
 type HostConfig struct {
 	Env    holepunch.Env
 	Policy holepunch.Policy
+	// Families restricts punching to the listed families. Empty allows both.
+	Families []protocol.Family
 	// Announce returns explicit observer addresses for one peer. These
-	// addresses precede dynamic discovery. Called after authorization, outside locks.
+	// addresses precede dynamic discovery. Called outside locks after authorization,
+	// during Open for the initiator and Join for the responder.
 	//holepunch:callback
 	Announce func(context.Context, AnnounceInfo) []netip.Addr
 	// PortMapping is the default policy sent to both peers of a pair.
@@ -76,14 +81,20 @@ type AnnounceInfo struct {
 	ClientPublic bool
 }
 
-// PairOptions offers a mode and a preferred address family.
+// PairOptions sets the pairing mode, address families and mapping policy.
 type PairOptions struct {
+	// Families further restricts HostConfig.Families. Empty inherits the host restriction.
+	Families        []protocol.Family
 	Mode            protocol.SessionMode
 	PreferredFamily protocol.Family
 	// PortMapping, when set, replaces HostConfig.PortMapping for this pair.
 	PortMapping *protocol.PortMappingPolicy
-	// ResponderAddresses supplies control addresses for the expected responder.
-	ResponderAddresses PeerAddresses
+}
+
+// JoinOptions supplies information about the authenticated responder.
+type JoinOptions struct {
+	// Addresses describes the responder's control connection.
+	Addresses PeerAddresses
 }
 
 // PairResult freezes the evidence obtained by the coordinator. Arrays are
@@ -112,6 +123,7 @@ type HostDiag struct {
 type Host struct {
 	engine    *coordinator
 	observer  *hostObserver
+	families  []protocol.Family
 	group     *life.Group
 	policy    holepunch.Policy
 	maxID     int
@@ -156,12 +168,15 @@ func startHost(ctx context.Context, cfg HostConfig) (*Host, error) {
 	if err := cfg.TTL.validate(); err != nil {
 		return nil, argumentError("ttl", "%v", err)
 	}
+	families, err := socketconfig.Families(cfg.Families, nil)
+	if err != nil {
+		return nil, argumentError("families", "%v", err)
+	}
 	cfg.Env.Clock = timeshim.Or(cfg.Env.Clock)
 	if cfg.Env.Net == nil {
 		cfg.Env.Net = holepunch.SystemNetwork()
 	}
 	var obs *hostObserver
-	var err error
 	if cfg.NoObserver {
 		err = validateNoObserver(cfg)
 	} else {
@@ -211,7 +226,7 @@ func startHost(ctx context.Context, cfg HostConfig) (*Host, error) {
 		return nil, life.Cause(ctx)
 	}
 	started = true
-	return &Host{group: life.New(context.Background()), engine: engine, observer: obs, policy: cfg.Policy, maxID: cfg.MaxPeerIDBytes, occupied: make(map[holepunch.Signal]struct{})}, nil
+	return &Host{group: life.New(context.Background()), engine: engine, observer: obs, families: families, policy: cfg.Policy, maxID: cfg.MaxPeerIDBytes, occupied: make(map[holepunch.Signal]struct{})}, nil
 }
 
 // Diagnose takes a detached snapshot of the host's observers.
@@ -224,11 +239,12 @@ func (h *Host) Diagnose() HostDiag {
 
 // PendingPair is an open pairing whose initiator can already probe.
 type PendingPair struct {
-	host  *Host
-	s     *session
-	cause error
-	done  chan struct{}
-	sigs  [2]holepunch.Signal // protected by host.mu
+	host           *Host
+	s              *session
+	cause          error
+	done           chan struct{}
+	responderProbe func(context.Context, PeerAddresses) protocol.ProbeSpec
+	sigs           [2]holepunch.Signal // protected by host.mu
 }
 
 // Open authorizes both identities and attaches the initiator. The context
@@ -281,8 +297,9 @@ func (h *Host) Open(ctx context.Context, initiator Peer, responder holepunch.Pee
 		}
 	}()
 	var session *session
+	var responderProbe func(context.Context, PeerAddresses) protocol.ProbeSpec
 	panicErr := life.Safe("coord.open", func() {
-		session, err = h.openSession(run, initiator, Peer{ID: responder, Addresses: opt.ResponderAddresses}, opt)
+		session, responderProbe, err = h.openSession(run, initiator, responder, opt)
 	})
 	if panicErr != nil {
 		return nil, panicErr
@@ -291,7 +308,7 @@ func (h *Host) Open(ctx context.Context, initiator Peer, responder holepunch.Pee
 		return nil, err
 	}
 	var consumed bool
-	consumed, err = session.attachSignal(0, sig)
+	consumed, err = session.attachSignal(0, sig, nil)
 	owned = !consumed
 	if err != nil {
 		session.finish(internalTerm(err))
@@ -301,7 +318,7 @@ func (h *Host) Open(ctx context.Context, initiator Peer, responder holepunch.Pee
 		}
 		return nil, err
 	}
-	pair = &PendingPair{host: h, s: session, done: make(chan struct{}), sigs: [2]holepunch.Signal{sig}}
+	pair = &PendingPair{host: h, s: session, done: make(chan struct{}), responderProbe: responderProbe, sigs: [2]holepunch.Signal{sig}}
 	h.group.Go("coord.pair_cleanup", func(context.Context) { pair.cleanup(run, stop, cancel) })
 	return pair, nil
 }
@@ -347,7 +364,7 @@ func closePairSignal(sig holepunch.Signal) error {
 // Join attaches the expected responder and waits for protocol termination
 // and cleanup. It consumes the signal unless the host already owns it.
 // Only one responder can join a pair. A rejected signal leaves the pair open.
-func (p *PendingPair) Join(sig holepunch.Signal) (PairResult, error) {
+func (p *PendingPair) Join(sig holepunch.Signal, opt JoinOptions) (PairResult, error) {
 	if p == nil || p.s == nil || !validPairSignal(sig) {
 		return PairResult{}, errors.Join(argumentError("signal", "invalid responder signal"), closePairSignal(sig))
 	}
@@ -361,7 +378,7 @@ func (p *PendingPair) Join(sig holepunch.Signal) (PairResult, error) {
 		h.mu.Unlock()
 		return PairResult{}, errors.Join(argumentError("pair", "responder already joined"), closePairSignal(sig))
 	}
-	if !p.s.acquire() {
+	if !p.s.acquireOpen() {
 		h.mu.Unlock()
 		<-p.done
 		result, err := p.result(nil)
@@ -371,7 +388,18 @@ func (p *PendingPair) Join(sig holepunch.Signal) (PairResult, error) {
 	p.sigs[1] = sig
 	h.mu.Unlock()
 
-	consumed, bindErr := p.s.attachSignal(1, sig)
+	var probe *protocol.ProbeSpec
+	var bindErr error
+	if p.responderProbe != nil {
+		bindErr = life.Safe("coord.announce", func() {
+			spec := p.responderProbe(p.s.Context(), opt.Addresses)
+			probe = &spec
+		})
+	}
+	var consumed bool
+	if bindErr == nil {
+		consumed, bindErr = p.s.attachSignal(1, sig, probe)
+	}
 	var closeErr error
 	if !consumed {
 		closeErr = closePairSignal(sig)
@@ -385,6 +413,15 @@ func (p *PendingPair) Join(sig holepunch.Signal) (PairResult, error) {
 	return result, errors.Join(err, closeErr)
 }
 
+// Done returns a channel that closes when the pairing ends, before cleanup
+// completes. For a nil or zero PendingPair, Done returns nil.
+func (p *PendingPair) Done() <-chan struct{} {
+	if p == nil || p.s == nil {
+		return nil
+	}
+	return p.s.quit
+}
+
 // Abort ends the pairing and sends the reason and detail to each attached
 // peer that is still awaiting a path. It waits for cleanup and is idempotent.
 func (p *PendingPair) Abort(reason protocol.Reason, detail protocol.Detail) {
@@ -394,38 +431,54 @@ func (p *PendingPair) Abort(reason protocol.Reason, detail protocol.Detail) {
 	}
 }
 
-func (h *Host) openSession(ctx context.Context, a, b Peer, opt PairOptions) (*session, error) {
+func (h *Host) openSession(ctx context.Context, a Peer, responder holepunch.PeerID, opt PairOptions) (*session, func(context.Context, PeerAddresses) protocol.ProbeSpec, error) {
+	families, err := socketconfig.Families(opt.Families, nil)
+	if err != nil {
+		return nil, nil, argumentError("families", "%v", err)
+	}
+	if len(families) == 0 {
+		families = h.families
+	} else {
+		families = slices.DeleteFunc(families, func(f protocol.Family) bool { return !socketconfig.AllowsFamily(f, h.families) })
+		if len(families) == 0 {
+			return nil, nil, argumentError("families", "host and pair restrictions have no common family")
+		}
+	}
 	pending, err := h.engine.limiter.beginAdmission()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer h.engine.limiter.leavePending(&pending)
-	keys := [2]string{string(a.ID), string(b.ID)}
-	if err := h.allow(ctx, a.ID, b.ID); err != nil {
-		return nil, err
+	keys := [2]string{string(a.ID), string(responder)}
+	if err := h.allow(ctx, a.ID, responder); err != nil {
+		return nil, nil, err
 	}
-	opts := sessionOptions{admission: &pending, ClientKeys: keys, Parent: ctx, Mode: opt.Mode, PreferredFamily: opt.PreferredFamily}
+	opts := sessionOptions{admission: &pending, ClientKeys: keys, Parent: ctx, Mode: opt.Mode, PreferredFamily: opt.PreferredFamily, Families: families}
 	if opt.PortMapping != nil {
 		p := h.engine.cfg.Policy.Clone()
 		p.PortMapping = opt.PortMapping.Clone()
 		opts.Policy = &p
 	}
+	var responderProbe func(context.Context, PeerAddresses) protocol.ProbeSpec
 	if h.observer != nil {
 		spec, addrs, err := h.observer.spec(ctx)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		opts.InitiatorProbe, opts.ResponderProbe = &spec, &spec
 		if h.observer.announce != nil {
 			initiator := h.observer.peerSpec(ctx, spec, addrs, a, protocol.RoleInitiator)
-			responder := h.observer.peerSpec(ctx, spec, addrs, b, protocol.RoleResponder)
-			opts.InitiatorProbe, opts.ResponderProbe = &initiator, &responder
+			opts.InitiatorProbe = &initiator
+			responderProbe = func(ctx context.Context, addresses PeerAddresses) protocol.ProbeSpec {
+				return h.observer.peerSpec(ctx, spec, addrs, Peer{ID: holepunch.PeerID(keys[1]), Addresses: addresses}, protocol.RoleResponder)
+			}
 		}
 	}
 	if ctx.Err() != nil {
-		return nil, life.Cause(ctx)
+		return nil, nil, life.Cause(ctx)
 	}
-	return h.engine.createSession(opts)
+	s, err := h.engine.createSession(opts)
+	return s, responderProbe, err
 }
 
 func (p *PendingPair) result(bindErr error) (PairResult, error) {

@@ -42,6 +42,7 @@ func (c ControlSpec) Clone() ControlSpec {
 
 // Clone returns a deep copy of p.
 func (p ProbeSpec) Clone() ProbeSpec {
+	p.Families = slices.Clone(p.Families)
 	p.Observers = slices.Clone(p.Observers)
 	p.STUN = slices.Clone(p.STUN)
 	return p

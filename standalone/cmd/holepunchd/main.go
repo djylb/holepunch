@@ -16,6 +16,7 @@ import (
 	"github.com/djylb/holepunch"
 	"github.com/djylb/holepunch/coord"
 	"github.com/djylb/holepunch/natprobe"
+	"github.com/djylb/holepunch/protocol"
 	"github.com/djylb/holepunch/standalone"
 	"github.com/djylb/holepunch/standalone/broker"
 	"github.com/djylb/holepunch/standalone/cmd/internal/cli"
@@ -48,6 +49,7 @@ type options struct {
 	noExtraReply  bool
 	allowExtreme  bool
 	verifiedOnly  bool
+	ipv4Only      bool
 	debug         bool
 }
 
@@ -78,6 +80,7 @@ func parse(args []string) (options, error) {
 	fs.IntVar(&o.probePorts, "probe-ports", 3, "UDP ports per observer group (2..8)")
 	fs.BoolVar(&o.noExtraReply, "no-extra-reply", false, "do not send natprobe's extra replies")
 	fs.BoolVar(&o.allowExtreme, "allow-extreme", false, "allow the extreme per-round budget class")
+	fs.BoolVar(&o.ipv4Only, "ipv4-only", false, "restrict punching to IPv4")
 	fs.BoolVar(&o.verifiedOnly, "verified-targets-only", false, "never aim at addresses a client only reported itself: "+
 		"a client the server sees at a private address (on the server's LAN) then connects only to peers on that LAN")
 	fs.IntVar(&o.maxSessions, "max-sessions", 0, "concurrent sessions (0: the coordinator's default)")
@@ -242,9 +245,13 @@ func bindAdvertise(v string) (bind netip.Addr, adv []netip.Addr, err error) {
 // hostConfig applies the deployment's observer, planning and budget settings.
 // The broker admits both dedicated streams before this policy sees the pair.
 func hostConfig(o options, groups []natprobe.ObserverGroup, log *slog.Logger) coord.HostConfig {
+	var families []protocol.Family
+	if o.ipv4Only {
+		families = []protocol.Family{protocol.FamilyUDP4}
+	}
 	return coord.HostConfig{
 		Env: holepunch.Env{Logger: log}, Policy: holepunch.PolicyFuncs{Pair: func(context.Context, holepunch.PeerID, holepunch.PeerID) error { return nil }},
 		Groups: groups, BasePort: uint16(o.probePort), PortCount: o.probePorts, STUN: o.stun, NoExtraReply: o.noExtraReply,
-		Budget: coord.BudgetConfig{AllowExtreme: o.allowExtreme}, Limits: coord.Limits{MaxSessions: o.maxSessions}, Targets: o.targets(),
+		Budget: coord.BudgetConfig{AllowExtreme: o.allowExtreme}, Limits: coord.Limits{MaxSessions: o.maxSessions}, Targets: o.targets(), Families: families,
 	}
 }

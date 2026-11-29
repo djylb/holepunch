@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"math/rand/v2"
+	"net/netip"
 	"slices"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/djylb/holepunch/internal/life"
 	"github.com/djylb/holepunch/internal/msgframe"
 	"github.com/djylb/holepunch/internal/nat"
+	"github.com/djylb/holepunch/internal/socketconfig"
 	"github.com/djylb/holepunch/internal/udpwire"
 	"github.com/djylb/holepunch/internal/wiretype"
 	"github.com/djylb/holepunch/protocol"
@@ -100,13 +102,6 @@ func (c *coordinator) newSession(opts sessionOptions) (*session, error) {
 		quit:            make(chan struct{}),
 		done:            make(chan struct{}),
 	}
-	var features []protocol.Feature
-	if c.cfg.Registry != nil && !ab.NoSandwich {
-		features = append(features, protocol.FeatureSandwich)
-	}
-	if probes[0].Incremental && probes[1].Incremental {
-		features = append(features, protocol.FeatureLateFamily)
-	}
 	for r := range s.starts {
 		p := pol.Clone()
 		s.starts[r] = protocol.PunchStart{
@@ -114,7 +109,7 @@ func (c *coordinator) newSession(opts sessionOptions) (*session, error) {
 			Role:      roleOf(r),
 			Token:     token,
 			Wire:      wire,
-			Control:   protocol.ControlSpec{Version: wiretype.Version, Features: slices.Clone(features)},
+			Control:   c.controlSpec(probes[r], ab),
 			Probe:     probes[r],
 			Timeouts:  to,
 			Policy:    &p,
@@ -381,7 +376,18 @@ func (c *coordinator) probeSpec(role protocol.Role, opts *sessionOptions, single
 	default:
 		spec = c.cfg.DefaultProbe
 	}
+	return prepareProbe(spec, opts.Families, singlePort), nil
+}
+
+func prepareProbe(spec protocol.ProbeSpec, families []protocol.Family, singlePort bool) protocol.ProbeSpec {
 	spec = spec.Clone()
+	spec.Families = slices.Clone(families)
+	spec.Observers = slices.DeleteFunc(spec.Observers, func(o protocol.ObserverSpec) bool {
+		return !socketconfig.AllowsFamily(protocol.FamilyOf(o.Addr.Addr()), families)
+	})
+	spec.STUN = slices.DeleteFunc(spec.STUN, func(a netip.AddrPort) bool {
+		return !socketconfig.AllowsFamily(protocol.FamilyOf(a.Addr()), families)
+	})
 	if spec.V == 0 {
 		spec.V = protocol.ProbeSpecVersion
 	}
@@ -389,7 +395,7 @@ func (c *coordinator) probeSpec(role protocol.Role, opts *sessionOptions, single
 	if singlePort {
 		spec = singlePortSpec(spec)
 	}
-	return spec, nil
+	return spec
 }
 
 // warmFor reports whether a client of key may start warm (not
@@ -397,6 +403,17 @@ func (c *coordinator) probeSpec(role protocol.Role, opts *sessionOptions, single
 // and the client a key the memory can know it by.
 func (c *coordinator) warmFor(key string, ab ablation.Set) bool {
 	return !c.cfg.noWarm && !c.set.unverified && c.set.traits != nil && key != "" && !ab.NoMemory
+}
+
+func (c *coordinator) controlSpec(probe protocol.ProbeSpec, ab ablation.Set) protocol.ControlSpec {
+	control := protocol.ControlSpec{Version: wiretype.Version}
+	if c.cfg.Registry != nil && !ab.NoSandwich {
+		control.Features = append(control.Features, protocol.FeatureSandwich)
+	}
+	if probe.Incremental {
+		control.Features = append(control.Features, protocol.FeatureLateFamily)
+	}
+	return control
 }
 
 func (c *coordinator) incrementalFor(spec protocol.ProbeSpec) bool {

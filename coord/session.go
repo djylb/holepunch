@@ -20,6 +20,7 @@ import (
 // sessionOptions configures one session.
 type sessionOptions struct {
 	admission *quota // provisional policy slot, transferred to the session on successful admission
+	Families  []protocol.Family
 	// PreferredFamily hints which family last carried authenticated traffic
 	// for this peer. The default planner gives it priority only after both
 	// current public primary endpoints have been verified. Empty uses
@@ -397,6 +398,13 @@ func (s *session) acquire() bool {
 			return true
 		}
 	}
+}
+
+// acquireOpen holds a reference only if the session can still accept a link.
+func (s *session) acquireOpen() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.st.state != stateClosed && s.acquire()
 }
 
 // release drops a reference; the last one closes Done and delivers the

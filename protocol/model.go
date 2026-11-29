@@ -41,6 +41,9 @@ const MaxProbeSTUN = 16
 
 // ProbeSpec is punch_start.probe.
 type ProbeSpec struct {
+	// Families restricts probing and punching to the listed address families.
+	// An empty list allows both.
+	Families     []Family         `json:"families,omitempty"`
 	Observers    []ObserverSpec   `json:"observers"`             // <= 16
 	STUN         []netip.AddrPort `json:"stun,omitempty"`        // <= MaxProbeSTUN; literal addresses
 	RTTHintMs    uint16           `json:"rtt_hint_ms,omitempty"` // known control-link RTT; omitted when unknown
@@ -49,13 +52,12 @@ type ProbeSpec struct {
 	SecondSocket bool             `json:"second_socket"`         // probe a second socket when APDM is suspected
 	Siblings     uint8            `json:"siblings"`              // sibling interfaces to probe, clamped to 2
 	// Warm asks for an early probe_report as soon as the primary socket of
-	// one family has an answer, extended as the other family answers. The
-	// server may plan on it and the
-	// NAT traits it remembers of this client, while probing goes on to the
-	// final report.
+	// one family has an answer. The server may plan on it and the NAT traits
+	// it remembers of this client while probing continues to the final report.
 	Warm bool `json:"warm,omitempty"`
 	// Incremental permits a completed family to be reported while another
-	// is probing. The coordinator verifies the current primary observation.
+	// is probing and permits cumulative early reports. The coordinator verifies
+	// the current primary observation.
 	Incremental bool `json:"incremental,omitempty"`
 }
 
