@@ -3,6 +3,7 @@ package holepunch_test
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net"
 	"net/netip"
 	"slices"
@@ -102,6 +103,22 @@ func (n lanServerNetwork) ListenPacket(_ context.Context, network string, local 
 	return n.listen(network, local)
 }
 
+type stunReadyHandler struct {
+	slog.Handler
+	ready chan<- struct{}
+}
+
+func (stunReadyHandler) Enabled(_ context.Context, level slog.Level) bool {
+	return level >= slog.LevelInfo
+}
+
+func (h stunReadyHandler) Handle(_ context.Context, record slog.Record) error {
+	if record.Message == "natprobe: STUN servers resolved" {
+		close(h.ready)
+	}
+	return nil
+}
+
 // lanServerCase is a pair of clients around a server that sits in a
 // router's LAN as well as on the Internet.
 type lanServerCase struct {
@@ -179,8 +196,10 @@ func runLANServerCase(t *testing.T, c lanServerCase) {
 
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
+	stunReady := make(chan struct{})
+	logger := slog.New(stunReadyHandler{Handler: slog.DiscardHandler, ready: stunReady})
 	co, err := coord.NewHost(ctx, coord.HostConfig{
-		Env:    holepunch.Env{Net: lanServerNetwork{Network: core, listen: listen}},
+		Env:    holepunch.Env{Net: lanServerNetwork{Network: core, listen: listen}, Logger: logger},
 		Policy: holepunchtest.AllowAll(), Groups: []natprobe.ObserverGroup{{Bind: lanServerAddr}},
 		STUN: []string{stunAddr.String()}, Targets: c.targets,
 		Timeouts: protocol.Timeouts{HandshakeTimeoutMs: 4000, MaxRounds: 2},
@@ -189,6 +208,13 @@ func runLANServerCase(t *testing.T, c lanServerCase) {
 		t.Fatal(err)
 	}
 	defer func() { _ = co.Close() }()
+	// This topology exercises STUN-assisted paths. Wait for the background
+	// worker to publish its first resolution before opening the pair.
+	select {
+	case <-stunReady:
+	case <-ctx.Done():
+		t.Fatal("STUN resolution did not publish")
+	}
 	hosts := c.clients(n, router)
 	if hosts[1] == nil {
 		hosts[1] = n.NAT(nattest.PortRestricted()).Host()
@@ -206,7 +232,7 @@ func runLANServerCase(t *testing.T, c lanServerCase) {
 			})
 		})
 	}
-	_, pairErr := co.Pair(ctx, peers[0], peers[1], coord.PairOptions{})
+	_, pairErr := pairPeers(ctx, co, peers[0], peers[1], coord.PairOptions{})
 	wg.Wait()
 	defer func() {
 		for _, sess := range out {

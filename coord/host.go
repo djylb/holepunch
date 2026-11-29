@@ -25,16 +25,17 @@ import (
 type HostConfig struct {
 	Env    holepunch.Env
 	Policy holepunch.Policy
-	// Announce returns additional observer addresses for one peer. The shared
-	// groups are kept first. Called after authorization, outside locks.
+	// Announce returns explicit observer addresses for one peer. These
+	// addresses precede dynamic discovery. Called after authorization, outside locks.
 	//holepunch:callback
 	Announce func(context.Context, AnnounceInfo) []netip.Addr
 	// PortMapping is the default policy sent to both peers of a pair.
-	PortMapping    protocol.PortMappingPolicy
-	Base           net.PacketConn
-	PortCount      int
-	PublicAddrs    []netip.Addr
-	Groups         []natprobe.ObserverGroup
+	PortMapping protocol.PortMappingPolicy
+	Base        net.PacketConn
+	PortCount   int
+	PublicAddrs []netip.Addr
+	Groups      []natprobe.ObserverGroup
+	// STUN lists optional servers resolved and refreshed in the background.
 	STUN           []string
 	Timeouts       protocol.Timeouts
 	Limits         Limits
@@ -81,11 +82,15 @@ type PairOptions struct {
 	PreferredFamily protocol.Family
 	// PortMapping, when set, replaces HostConfig.PortMapping for this pair.
 	PortMapping *protocol.PortMappingPolicy
+	// ResponderAddresses supplies control addresses for the expected responder.
+	ResponderAddresses PeerAddresses
 }
 
 // PairResult freezes the evidence obtained by the coordinator. Arrays are
 // ordered by role, initiator first. Reported identifies final punch reports.
 type PairResult struct {
+	// SessionID is the identifier used on the signaling channel.
+	SessionID string
 	PairClass protocol.PairClass
 	Mode      protocol.SessionMode
 	Rounds    int
@@ -107,8 +112,7 @@ type HostDiag struct {
 type Host struct {
 	engine    *coordinator
 	observer  *hostObserver
-	ctx       context.Context
-	cancel    context.CancelCauseFunc
+	group     *life.Group
 	policy    holepunch.Policy
 	maxID     int
 	occupied  map[holepunch.Signal]struct{}
@@ -172,7 +176,7 @@ func startHost(ctx context.Context, cfg HostConfig) (*Host, error) {
 			_ = obs.close()
 		}
 	}()
-	ec := engineConfig{RequireDirectV2: true, Clock: cfg.Env.Clock, NoObserver: cfg.NoObserver, Targets: cfg.Targets, Timeouts: cfg.Timeouts, Limits: cfg.Limits, TTL: cfg.TTL, Budget: cfg.Budget}
+	ec := engineConfig{Clock: cfg.Env.Clock, NoObserver: cfg.NoObserver, Targets: cfg.Targets, Timeouts: cfg.Timeouts, Limits: cfg.Limits, TTL: cfg.TTL, Budget: cfg.Budget}
 	if logger := cfg.Env.Logger; logger != nil {
 		ec.Observer = func(e event) {
 			level := slog.LevelDebug
@@ -206,9 +210,8 @@ func startHost(ctx context.Context, cfg HostConfig) (*Host, error) {
 		_ = engine.Close()
 		return nil, life.Cause(ctx)
 	}
-	hctx, cancel := context.WithCancelCause(context.Background())
 	started = true
-	return &Host{ctx: hctx, cancel: cancel, engine: engine, observer: obs, policy: cfg.Policy, maxID: cfg.MaxPeerIDBytes, occupied: make(map[holepunch.Signal]struct{})}, nil
+	return &Host{group: life.New(context.Background()), engine: engine, observer: obs, policy: cfg.Policy, maxID: cfg.MaxPeerIDBytes, occupied: make(map[holepunch.Signal]struct{})}, nil
 }
 
 // Diagnose takes a detached snapshot of the host's observers.
@@ -219,115 +222,187 @@ func (h *Host) Diagnose() HostDiag {
 	return h.observer.diagnose()
 }
 
-// Pair consumes both channels, including when arguments or authorization
-// fail. It waits for protocol termination and resource cleanup before return.
-func (h *Host) Pair(ctx context.Context, a, b Peer, opt PairOptions) (res PairResult, err error) {
-	sigs := [2]holepunch.Signal{a.Signal, b.Signal}
-	var claimed [2]holepunch.Signal
-	active := false
+// PendingPair is an open pairing whose initiator can already probe.
+type PendingPair struct {
+	host  *Host
+	s     *session
+	cause error
+	done  chan struct{}
+	sigs  [2]holepunch.Signal // protected by host.mu
+}
+
+// Open authorizes both identities and attaches the initiator. The context
+// governs the whole pairing. The initiator's signal is consumed on every
+// outcome, except when already owned by this host. Join must supply the
+// signal authenticated as responder before the bind deadline.
+func (h *Host) Open(ctx context.Context, initiator Peer, responder holepunch.PeerID, opt PairOptions) (pair *PendingPair, err error) {
+	sig := initiator.Signal
+	owned, claimed := true, false
 	defer func() {
-		if active {
-			defer h.pairs.Done()
-			defer func() {
-				h.mu.Lock()
-				for _, sig := range claimed {
-					if sig != nil {
-						delete(h.occupied, sig)
-					}
-				}
-				h.mu.Unlock()
-			}()
+		if owned {
+			err = errors.Join(err, closePairSignal(sig))
 		}
-		for _, sig := range sigs {
-			if life.IsNil(sig) {
-				continue
-			}
-			var cerr error
-			pe := life.Safe("coord.signal_close", func() {
-				cerr = sig.Close()
-				if errors.Is(cerr, net.ErrClosed) {
-					cerr = nil
-				}
-			})
-			if pe != nil {
-				cerr = pe
-			}
-			if cerr != nil {
-				err = errors.Join(err, cerr)
-			}
+		if claimed && pair == nil {
+			h.releaseSignals([2]holepunch.Signal{sig})
+			h.pairs.Done()
 		}
 	}()
-	var valid [2]bool
-	for i, sig := range sigs {
-		// A comparable value containing NaN also fails to identify its map entry.
-		//goland:noinspection GoDfaConstantCondition
-		valid[i] = !life.IsNil(sig) && reflect.ValueOf(sig).Comparable() && sig == sig //nolint:gocritic,revive // A signal containing NaN cannot be looked up as a map key.
-	}
-	if valid[0] && valid[1] && sigs[0] == sigs[1] {
-		sigs[1] = nil
-		valid[1] = false
-	}
 	if h == nil || h.engine == nil {
-		return res, argumentError("pair", "uninitialized host")
+		return nil, argumentError("pair", "uninitialized host")
+	}
+	if !validPairSignal(sig) {
+		return nil, argumentError("signal", "invalid initiator signal")
 	}
 	h.mu.Lock()
-	for i, sig := range sigs {
-		if !valid[i] {
-			continue
-		}
-		if _, owned := h.occupied[sig]; owned {
-			// The existing pair retains the exclusive right to close it.
-			sigs[i] = nil
-			valid[i] = false
-		} else if !h.closed {
-			h.occupied[sig] = struct{}{}
-			claimed[i] = sig
-		}
+	if _, exists := h.occupied[sig]; exists {
+		h.mu.Unlock()
+		owned = false
+		return nil, argumentError("signal", "signal already in use")
 	}
 	if h.closed {
 		h.mu.Unlock()
-		return res, holepunch.ErrClosed
+		return nil, holepunch.ErrClosed
 	}
+	h.occupied[sig] = struct{}{}
 	h.pairs.Add(1)
-	active = true
+	claimed = true
 	h.mu.Unlock()
-	if life.IsNil(ctx) {
-		return res, argumentError("context", "missing pair context")
+	if life.IsNil(ctx) || len(initiator.ID) == 0 || len(responder) == 0 ||
+		len(initiator.ID) > h.maxID || len(responder) > h.maxID ||
+		!opt.Mode.Valid() || opt.PreferredFamily != "" && !opt.PreferredFamily.Valid() {
+		return nil, argumentError("pair", "invalid context, peer identities or options")
 	}
-	pe := life.Safe("coord.pair", func() {
-		if err = life.Cause(ctx); err != nil {
-			return
+	run, cancel := context.WithCancelCause(ctx)
+	stop := context.AfterFunc(h.group.Context(), func() { cancel(holepunch.ErrClosed) })
+	defer func() {
+		if pair == nil {
+			stop()
+			cancel(nil)
 		}
-		if !valid[0] || !valid[1] ||
-			len(a.ID) == 0 || len(b.ID) == 0 || len(a.ID) > h.maxID || len(b.ID) > h.maxID ||
-			!opt.Mode.Valid() || opt.PreferredFamily != "" && !opt.PreferredFamily.Valid() {
-			err = argumentError("pair", "invalid peer identities, signals or options")
-			return
-		}
-		res, err = h.pair(ctx, &sigs, a, b, opt)
+	}()
+	var session *session
+	panicErr := life.Safe("coord.open", func() {
+		session, err = h.openSession(run, initiator, Peer{ID: responder, Addresses: opt.ResponderAddresses}, opt)
 	})
-	if pe != nil {
-		err = pe
+	if panicErr != nil {
+		return nil, panicErr
 	}
-	return res, err
+	if err != nil {
+		return nil, err
+	}
+	var consumed bool
+	consumed, err = session.attachSignal(0, sig)
+	owned = !consumed
+	if err != nil {
+		session.finish(internalTerm(err))
+		<-session.Done()
+		if cause := context.Cause(run); cause != nil {
+			return nil, cause
+		}
+		return nil, err
+	}
+	pair = &PendingPair{host: h, s: session, done: make(chan struct{}), sigs: [2]holepunch.Signal{sig}}
+	h.group.Go("coord.pair_cleanup", func(context.Context) { pair.cleanup(run, stop, cancel) })
+	return pair, nil
 }
 
-func (h *Host) pair(parent context.Context, sigs *[2]holepunch.Signal, a, b Peer, opt PairOptions) (PairResult, error) {
-	ctx, cancel := context.WithCancelCause(parent)
-	defer cancel(nil)
-	stop := context.AfterFunc(h.ctx, func() { cancel(holepunch.ErrClosed) })
-	defer stop()
-	if h.ctx.Err() != nil {
-		return PairResult{}, holepunch.ErrClosed
+func (p *PendingPair) cleanup(run context.Context, stop func() bool, cancel context.CancelCauseFunc) {
+	defer p.host.pairs.Done()
+	defer close(p.done)
+	<-p.s.Done()
+	stop()
+	p.host.releaseSignals(p.sigs)
+	p.cause = context.Cause(run)
+	cancel(nil)
+}
+
+func (h *Host) releaseSignals(signals [2]holepunch.Signal) {
+	h.mu.Lock()
+	for _, sig := range signals {
+		delete(h.occupied, sig)
 	}
+	h.mu.Unlock()
+}
+
+func validPairSignal(sig holepunch.Signal) bool {
+	// A comparable value containing NaN cannot be looked up as a map key.
+	//goland:noinspection GoDfaConstantCondition
+	return !life.IsNil(sig) && reflect.ValueOf(sig).Comparable() && sig == sig //nolint:gocritic,revive // Comparing a signal to itself rejects NaN map keys.
+}
+
+func closePairSignal(sig holepunch.Signal) error {
+	if life.IsNil(sig) {
+		return nil
+	}
+	var err error
+	if pe := life.Safe("coord.signal_close", func() { err = sig.Close() }); pe != nil {
+		return pe
+	}
+	if errors.Is(err, net.ErrClosed) {
+		return nil
+	}
+	return err
+}
+
+// Join attaches the expected responder and waits for protocol termination
+// and cleanup. It consumes the signal unless the host already owns it.
+// Only one responder can join a pair. A rejected signal leaves the pair open.
+func (p *PendingPair) Join(sig holepunch.Signal) (PairResult, error) {
+	if p == nil || p.s == nil || !validPairSignal(sig) {
+		return PairResult{}, errors.Join(argumentError("signal", "invalid responder signal"), closePairSignal(sig))
+	}
+	h := p.host
+	h.mu.Lock()
+	if _, exists := h.occupied[sig]; exists {
+		h.mu.Unlock()
+		return PairResult{}, argumentError("signal", "signal already in use")
+	}
+	if p.sigs[1] != nil {
+		h.mu.Unlock()
+		return PairResult{}, errors.Join(argumentError("pair", "responder already joined"), closePairSignal(sig))
+	}
+	if !p.s.acquire() {
+		h.mu.Unlock()
+		<-p.done
+		result, err := p.result(nil)
+		return result, errors.Join(err, closePairSignal(sig))
+	}
+	h.occupied[sig] = struct{}{}
+	p.sigs[1] = sig
+	h.mu.Unlock()
+
+	consumed, bindErr := p.s.attachSignal(1, sig)
+	var closeErr error
+	if !consumed {
+		closeErr = closePairSignal(sig)
+	}
+	if bindErr != nil && !errors.Is(bindErr, errSessionDone) {
+		p.s.finish(internalTerm(bindErr))
+	}
+	p.s.release()
+	<-p.done
+	result, err := p.result(bindErr)
+	return result, errors.Join(err, closeErr)
+}
+
+// Abort ends the pairing and sends the reason and detail to each attached
+// peer that is still awaiting a path. It waits for cleanup and is idempotent.
+func (p *PendingPair) Abort(reason protocol.Reason, detail protocol.Detail) {
+	if p != nil && p.s != nil {
+		p.s.Abort(reason, detail)
+		<-p.done
+	}
+}
+
+func (h *Host) openSession(ctx context.Context, a, b Peer, opt PairOptions) (*session, error) {
 	pending, err := h.engine.limiter.beginAdmission()
 	if err != nil {
-		return PairResult{}, err
+		return nil, err
 	}
 	defer h.engine.limiter.leavePending(&pending)
 	keys := [2]string{string(a.ID), string(b.ID)}
 	if err := h.allow(ctx, a.ID, b.ID); err != nil {
-		return PairResult{}, err
+		return nil, err
 	}
 	opts := sessionOptions{admission: &pending, ClientKeys: keys, Parent: ctx, Mode: opt.Mode, PreferredFamily: opt.PreferredFamily}
 	if opt.PortMapping != nil {
@@ -338,7 +413,7 @@ func (h *Host) pair(parent context.Context, sigs *[2]holepunch.Signal, a, b Peer
 	if h.observer != nil {
 		spec, addrs, err := h.observer.spec(ctx)
 		if err != nil {
-			return PairResult{}, err
+			return nil, err
 		}
 		opts.InitiatorProbe, opts.ResponderProbe = &spec, &spec
 		if h.observer.announce != nil {
@@ -348,27 +423,15 @@ func (h *Host) pair(parent context.Context, sigs *[2]holepunch.Signal, a, b Peer
 		}
 	}
 	if ctx.Err() != nil {
-		return PairResult{}, life.Cause(ctx)
+		return nil, life.Cause(ctx)
 	}
-	s, err := h.engine.createSession(opts)
-	if err != nil {
-		return PairResult{}, err
-	}
-	defer func() { // Also releases ownership when an injected dependency panics.
-		select {
-		case <-s.Done():
-		default:
-			s.Abort(protocol.ReasonInternal, "pair_interrupted")
-			<-s.Done()
-		}
-	}()
-	bindErr := s.bindSignals(sigs)
-	if bindErr != nil && !errors.Is(bindErr, errSessionDone) {
-		s.finish(internalTerm(bindErr))
-	}
-	<-s.Done()
+	return h.engine.createSession(opts)
+}
+
+func (p *PendingPair) result(bindErr error) (PairResult, error) {
+	s := p.s
 	r := s.result.Load()
-	result := PairResult{PairClass: r.PairClass, Mode: r.mode, Rounds: r.roundCount, Duration: r.Timing.Closed.Sub(r.Timing.Created)}
+	result := PairResult{SessionID: r.SessionID, PairClass: r.PairClass, Mode: r.mode, Rounds: r.roundCount, Duration: r.Timing.Closed.Sub(r.Timing.Created)}
 	for i, final := range r.Clients {
 		if final != nil {
 			result.Reported[i] = true
@@ -377,8 +440,11 @@ func (h *Host) pair(parent context.Context, sigs *[2]holepunch.Signal, a, b Peer
 			result.Stats[i].Drops = maps.Clone(final.Stats.Drops)
 		}
 	}
-	if ctx.Err() != nil {
-		return result, life.Cause(ctx)
+	if r.Reason == protocol.ReasonServerShutdown && errors.Is(p.cause, holepunch.ErrClosed) {
+		return result, holepunch.ErrClosed
+	}
+	if r.Reason == protocol.ReasonCanceled && p.cause != nil {
+		return result, p.cause
 	}
 	if r.Reason != "" {
 		return result, &holepunch.Error{Reason: r.Reason, PairClass: r.PairClass, Round: r.roundCount, Detail: r.Detail, AbortedBy: r.FailedRole, Advice: r.Retry.Advice, RetryAfter: r.Retry.After, Err: errors.Join(context.Cause(s.Context()), bindErr)}
@@ -409,9 +475,9 @@ func (h *Host) Close() error {
 		h.mu.Lock()
 		h.closed = true
 		h.mu.Unlock()
-		h.cancel(holepunch.ErrClosed)
+		h.group.Fail(holepunch.ErrClosed)
 		h.pairs.Wait()
-		h.closeErr = h.engine.Close()
+		h.closeErr = errors.Join(h.group.Close(-1), h.engine.Close())
 		if h.observer != nil {
 			h.closeErr = errors.Join(h.closeErr, h.observer.close())
 		}

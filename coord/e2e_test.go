@@ -135,7 +135,7 @@ func (w *e2eWorld) punchWith(ids [2]string, hosts [2]*nattest.Host, mappers [2]h
 			sessions[i], errs[i] = holepunch.Punch(ctx, holepunch.StreamSignal(cli), holepunch.Options{ExpectRole: role, Env: holepunch.Env{Net: hosts[i]}, TransportMode: "quic", Sockets: holepunch.SocketOptions{PortMapper: mappers[i]}})
 		})
 	}
-	pair, err := w.c.Pair(ctx, peers[0], peers[1], PairOptions{})
+	pair, err := pairPeers(ctx, w.c, peers[0], peers[1], PairOptions{})
 	wg.Wait()
 	t.Cleanup(func() {
 		for _, s := range sessions {

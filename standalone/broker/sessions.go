@@ -242,7 +242,7 @@ func closeSignal(sig holepunch.Signal) {
 	}
 }
 
-// Cancel ends the rendezvous or cancels its running Pair, and waits for
+// Cancel ends the rendezvous or cancels its running pairing, and waits for
 // the two streams and the request's index entries to be released.
 func (s *Session) Cancel() { s.cancel(); <-s.done }
 
@@ -287,5 +287,11 @@ func (s *Session) run(timer *timeshim.ChanTimer) {
 	s.signals = [2]holepunch.Signal{}
 	b.mu.Unlock()
 	delivered = true
-	result, err = b.host.Pair(s.ctx, coord.Peer{ID: s.info.DialerPeer, Signal: signals[0]}, coord.Peer{ID: holepunch.PeerID(s.host.id), Signal: signals[1]}, coord.PairOptions{Mode: s.mode})
+	var pair *coord.PendingPair
+	pair, err = b.host.Open(s.ctx, coord.Peer{ID: s.info.DialerPeer, Signal: signals[0]}, holepunch.PeerID(s.host.id), coord.PairOptions{Mode: s.mode})
+	if err != nil {
+		closeSignal(signals[1])
+		return
+	}
+	result, err = pair.Join(signals[1])
 }

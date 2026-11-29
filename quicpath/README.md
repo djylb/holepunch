@@ -32,12 +32,13 @@ if err := applicationRoundTrip(ctx, direct.QUIC()); err != nil {
 direct.Confirm()
 ```
 
-`Peer` is a nonempty identifier from the authenticated signaling carrier.
+`Peer` is an optional identifier from the authenticated signaling carrier.
 Each side supplies its own identifier for the *remote* peer. `VerifyPeer` is
 optional. It receives a copy of that identifier and the SHA-256 digest of
 the certificate the peer presented. A trusted out-of-band directory can bind
 this digest to the expected identity. Without the callback, the application
-trusts the coordinator to deliver the correct pin. Distribute the result of
+trusts the coordinator to deliver the correct pin. An empty `Peer` also
+skips the callback and uses only the signaled pin. Distribute the result of
 `endpoint.LocalPin()` through the independent channel if you use one.
 
 The endpoint verifies the advertised pin on each full TLS handshake. A

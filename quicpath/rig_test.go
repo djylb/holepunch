@@ -11,7 +11,6 @@ import (
 	"net/netip"
 	"slices"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -161,7 +160,7 @@ func (r *rig) pair() ([2]holepunch.Signal, <-chan outcome[coord.PairResult]) {
 	}
 	done := make(chan outcome[coord.PairResult], 1)
 	r.wg.Go(func() {
-		v, err := r.host.Pair(r.ctx, peers[0], peers[1], coord.PairOptions{})
+		v, err := pairPeers(r.ctx, r.host, peers[0], peers[1], coord.PairOptions{})
 		done <- outcome[coord.PairResult]{v, err}
 	})
 	return client, done
@@ -323,45 +322,14 @@ func (r *rig) incoming() (quicpath.OpenFunc, <-chan outcome[*quicpath.Direct]) {
 	}, peers
 }
 
-func TestLegacyCoordinatorStopsMaintainedPath(t *testing.T) {
-	r := newRig(t, false, nil)
-	r.frame[0] = func(m protocol.Message) {
-		if start, ok := m.(*protocol.PunchStart); ok {
-			start.Control.Features = slices.DeleteFunc(start.Control.Features, func(f protocol.Feature) bool {
-				return f == protocol.FeatureDirectV2
-			})
+func pairPeers(ctx context.Context, host *coord.Host, initiator, responder coord.Peer, opt coord.PairOptions) (coord.PairResult, error) {
+	opt.ResponderAddresses = responder.Addresses
+	p, err := host.Open(ctx, initiator, responder.ID, opt)
+	if err != nil {
+		if responder.Signal != nil && responder.Signal != initiator.Signal {
+			_ = responder.Signal.Close()
 		}
+		return coord.PairResult{}, err
 	}
-	sigs, paired := r.pair()
-	peer := make(chan error, 1)
-	r.wg.Go(func() {
-		d, err := r.ep[1].Connect(r.ctx, sigs[1], r.opt[1])
-		if d != nil {
-			_ = d.Close()
-		}
-		peer <- err
-	})
-	var calls atomic.Int32
-	path := r.ep[0].Maintain(r.ctx, func(context.Context, holepunch.AttemptInfo) (holepunch.Signal, error) {
-		if calls.Add(1) != 1 {
-			return nil, errors.New("retried an incompatible coordinator")
-		}
-		return sigs[0], nil
-	}, r.opt[0])
-	t.Cleanup(func() { _ = path.Close() })
-	_, err := path.Wait(r.ctx)
-	var pe *holepunch.Error
-	if !errors.As(err, &pe) || pe.Reason != protocol.ReasonControlVersionMismatch {
-		t.Fatalf("maintained path: %v", err)
-	}
-	path.NetworkChanged()
-	if ev, ok := <-path.Events(); ok || calls.Load() != 1 {
-		t.Fatalf("version mismatch did not terminate path: event=%v attempts=%d", ev.Kind, calls.Load())
-	}
-	if err := <-peer; !errors.As(err, &pe) || pe.Reason != protocol.ReasonControlVersionMismatch {
-		t.Errorf("other endpoint missed mismatch notice: %v", err)
-	}
-	if got := <-paired; !errors.As(got.err, &pe) || pe.Reason != protocol.ReasonControlVersionMismatch {
-		t.Fatalf("coordinator missed mismatch notice: %v", got.err)
-	}
+	return p.Join(responder.Signal)
 }

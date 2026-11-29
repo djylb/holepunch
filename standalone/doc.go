@@ -7,7 +7,7 @@
 //     session description, heartbeats) that precede holepunch's own control
 //     protocol on the same TLS stream, and the AccessPolicy a session carries.
 //   - broker: the host registry and the matchmaking of dialers with hosts;
-//     it passes both dedicated signals to coord.Host.Pair.
+//     it opens the initiator with coord.Host.Open and attaches the responder with coord.PendingPair.Join.
 //   - server: the TLS front end that authenticates clients, keeps the host
 //     registration links and hands each session's stream to the broker.
 //   - client: the registration link and the dedicated signals delivered to

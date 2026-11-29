@@ -100,12 +100,12 @@ func (c *coordinator) newSession(opts sessionOptions) (*session, error) {
 		quit:            make(chan struct{}),
 		done:            make(chan struct{}),
 	}
-	features := []protocol.Feature(nil)
+	var features []protocol.Feature
 	if c.cfg.Registry != nil && !ab.NoSandwich {
-		features = []protocol.Feature{protocol.FeatureSandwich}
+		features = append(features, protocol.FeatureSandwich)
 	}
-	if c.cfg.RequireDirectV2 {
-		features = append(features, protocol.FeatureDirectV2)
+	if probes[0].Incremental && probes[1].Incremental {
+		features = append(features, protocol.FeatureLateFamily)
 	}
 	for r := range s.starts {
 		p := pol.Clone()

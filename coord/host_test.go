@@ -16,6 +16,7 @@ import (
 	"github.com/djylb/holepunch"
 	"github.com/djylb/holepunch/coord/internal/simclient"
 	"github.com/djylb/holepunch/holepunchtest"
+	"github.com/djylb/holepunch/internal/testkit"
 	"github.com/djylb/holepunch/natprobe"
 	"github.com/djylb/holepunch/nattest"
 	"github.com/djylb/holepunch/protocol"
@@ -56,7 +57,7 @@ func peerSignals(t *testing.T, ids [2]holepunch.PeerID) (p [2]Peer, local [2]hol
 	return p, local
 }
 
-func checkNoDisclosure(t *testing.T, p [2]Peer) {
+func checkNoDisclosure(t *testing.T, p ...Peer) {
 	t.Helper()
 	for _, peer := range p {
 		s := peer.Signal.(*recordedSignal)
@@ -114,7 +115,7 @@ func TestPairAuthorization(t *testing.T) {
 				cancel(denied)
 			}
 			peers, _ := peerSignals(t, ids)
-			res, err := host.Pair(run, peers[0], peers[1], PairOptions{})
+			res, err := pairPeers(run, host, peers[0], peers[1], PairOptions{})
 			if !reflect.DeepEqual(res, PairResult{}) {
 				t.Errorf("premature result: %+v", res)
 			}
@@ -147,7 +148,7 @@ func TestPairAuthorization(t *testing.T) {
 					t.Fatalf("calls %d, err %v", calls, err)
 				}
 			}
-			checkNoDisclosure(t, peers)
+			checkNoDisclosure(t, peers[:]...)
 		})
 	}
 }
@@ -169,17 +170,17 @@ func TestPairPendingAdmission(t *testing.T) {
 	ids := [2]holepunch.PeerID{{1}, {2}}
 	first, _ := peerSignals(t, ids)
 	done := make(chan error, 1)
-	go func() { _, err := host.Pair(run, first[0], first[1], PairOptions{}); done <- err }()
+	go func() { _, err := pairPeers(run, host, first[0], first[1], PairOptions{}); done <- err }()
 	select {
 	case <-entered:
 	case <-run.Done():
 		t.Fatal("policy did not start")
 	}
 	next, _ := peerSignals(t, ids)
-	if _, err := host.Pair(ctx(t), next[0], next[1], PairOptions{}); reasonOf(err) != protocol.ReasonServerBusy || calls.Load() != 1 {
+	if _, err := pairPeers(ctx(t), host, next[0], next[1], PairOptions{}); reasonOf(err) != protocol.ReasonServerBusy || calls.Load() != 1 {
 		t.Fatalf("limit: calls %d, err %v", calls.Load(), err)
 	}
-	checkNoDisclosure(t, next)
+	checkNoDisclosure(t, next[:]...)
 	stop := errors.New("revoke admission")
 	cancel(stop)
 	select {
@@ -190,7 +191,7 @@ func TestPairPendingAdmission(t *testing.T) {
 	case <-ctx(t).Done():
 		t.Fatal("admission did not finish")
 	}
-	checkNoDisclosure(t, first)
+	checkNoDisclosure(t, first[:]...)
 }
 
 func TestPairResult(t *testing.T) {
@@ -220,7 +221,7 @@ func TestPairResult(t *testing.T) {
 			}
 			done := make(chan outcome, 1)
 			go func() {
-				res, err := h.Pair(run, peers[0], peers[1], PairOptions{Mode: protocol.ModeBackground})
+				res, err := pairPeers(run, h, peers[0], peers[1], PairOptions{Mode: protocol.ModeBackground})
 				done <- outcome{res, err}
 			}()
 			var clients [2]*simclient.Client
@@ -341,7 +342,7 @@ func TestHostBorrowedBase(t *testing.T) {
 				}
 				p, signals := peerSignals(t, [2]holepunch.PeerID{{1}, {2}})
 				done := make(chan error, 1)
-				go func() { _, err := h.Pair(run, p[0], p[1], PairOptions{}); done <- err }()
+				go func() { _, err := pairPeers(run, h, p[0], p[1], PairOptions{}); done <- err }()
 				if _, err := signals[0].Recv(run); err != nil {
 					t.Fatal(err)
 				}
@@ -392,7 +393,7 @@ func TestPairPeerQuotaUsesAllIdentityBytes(t *testing.T) {
 		t.Helper()
 		p, signals := peerSignals(t, [2]holepunch.PeerID{{0xff, 0, tail}, {0xef, 0, tail}})
 		done := make(chan error, 1)
-		go func() { _, err := h.Pair(run, p[0], p[1], PairOptions{}); done <- err }()
+		go func() { _, err := pairPeers(run, h, p[0], p[1], PairOptions{}); done <- err }()
 		if _, err := signals[0].Recv(run); err != nil {
 			t.Fatalf("identity %d refused: %v", tail, err)
 		}
@@ -400,10 +401,10 @@ func TestPairPeerQuotaUsesAllIdentityBytes(t *testing.T) {
 	}
 	first, other := begin(1), begin(2)
 	p, _ := peerSignals(t, [2]holepunch.PeerID{{0xff, 0, 1}, {3}})
-	if _, err := h.Pair(run, p[0], p[1], PairOptions{}); reasonOf(err) != protocol.ReasonServerBusy {
+	if _, err := pairPeers(run, h, p[0], p[1], PairOptions{}); reasonOf(err) != protocol.ReasonServerBusy {
 		t.Fatalf("live peer's quota: %v", err)
 	}
-	checkNoDisclosure(t, p)
+	checkNoDisclosure(t, p[:]...)
 	if err := h.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -435,20 +436,17 @@ func TestHostInvalidArguments(t *testing.T) {
 		}
 	}
 	h := testHost(t, HostConfig{NoObserver: true, Policy: holepunchtest.AllowAll()})
-	for _, name := range []string{"duplicate", "nil", "typed nil", "mode", "family", "zero host"} {
+	for _, name := range []string{"nil", "typed nil", "mode", "family", "zero host"} {
 		t.Run(name, func(t *testing.T) {
-			run := ctx(t)
-			p, local := peerSignals(t, [2]holepunch.PeerID{{1}, {2}})
-			a, b := p[0], p[1]
-			options := PairOptions{}
+			peers, _ := peerSignals(t, [2]holepunch.PeerID{{1}, {2}})
+			a := peers[0]
+			var options PairOptions
 			host := h
 			switch name {
-			case "duplicate":
-				b.Signal = a.Signal
 			case "nil":
-				b.Signal = nil
+				a.Signal = nil
 			case "typed nil":
-				b.Signal = (*recordedSignal)(nil)
+				a.Signal = (*recordedSignal)(nil)
 			case "mode":
 				options.Mode = "bad"
 			case "family":
@@ -456,24 +454,15 @@ func TestHostInvalidArguments(t *testing.T) {
 			case "zero host":
 				host = &Host{}
 			}
-			if _, err := host.Pair(run, a, b, options); reasonOf(err) != protocol.ReasonInvalidArgument {
+			if _, err := host.Open(ctx(t), a, peers[1].ID, options); reasonOf(err) != protocol.ReasonInvalidArgument {
 				t.Fatal(err)
 			}
-			first := p[0].Signal.(*recordedSignal)
-			if first.closes.Load() != 1 || first.reads.Load() != 0 || first.writes.Load() != 0 {
-				t.Fatalf("first signal reads=%d writes=%d closes=%d", first.reads.Load(), first.writes.Load(), first.closes.Load())
-			}
-			if name == "duplicate" || name == "nil" || name == "typed nil" {
-				if n := p[1].Signal.(*recordedSignal).closes.Load(); n != 0 {
-					t.Fatalf("closed unrelated signal %d times", n)
-				}
-				_ = p[1].Signal.Close()
+			if a.Signal == peers[0].Signal {
+				checkNoDisclosure(t, peers[0])
 			} else {
-				checkNoDisclosure(t, p)
+				_ = peers[0].Signal.Close()
 			}
-			for _, sig := range local {
-				_ = sig.Close()
-			}
+			_ = peers[1].Signal.Close()
 		})
 	}
 }
@@ -487,32 +476,31 @@ func TestPairRejectsUnusableSignalKeys(t *testing.T) {
 	}})
 	for _, name := range []string{"slice", "interface containing slice", "NaN"} {
 		t.Run(name, func(t *testing.T) {
-			for i := range 2 {
-				peers, _ := peerSignals(t, [2]holepunch.PeerID{{1}, {2}})
-				p := peers
-				sig := p[i].Signal
-				switch name {
-				case "slice":
-					p[i].Signal = struct {
-						holepunch.Signal
-						data []byte
-					}{sig, []byte{1}}
-				case "interface containing slice":
-					p[i].Signal = struct {
-						holepunch.Signal
-						data any
-					}{sig, []byte{1}}
-				case "NaN":
-					p[i].Signal = struct {
-						holepunch.Signal
-						data float64
-					}{sig, math.NaN()}
-				}
-				if _, err := h.Pair(ctx(t), p[0], p[1], PairOptions{}); reasonOf(err) != protocol.ReasonInvalidArgument {
-					t.Fatalf("role %d: got %v, want invalid argument", i, err)
-				}
-				checkNoDisclosure(t, peers)
+			peers, _ := peerSignals(t, [2]holepunch.PeerID{{1}, {2}})
+			p := peers
+			sig := p[0].Signal
+			switch name {
+			case "slice":
+				p[0].Signal = struct {
+					holepunch.Signal
+					data []byte
+				}{sig, []byte{1}}
+			case "interface containing slice":
+				p[0].Signal = struct {
+					holepunch.Signal
+					data any
+				}{sig, []byte{1}}
+			case "NaN":
+				p[0].Signal = struct {
+					holepunch.Signal
+					data float64
+				}{sig, math.NaN()}
 			}
+			if _, err := h.Open(ctx(t), p[0], p[1].ID, PairOptions{}); reasonOf(err) != protocol.ReasonInvalidArgument {
+				t.Fatalf("got %v, want invalid argument", err)
+			}
+			checkNoDisclosure(t, peers[0])
+			_ = peers[1].Signal.Close()
 		})
 	}
 }
@@ -528,7 +516,7 @@ func TestPairAdmissionDeadline(t *testing.T) {
 	run := ctx(t)
 	peers, _ := peerSignals(t, [2]holepunch.PeerID{{1}, {2}})
 	done := make(chan error, 1)
-	go func() { _, err := h.Pair(run, peers[0], peers[1], PairOptions{}); done <- err }()
+	go func() { _, err := pairPeers(run, h, peers[0], peers[1], PairOptions{}); done <- err }()
 	select {
 	case <-entered:
 	case <-run.Done():
@@ -543,7 +531,7 @@ func TestPairAdmissionDeadline(t *testing.T) {
 	case <-run.Done():
 		t.Fatal("policy budget did not interrupt Pair")
 	}
-	checkNoDisclosure(t, peers)
+	checkNoDisclosure(t, peers[:]...)
 }
 
 type observerNetwork struct {
@@ -580,7 +568,7 @@ func TestHostRefreshesWildcardAnnouncement(t *testing.T) {
 	run, cancel := context.WithCancel(ctx(t))
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { _, err := host.Pair(run, peers[0], peers[1], PairOptions{}); done <- err }()
+	go func() { _, err := pairPeers(run, host, peers[0], peers[1], PairOptions{}); done <- err }()
 	client, err := simclient.New(signals[0], protocol.RoleInitiator, simclient.Options{})
 	if err != nil {
 		t.Fatal(err)
@@ -637,7 +625,7 @@ func TestHostPeerAnnouncementsAndMapping(t *testing.T) {
 			defer cancel()
 			done := make(chan error, 1)
 			go func() {
-				_, err := h.Pair(run, peers[0], peers[1], PairOptions{PortMapping: mapping})
+				_, err := pairPeers(run, h, peers[0], peers[1], PairOptions{PortMapping: mapping})
 				done <- err
 			}()
 			var shared []protocol.ObserverSpec
@@ -649,9 +637,9 @@ func TestHostPeerAnnouncementsAndMapping(t *testing.T) {
 				t.Cleanup(func() { _ = c.Close() })
 				start := expect[protocol.PunchStart](t, c)
 				obs := start.Probe.Observers
-				want := []netip.Addr{public, local}
+				want := []netip.Addr{public, local, linkLocal, loopback}
 				if i == 1 {
-					want = []netip.Addr{public, otherPublic, local}
+					want = []netip.Addr{public, local, otherPublic, linkLocal, loopback}
 				}
 				if len(obs) != len(want)*3 {
 					t.Fatalf("role %d observers = %v, want %v groups", i, obs, want)
@@ -683,48 +671,134 @@ func TestHostPeerAnnouncementsAndMapping(t *testing.T) {
 	}
 }
 
-func TestHostRejectsLegacyControlGeneration(t *testing.T) {
-	for _, legacy := range []string{"pong", "probe_report", "disconnect"} {
-		t.Run(legacy, func(t *testing.T) { checkLegacyControl(t, legacy) })
+func pairPeers(ctx context.Context, host *Host, initiator, responder Peer, opt PairOptions) (PairResult, error) {
+	opt.ResponderAddresses = responder.Addresses
+	p, err := host.Open(ctx, initiator, responder.ID, opt)
+	if err != nil {
+		if responder.Signal != nil && responder.Signal != initiator.Signal {
+			_ = responder.Signal.Close()
+		}
+		return PairResult{}, err
+	}
+	return p.Join(responder.Signal)
+}
+
+func TestOpenProbeAndAbort(t *testing.T) {
+	h := testHost(t, HostConfig{NoObserver: true, Policy: holepunchtest.AllowAll()})
+	peers, signals := peerSignals(t, [2]holepunch.PeerID{{1}, {2}})
+	p, err := h.Open(ctx(t), peers[0], peers[1].ID, PairOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { p.Abort(protocol.ReasonCanceled, "") })
+	client, err := simclient.New(signals[0], protocol.RoleInitiator, simclient.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	start := expect[protocol.PunchStart](t, client)
+	send(t, client, simclient.Report(*start, 1, "quic", fam(0, simclient.OpenTraits)))
+	testkit.WaitFor(t, "initiator probe with responder absent", func() bool {
+		state := p.s.Snapshot()
+		return state.Attached == [2]bool{true, false} && state.Reported[0]
+	})
+	if _, err := p.Join(peers[0].Signal); reasonOf(err) != protocol.ReasonInvalidArgument {
+		t.Fatalf("accepted duplicate signal: %v", err)
+	}
+	if n := peers[0].Signal.(*recordedSignal).closes.Load(); n != 0 {
+		t.Fatalf("duplicate Join closed initiator %d times", n)
+	}
+	const detail = "responder_unavailable"
+	p.Abort(protocol.ReasonPeerOffline, detail)
+	abort := expect[protocol.Abort](t, client)
+	if abort.Reason != protocol.ReasonPeerOffline || abort.Detail != detail || abort.SessionID != start.SessionID {
+		t.Fatalf("abort = %+v", abort)
+	}
+	result, err := p.Join(peers[1].Signal)
+	if result.SessionID != start.SessionID || reasonOf(err) != abort.Reason {
+		t.Fatalf("Join after Abort: %+v, %v", result, err)
+	}
+	checkNoDisclosure(t, peers[1])
+}
+
+type pendingSTUNNetwork struct {
+	holepunch.Network
+	lookupStarted chan struct{}
+}
+
+func (n pendingSTUNNetwork) LookupNetIP(ctx context.Context, _, _ string) ([]netip.Addr, error) {
+	close(n.lookupStarted)
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestHostStartsBeforeSTUNLookup(t *testing.T) {
+	n := nattest.NewNetwork()
+	t.Cleanup(func() { _ = n.Close() })
+	server := n.PublicHost(netip.IPv4Unspecified())
+	env := pendingSTUNNetwork{Network: server, lookupStarted: make(chan struct{})}
+	h := testHost(t, HostConfig{
+		Env: holepunch.Env{Net: env}, Policy: holepunchtest.AllowAll(),
+		PublicAddrs: server.Addrs(), STUN: []string{net.JoinHostPort("pending", "3478")},
+	})
+	select {
+	case <-env.lookupStarted:
+	case <-ctx(t).Done():
+		t.Fatal("background STUN lookup did not start")
+	}
+	peers, signals := peerSignals(t, [2]holepunch.PeerID{{1}, {2}})
+	p, err := h.Open(ctx(t), peers[0], peers[1].ID, PairOptions{})
+	_ = peers[1].Signal.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { p.Abort(protocol.ReasonCanceled, "") })
+	client, err := simclient.New(signals[0], protocol.RoleInitiator, simclient.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	if start := expect[protocol.PunchStart](t, client); len(start.Probe.STUN) != 0 {
+		t.Fatalf("unresolved STUN advertised: %v", start.Probe.STUN)
 	}
 }
 
-func checkLegacyControl(t *testing.T, legacy string) {
-	t.Helper()
-	h := testHost(t, HostConfig{NoObserver: true, Policy: holepunchtest.AllowAll()})
+func TestHostAnnounceBeforeDynamic(t *testing.T) {
+	n := nattest.NewNetwork()
+	t.Cleanup(func() { _ = n.Close() })
+	server := n.PublicHost(netip.IPv4Unspecified(), netip.IPv4Unspecified())
+	dynamic, explicit := server.Addrs()[0], server.Addrs()[1]
+	env := &observerNetwork{Network: server, ip: dynamic}
+	h := testHost(t, HostConfig{
+		Env: holepunch.Env{Net: env}, Policy: holepunchtest.AllowAll(),
+		Groups: []natprobe.ObserverGroup{{Bind: netip.IPv4Unspecified(), Slots: 2}},
+		Announce: func(_ context.Context, info AnnounceInfo) []netip.Addr {
+			if !slices.Equal(info.Shared, []netip.Addr{dynamic}) {
+				t.Errorf("shared addresses = %v", info.Shared)
+			}
+			return []netip.Addr{explicit}
+		},
+	})
 	peers, signals := peerSignals(t, [2]holepunch.PeerID{{1}, {2}})
-	done := make(chan error, 1)
-	go func() { _, err := h.Pair(ctx(t), peers[0], peers[1], PairOptions{}); done <- err }()
-	var clients [2]*simclient.Client
-	var starts [2]*protocol.PunchStart
-	for i, sig := range signals {
-		c, err := simclient.New(sig, roleOf(i), simclient.Options{NoPong: i == 0})
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = c.Close() })
-		clients[i], starts[i] = c, expect[protocol.PunchStart](t, c)
+	p, err := h.Open(ctx(t), peers[0], peers[1].ID, PairOptions{})
+	_ = peers[1].Signal.Close()
+	if err != nil {
+		t.Fatal(err)
 	}
-	switch legacy {
-	case "disconnect":
-		_ = clients[0].Close()
-		if err := <-done; reasonOf(err) != protocol.ReasonPeerOffline {
-			t.Fatalf("ordinary disconnect: %v", err)
-		}
-		return
-	case "pong":
-		send(t, clients[0], protocol.Pong{Seq: 1})
-	default:
-		rep := simclient.Report(*starts[0], 1, "quic", fam(0, simclient.OpenTraits))
-		rep.Control.Features = nil // A legacy client echoes only features it understands.
-		send(t, clients[0], rep)
+	t.Cleanup(func() { p.Abort(protocol.ReasonCanceled, "") })
+	client, err := simclient.New(signals[0], protocol.RoleInitiator, simclient.Options{})
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, c := range clients {
-		if got := expect[protocol.Abort](t, c).Reason; got != protocol.ReasonControlVersionMismatch {
-			t.Fatalf("abort: %s", got)
+	t.Cleanup(func() { _ = client.Close() })
+	observers := expect[protocol.PunchStart](t, client).Probe.Observers
+	var got []netip.Addr
+	for _, o := range observers {
+		if a := o.Addr.Addr(); !slices.Contains(got, a) {
+			got = append(got, a)
 		}
 	}
-	if err := <-done; reasonOf(err) != protocol.ReasonControlVersionMismatch {
-		t.Fatalf("host result: %v", err)
+	if !slices.Equal(got, []netip.Addr{explicit, dynamic}) {
+		t.Fatalf("announcement order = %v", got)
 	}
 }

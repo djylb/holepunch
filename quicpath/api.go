@@ -36,6 +36,8 @@ type OpenFunc func(context.Context, hp.AttemptInfo) (hp.Signal, error)
 
 // PathOptions binds local authorization and identity checks to a peer.
 type PathOptions struct {
+	// Peer is the remote identity. If empty, VerifyPeer is skipped and TLS
+	// still verifies the certificate pin carried by the authenticated signal.
 	Peer                        hp.PeerID
 	VerifyPeer                  func(hp.PeerID, [32]byte) error
 	ExpectRole                  protocol.Role
@@ -77,6 +79,10 @@ type Endpoint struct {
 func NewEndpoint(cfg EndpointConfig) (*Endpoint, error) {
 	var err error
 	cfg.Sockets.LocalAddrs, cfg.Sockets.Limits, err = socketconfig.Copy(cfg.Sockets.LocalAddrs, cfg.Sockets.MaxPaths, cfg.Sockets.Limits)
+	if err != nil {
+		return nil, invalid(err.Error())
+	}
+	cfg.Sockets.Families, err = socketconfig.Families(cfg.Sockets.Families, cfg.Sockets.LocalAddrs)
 	if err != nil {
 		return nil, invalid(err.Error())
 	}
@@ -245,9 +251,6 @@ func (e *Endpoint) pathContext(parent context.Context, opt PathOptions) (context
 	}
 	if err := life.Cause(parent); err != nil {
 		return nil, nil, err
-	}
-	if len(opt.Peer) == 0 {
-		return nil, nil, invalid("peer")
 	}
 	if opt.ExpectRole != "" && !opt.ExpectRole.IsPunch() {
 		return nil, nil, invalid("role")
@@ -421,8 +424,7 @@ func (e *Endpoint) attempt(ctx context.Context, sig hp.Signal, open OpenFunc, op
 		var session *hp.Session
 		punched = true
 		session, err = hp.Punch(attempt, input, hp.Options{
-			RequiredFeature: protocol.FeatureDirectV2,
-			Env:             e.cfg.Env, Sockets: sockets, SharedPorts: &e.ports,
+			Env: e.cfg.Env, Sockets: sockets, SharedPorts: &e.ports,
 			ExpectRole: opt.ExpectRole, Mode: info.Decided,
 			TransportMode: transportMode, TransportData: e.id.data(),
 		})

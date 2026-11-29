@@ -52,7 +52,7 @@ func TestTLSFreshHandshake(t *testing.T) {
 	var calls [2]int
 	for i, role := range []protocol.Role{protocol.RoleInitiator, protocol.RoleResponder} {
 		c, err := endpoint[i].tlsConfig(holepunch.Result{Role: role, TransportMode: transportMode, PeerTransportData: endpoint[1-i].id.data()},
-			PathOptions{VerifyPeer: func(_ holepunch.PeerID, _ [32]byte) error { calls[i]++; return nil }}, func(error) {})
+			PathOptions{Peer: holepunch.PeerID{byte(i + 1)}, VerifyPeer: func(_ holepunch.PeerID, _ [32]byte) error { calls[i]++; return nil }}, func(error) {})
 		if err != nil {
 			t.Fatal(err)
 		}

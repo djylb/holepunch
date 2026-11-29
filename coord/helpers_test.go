@@ -373,3 +373,9 @@ func waitLimit(tb testing.TB) time.Duration {
 	tb.Helper()
 	return min(testkit.WaitBound(tb), 30*time.Second)
 }
+
+func (s *session) bindSignal(role protocol.Role, signal holepunch.Signal) error {
+	r, _ := roleIndex(role)
+	_, err := s.attachSignal(r, signal)
+	return err
+}

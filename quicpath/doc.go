@@ -5,7 +5,8 @@
 // ownership of a fresh, dedicated signal. Both peers present certificates
 // and check the pin received in the authenticated signaling exchange.
 // To require an independent binding between the remote peer's identity
-// and certificate, supply [PathOptions.VerifyPeer]. [Endpoint.LocalPin]
+// and certificate, supply [PathOptions.Peer] and [PathOptions.VerifyPeer]. An
+// empty Peer uses the signaled pin alone. [Endpoint.LocalPin]
 // provides the digest to distribute through the application's trust channel.
 //
 // [Direct.QUIC] returns the connection for application streams or datagrams.

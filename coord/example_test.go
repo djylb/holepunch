@@ -9,8 +9,8 @@ import (
 )
 
 // The application's authenticated rendezvous supplies the two identities
-// and dedicated signals. Pair takes ownership of both signals on entry.
-func ExampleHost_Pair() {
+// and dedicated signals. The first peer can probe while the other joins.
+func ExampleHost_Open() {
 	serve := func(ctx context.Context, policy holepunch.Policy, left, right coord.Peer) error {
 		host, err := coord.NewHost(ctx, coord.HostConfig{Policy: policy})
 		if err != nil {
@@ -19,7 +19,12 @@ func ExampleHost_Pair() {
 			return err
 		}
 		defer func() { _ = host.Close() }()
-		result, err := host.Pair(ctx, left, right, coord.PairOptions{})
+		pair, err := host.Open(ctx, left, right.ID, coord.PairOptions{ResponderAddresses: right.Addresses})
+		if err != nil {
+			_ = right.Signal.Close()
+			return err
+		}
+		result, err := pair.Join(right.Signal)
 		if err == nil {
 			log.Printf("paired in %d rounds", result.Rounds)
 		}

@@ -321,23 +321,31 @@ func expectClosePanic(t *testing.T, err error) {
 	}
 }
 
-func TestPairSecondLinkRollsBack(t *testing.T) {
+func TestJoinAttachFailureAbortsInitiator(t *testing.T) {
 	n := nattest.NewNetwork()
 	t.Cleanup(func() { _ = n.Close() })
 	server := n.PublicHost(netip.IPv4Unspecified())
 	h := testHost(t, HostConfig{Env: holepunch.Env{Net: server}, Policy: holepunchtest.AllowAll(), Groups: []natprobe.ObserverGroup{{Bind: server.Addrs()[0]}}})
-	peers, _ := peerSignals(t, [2]holepunch.PeerID{{1}, {2}})
+	peers, signals := peerSignals(t, [2]holepunch.PeerID{{1}, {2}})
 	arm(t, fiAttach, faultinject.Error(nil), 2)
-	result, err := h.Pair(ctx(t), peers[0], peers[1], PairOptions{})
-	if !errors.Is(err, faultinject.ErrInjected) || result.Rounds != 0 || result.Reported != [2]bool{} {
+	pair, err := h.Open(ctx(t), peers[0], peers[1].ID, PairOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := simclient.New(signals[0], protocol.RoleInitiator, simclient.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = client.Close() }()
+	start := expect[protocol.PunchStart](t, client)
+	result, err := pair.Join(peers[1].Signal)
+	if !errors.Is(err, faultinject.ErrInjected) || result.SessionID != start.SessionID || result.Rounds != 0 || result.Reported != [2]bool{} {
 		t.Fatalf("second link failure: %+v, %v", result, err)
 	}
-	for _, p := range peers {
-		s := p.Signal.(*recordedSignal)
-		if writes, closes := s.writes.Load(), s.closes.Load(); writes != 0 || closes != 1 {
-			t.Fatalf("signal writes=%d closes=%d", writes, closes)
-		}
+	if abort := expect[protocol.Abort](t, client); abort.Reason != protocol.ReasonInternal || abort.SessionID != start.SessionID {
+		t.Fatalf("initiator abort: %+v", abort)
 	}
+	checkNoDisclosure(t, peers[1])
 	if st := h.engine.Stats(); st.SessionsActive != 0 || st.ActiveByKey != 0 || h.observer.reg.Len() != 0 {
 		t.Fatalf("sessions %d active keys %d routes %d", st.SessionsActive, st.ActiveByKey, h.observer.reg.Len())
 	}

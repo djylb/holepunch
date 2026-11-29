@@ -298,12 +298,12 @@ func TestIdentities(t *testing.T) {
 		}
 	}
 	c := DefaultControlSpec()
-	if c.Version != wiretype.Version || !slices.Equal(c.Features, []Feature{"sandwich", "direct_v2"}) {
+	if c.Version != wiretype.Version || !slices.Equal(c.Features, []Feature{"sandwich", "late_family"}) {
 		t.Fatalf("DefaultControlSpec = %+v", c)
 	}
 	// Unknown features (including names no implementation offers) are ignored.
-	got := AcceptFeatures([]Feature{"future", "sandwich", "rounds", "peer_seen", "sandwich"}, SupportedFeatures())
-	if !slices.Equal(got, []Feature{"sandwich"}) {
+	got := AcceptFeatures([]Feature{"future", "sandwich", "rounds", "peer_seen", "late_family", "sandwich"}, SupportedFeatures())
+	if !slices.Equal(got, []Feature{"sandwich", "late_family"}) {
 		t.Fatalf("AcceptFeatures = %v", got)
 	}
 	if AcceptFeatures(nil, SupportedFeatures()) != nil || !c.Has(FeatureSandwich) || (ControlSpec{}).Has(FeatureSandwich) {

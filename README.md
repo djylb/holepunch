@@ -58,7 +58,7 @@ go get github.com/djylb/holepunch
 | Package                                     | Contents                                                              |
 |---------------------------------------------|-----------------------------------------------------------------------|
 | `github.com/djylb/holepunch`                | client: `Punch`, `Options`, `Session`, `Result`, `Error`              |
-| `github.com/djylb/holepunch/coord`          | `Host.Pair`, authorization, observer configuration and pair metrics    |
+| `github.com/djylb/holepunch/coord`          | `Host.Open` and `PendingPair.Join`, authorization, observer configuration and pair metrics    |
 | `github.com/djylb/holepunch/natprobe`       | standalone NAT observer, observer groups and address discovery        |
 | `github.com/djylb/holepunch/plan`           | the planner contract: `Planner` and the values it reads and returns   |
 | `github.com/djylb/holepunch/portmapper`     | UPnP IGD, NAT-PMP and PCP port mapping                                |
@@ -94,20 +94,32 @@ if err != nil {
 }
 defer host.Close()
 
-// Each connection is a separate protected stream positioned after the
-// application's request header. The first peer is the initiator.
-result, err := host.Pair(ctx,
+// Each connection is a dedicated protected stream after the application header.
+pair, err := host.Open(ctx,
 	coord.Peer{ID: initiatorID, Signal: holepunch.StreamSignal(connA)},
-	coord.Peer{ID: responderID, Signal: holepunch.StreamSignal(connB)},
-	coord.PairOptions{},
+	responderID, coord.PairOptions{},
 )
+if err != nil {
+	return err
+}
+
+// The initiator can probe while the authenticated responder connects.
+connB, err := awaitResponder(ctx, responderID)
+if err != nil {
+	pair.Abort(protocol.ReasonPeerOffline, "responder_unavailable")
+	return err
+}
+result, err := pair.Join(holepunch.StreamSignal(connB))
 ```
 
-`Pair` consumes and closes both signals, including on denial or cancellation.
-It authorizes before sharing probe addresses or keys. It returns when the UDP
-protocol ends. Check `err` for its outcome and `result.Reported` to see which
-peers supplied final path and packet statistics. Application-level success is
-measured separately at the endpoints.
+`Open` authorizes both identities before sharing probe addresses or keys and
+takes ownership of the initiator's signal. Call `Join` with the expected
+responder's authenticated signal before the bind deadline. `Join` takes
+ownership of that signal and waits for the UDP protocol to finish.
+`Abort` sends a reason and detail to any attached peer awaiting a path.
+Use `result.SessionID` to correlate the outcome and `result.Reported` to see
+which peers supplied final path and packet statistics. Measure application-level
+success at the endpoints.
 
 The host binds its observers at startup. `HostConfig.BasePort` and
 `PortCount` select a port range. Use `PublicAddrs` to announce addresses
@@ -118,7 +130,8 @@ readable and writable `Base` with cleared deadlines. Its owner can use it
 again after `Host.Close()` returns.
 
 To enable third-party measurements, set `HostConfig.STUN` and enable
-`SocketOptions.ThirdPartySTUN` at the participating endpoints.
+`SocketOptions.ThirdPartySTUN` at the participating endpoints. The host
+refreshes STUN addresses in the background and advertises them after resolution.
 `HostConfig.Targets = coord.TargetsVerifiedOnly` restricts public targets
 to verified observations. A client seen only on the server's LAN can use
 that LAN with a peer on the same network. Under the default bounded target
@@ -128,8 +141,9 @@ bounded operation without measurements and requires `TargetsBounded`.
 
 ### Deliver one QUIC connection
 
-Create a `quicpath.Endpoint` for each local identity. On each side, pass
-the remote peer's authenticated, nonempty ID and its dedicated signal.
+Create a `quicpath.Endpoint` for each local identity and pass a dedicated
+signal for each connection. Set `PathOptions.Peer` to the authenticated
+remote identity when the application has one.
 `Connect` checks the local attempt policy, runs the UDP protocol, selects
 the actual role and verifies the presented certificate before returning.
 
@@ -155,14 +169,14 @@ d.Confirm()
 `roundTrip` is the application's request and response. Use
 `PathOptions.VerifyPeer` to compare the actual peer pin against an
 independently authenticated binding. Use `Endpoint.LocalPin()` to publish the
-local pin through that channel. The default trusts the coordinator to bind
-peer identities to the pins exchanged in signaling.
+local pin through that channel. With an empty `PathOptions.Peer`, the endpoint
+checks the signaled certificate pin without calling `VerifyPeer`.
 
-`coord.HostConfig.Announce` can add observer addresses for each peer.
-The host announces the shared groups first, and packs the additional addresses
-in callback order within the observer limits. For a public peer, public
-candidates are preferred among the additional addresses. Only pass a peer's
-reported server address when the control carrier reaches the host directly.
+`coord.HostConfig.Announce` returns explicit observer addresses for each peer.
+The callback receives the initiator's `Peer.Addresses` or the responder's
+`PairOptions.ResponderAddresses`. Explicit addresses, including loopback and
+link-local addresses, precede automatically discovered addresses. Only pass a
+peer's reported server address when the control carrier reaches the host directly.
 
 `HostConfig.PortMapping` sets the switches and lease limit sent to both peers.
 `PairOptions.PortMapping` can replace that policy for one pair. Each peer's
@@ -188,11 +202,6 @@ while the replacement connects. When two generations are still in use,
 `Blocked` asks the owner to release one after draining it. Other goroutines
 can call `Wait(ctx)` to borrow the current direct connection. End the
 authorization scope with `Revoke(cause)` or release the path with `Close()`.
-
-A direct-delivery generation mismatch ends the maintained intent with
-`protocol.ReasonControlVersionMismatch`. An application can continue using
-its relay and start a fresh intent after updating the participating processes.
-Run the same generation at the host and both endpoints.
 
 The [QUIC module guide](quicpath/README.md) includes the event loop and
 explicit multi-path operations.
@@ -231,7 +240,9 @@ selected path's guidance.
 - `Env` supplies the clock, network operations and logger. Zero values use
   the system clock and network with silent logging.
 - `SocketOptions` selects local addresses, interface, port, path count,
-  port mapper and probe limits. `Endpoint` shares fixed ports between
+  port mapper and probe limits. `Families` limits which UDP families can
+  probe or punch. An empty `Families` list follows `LocalAddrs` when set and
+  allows both families otherwise. `Endpoint` shares fixed ports between
   concurrent paths. If a configured port is occupied, new attempts can
   use an ephemeral port. `Endpoint.SetLocalPort` retries a configured
   port even when called with the same value.

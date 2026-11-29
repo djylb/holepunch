@@ -157,7 +157,7 @@ func (r *run) execute() {
 		for i := range peers {
 			peers[i] = coord.Peer{ID: r.sides[i].id, Signal: holepunch.StreamSignal(r.taps[i])}
 		}
-		r.res, r.pairErr = r.w.co.Pair(pairCtx, peers[0], peers[1], opt)
+		r.res, r.pairErr = pairPeers(pairCtx, r.w.co, peers[0], peers[1], opt)
 	}()
 	var wg sync.WaitGroup
 	for i := range 2 {
@@ -355,4 +355,16 @@ func (r *run) checkHandoverOpt(send bool) error {
 		}
 	}
 	return nil
+}
+
+func pairPeers(ctx context.Context, host *coord.Host, initiator, responder coord.Peer, opt coord.PairOptions) (coord.PairResult, error) {
+	opt.ResponderAddresses = responder.Addresses
+	p, err := host.Open(ctx, initiator, responder.ID, opt)
+	if err != nil {
+		if responder.Signal != nil && responder.Signal != initiator.Signal {
+			_ = responder.Signal.Close()
+		}
+		return coord.PairResult{}, err
+	}
+	return p.Join(responder.Signal)
 }

@@ -55,7 +55,7 @@ func Example() {
 			})
 		})
 	}
-	_, pairErr := host.Pair(ctx, peers[0], peers[1], coord.PairOptions{})
+	_, pairErr := pairPeers(ctx, host, peers[0], peers[1], coord.PairOptions{})
 	wg.Wait()
 	defer func() {
 		for _, s := range sessions {
@@ -135,4 +135,16 @@ func ExamplePunch() {
 	pc := sess.PacketConn()
 	_, err = pc.WriteTo([]byte("hello"), net.UDPAddrFromAddrPort(res.Path.RemoteAddr))
 	fmt.Println(res.Path.Kind, res.Path.RemoteAddr, err)
+}
+
+func pairPeers(ctx context.Context, host *coord.Host, initiator, responder coord.Peer, opt coord.PairOptions) (coord.PairResult, error) {
+	opt.ResponderAddresses = responder.Addresses
+	p, err := host.Open(ctx, initiator, responder.ID, opt)
+	if err != nil {
+		if responder.Signal != nil && responder.Signal != initiator.Signal {
+			_ = responder.Signal.Close()
+		}
+		return coord.PairResult{}, err
+	}
+	return p.Join(responder.Signal)
 }

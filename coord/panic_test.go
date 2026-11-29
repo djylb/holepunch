@@ -63,9 +63,6 @@ func TestFinishSurvivesResultPanic(t *testing.T) {
 	if ev := r.waitEvents(evInternalError, 1)[0]; ev.Detail != "coord.finish" {
 		t.Fatalf("event %+v", ev)
 	}
-	if err := s.bindSignal(protocol.RoleResponder, nil); !errors.Is(err, errInvalidConn) {
-		t.Fatalf("attach: %v", err)
-	}
 	srv, _ := netPipe(t)
 	if err := s.bindSignal(protocol.RoleResponder, holepunch.StreamSignal(srv)); !errors.Is(err, errSessionDone) {
 		t.Fatalf("attach after the end: %v", err)

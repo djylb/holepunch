@@ -91,13 +91,15 @@ func TestWarmStates(t *testing.T) {
 // The second family is measured only after both clients have received go 1.
 // A final report alone cannot register a new target: both cookies must match.
 func TestWarmFamilyAfterGo(t *testing.T) {
-	t.Run("verified", func(t *testing.T) { familyAfterGo(t, true, true) })
-	t.Run("missing cookie", func(t *testing.T) { familyAfterGo(t, true, false) })
+	t.Run("verified", func(t *testing.T) { familyAfterGo(t, true, true, true) })
+	t.Run("missing cookie", func(t *testing.T) { familyAfterGo(t, true, false, true) })
 }
 
-func TestMeasuredFamilyAfterGo(t *testing.T) { familyAfterGo(t, false, true) }
+func TestLegacyPeerKeepsSummaryFamilies(t *testing.T) { familyAfterGo(t, true, true, false) }
 
-func familyAfterGo(t *testing.T, warm, verified bool) {
+func TestMeasuredFamilyAfterGo(t *testing.T) { familyAfterGo(t, false, true, true) }
+
+func familyAfterGo(t *testing.T, warm, verified, supportsAddition bool) {
 	t.Helper()
 	n := nattest.NewNetwork()
 	defer func() { _ = n.Close() }()
@@ -133,6 +135,9 @@ func familyAfterGo(t *testing.T, warm, verified bool) {
 	for i := range clients {
 		clients[i] = newUDPClient(t, hosts[i], p.starts[i])
 		reps[i] = clients[i].familyReport(p.starts[i], u4)
+		if i == 1 && !supportsAddition {
+			reps[i].Control.Features = nil
+		}
 		rep := early(reps[i])
 		if warm && verified {
 			// Both peers have a v6 cookie, but are still measuring v6.
@@ -210,8 +215,8 @@ func familyAfterGo(t *testing.T, warm, verified bool) {
 				}
 			}
 		}
-		if found != verified || (g.AddFamily != nil) != verified {
-			t.Fatalf("round %d, target %v, verified=%v, add=%+v: %+v", g.Round, want, verified, g.AddFamily, g.Plan)
+		if wantAddition := verified && supportsAddition; found != wantAddition || (g.AddFamily != nil) != wantAddition {
+			t.Fatalf("round %d, target %v, verified=%v, supportsAddition=%v, add=%+v: %+v", g.Round, want, verified, supportsAddition, g.AddFamily, g.Plan)
 		}
 	}
 	p.s.Abort(protocol.ReasonCanceled, "")

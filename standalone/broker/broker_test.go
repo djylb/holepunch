@@ -188,7 +188,7 @@ func TestOpenJoinPair(t *testing.T) {
 	}
 	select {
 	case <-admitted:
-		t.Fatal("Host.Pair ran before both signals arrived")
+		t.Fatal("Host.Open ran before both signals arrived")
 	default:
 	}
 	if err := js.Offer(protocol.RoleResponder, host); err != nil {
@@ -200,7 +200,7 @@ func TestOpenJoinPair(t *testing.T) {
 			t.Fatal("incorrect pair identity")
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("Host.Pair did not authorize matched streams")
+		t.Fatal("Host.Open did not authorize matched streams")
 	}
 	_ = a.Close()
 	_ = b.Close()

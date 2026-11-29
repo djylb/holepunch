@@ -55,8 +55,7 @@ type engineConfig struct {
 	// Registry is the natprobe registry the sessions register their probe
 	// routes with, shared with the natprobe.Server that observes the
 	// clients. It is required unless NoObserver is set.
-	Registry        *natprobe.Registry
-	RequireDirectV2 bool
+	Registry *natprobe.Registry
 	// NoObserver runs the coordinator without natprobe, with a nil
 	// Registry: nothing is verified, so the plans may only aim Direct
 	// stages at the peer's self-reported public endpoints (at most 16, 8

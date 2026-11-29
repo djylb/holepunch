@@ -4,12 +4,13 @@
 // observer registry, the listeners it opens and the lifetime of each pair.
 // A Base socket supplied by the caller is borrowed until [Host.Close].
 //
-// [Host.Pair] takes two peers in initiator, responder order. Pass nonempty
-// identities established by the authenticated carrier and a dedicated,
-// comparable signal for each peer. Pair consumes both signals on all outcomes.
-// Authorization precedes registration and disclosure of session material.
-// The host may serve concurrent pairs. Close cancels the pairs in progress
-// and waits for cleanup.
+// [Host.Open] authorizes both authenticated identities and attaches a
+// dedicated initiator signal. The initiator can probe while the responder
+// connects. [PendingPair.Join] consumes the expected responder's dedicated
+// signal and waits for the result. Call [PendingPair.Abort] to end a pending
+// pairing with an explicit reason and detail. The opening context and the
+// bind deadline bound the wait for a responder. [Host.Close] cancels active
+// pairings and waits for cleanup. STUN addresses resolve in the background.
 //
 // [PairResult] describes the UDP protocol outcome, including final reports
 // actually received in initiator, responder order. A local QUIC handshake

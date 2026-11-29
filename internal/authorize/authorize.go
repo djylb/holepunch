@@ -25,7 +25,7 @@ func Pair(ctx context.Context, policy hp.Policy, initiator, responder hp.PeerID)
 // Attempt supplies independent copies of the peer to the policy and the
 // factory. InteractiveOnly caps the requested mode before opening the channel.
 func Attempt(ctx context.Context, policy hp.Policy, info hp.AttemptInfo, interactiveOnly bool) (hp.AttemptInfo, error) {
-	if life.IsNil(ctx) || len(info.Peer) == 0 || !info.Mode.Valid() || policy != nil && life.IsNil(policy) {
+	if life.IsNil(ctx) || !info.Mode.Valid() || policy != nil && life.IsNil(policy) {
 		return hp.AttemptInfo{}, &hp.Error{Reason: protocol.ReasonInvalidArgument, Detail: "attempt"}
 	}
 	if info.Mode == "" {

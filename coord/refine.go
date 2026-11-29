@@ -181,6 +181,12 @@ func (s *session) activateLateFamily() {
 		s.mu.Unlock()
 		return
 	}
+	for r := range 2 {
+		if !st.reports[r].Control.Has(protocol.FeatureLateFamily) {
+			s.mu.Unlock()
+			return
+		}
+	}
 	f := protocol.FamilyUDP6
 	if st.adm.pair.SharedFamilies[0] == f {
 		f = protocol.FamilyUDP4

@@ -102,50 +102,13 @@ func TestAttachOrderIndependent(t *testing.T) {
 	}
 }
 
-// TestAttachErrors: every refusal leaves the connection with the caller,
-// unread and unwritten.
-func TestAttachErrors(t *testing.T) {
+func TestAttachBothRoles(t *testing.T) {
 	r := newRig(t)
 	s := r.session(sessionOptions{})
-	srv, cli := net.Pipe()
-	defer func() { _ = srv.Close() }()
-	defer func() { _ = cli.Close() }()
-	for _, tc := range []struct {
-		role protocol.Role
-		sig  holepunch.Signal
-		want error
-	}{
-		{protocol.RoleServer, holepunch.StreamSignal(srv), errInvalidRole},
-		{protocol.RoleInitiator, nil, errInvalidConn},
-	} {
-		if err := s.bindSignal(tc.role, tc.sig); !errors.Is(err, tc.want) {
-			t.Errorf("bind: %v, want %v", err, tc.want)
-		}
-	}
-	if snap := s.Snapshot(); snap.State != stateCreated || snap.Attached != [2]bool{} {
-		t.Fatalf("state changed: %+v", snap)
-	}
-	// The caller still owns the connection: it works both ways.
-	go func() { _, _ = cli.Write([]byte("x")) }()
-	buf := make([]byte, 1)
-	if _, err := srv.Read(buf); err != nil {
-		t.Fatalf("conn unusable: %v", err)
-	}
-
-	// Different signals can bind each role once.
-	a, b := net.Pipe()
-	defer func() { _ = b.Close() }()
-	if err := s.bindSignal(protocol.RoleInitiator, holepunch.StreamSignal(a)); err != nil {
-		t.Fatal(err)
-	}
-	c, d := net.Pipe()
-	defer func() { _ = d.Close() }()
-	if err := s.bindSignal(protocol.RoleInitiator, holepunch.StreamSignal(c)); !errors.Is(err, errAlreadyAttached) {
-		t.Fatalf("second initiator: %v", err)
-	}
-	c2, _ := netPipe(t)
-	if err := s.bindSignal(protocol.RoleResponder, holepunch.StreamSignal(c2)); err != nil {
-		t.Fatal(err)
+	r.attach(s, protocol.RoleInitiator)
+	r.attach(s, protocol.RoleResponder)
+	if got := s.Snapshot().Attached; got != [2]bool{true, true} {
+		t.Fatalf("attached roles: %v", got)
 	}
 	s.Abort("bogus", "")
 	if res := r.wait(s); res.Reason != protocol.ReasonCanceled {

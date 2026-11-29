@@ -56,9 +56,13 @@ type Env struct {
 // probing budget. Each address family can have one preferred local address.
 // The zero value binds wildcard addresses on ephemeral ports for one path.
 type SocketOptions struct {
-	// LocalAddrs may name one preferred address per family. Omitted families
-	// still use their usual binding.
+	// LocalAddrs may name one preferred address per family. When Families
+	// is empty, these addresses also select the allowed families.
 	LocalAddrs []netip.Addr
+	// Families selects the allowed UDP families. An empty list infers
+	// them from LocalAddrs, or allows both when LocalAddrs is empty. A
+	// nonempty list must include the family of every LocalAddrs entry.
+	Families []protocol.Family
 	// LocalInterface selects the primary sockets' interface by name.
 	LocalInterface string
 	// PortMapper enables external mappings. Each successful session owns its releases.
@@ -80,16 +84,14 @@ type SocketOptions struct {
 // assigned by the application. Only a background offer and a local background
 // request permit the longer background probe.
 type Options struct {
-	// RequiredFeature must be offered by the coordinator when nonzero.
-	RequiredFeature protocol.Feature
-	Env             Env
-	Sockets         SocketOptions
-	SharedPorts     *SharedPorts
-	ExpectRole      protocol.Role
-	Mode            protocol.SessionMode
-	TransportMode   string
-	TransportData   []byte
-	OnProgress      func(protocol.Progress) //holepunch:callback
+	Env           Env
+	Sockets       SocketOptions
+	SharedPorts   *SharedPorts
+	ExpectRole    protocol.Role
+	Mode          protocol.SessionMode
+	TransportMode string
+	TransportData []byte
+	OnProgress    func(protocol.Progress) //holepunch:callback
 }
 
 // Punch consumes an authenticated Signal and attempts one UDP handover.
@@ -151,8 +153,6 @@ func argError(detail protocol.Detail, err error) *Error {
 // validateOptions checks and snapshots every mutable input before doing I/O.
 func validateOptions(o *Options) *Error {
 	switch {
-	case o.RequiredFeature != "" && !o.RequiredFeature.Valid():
-		return argError("required_feature", nil)
 	case protocol.CheckTransportMode(o.TransportMode) != nil:
 		return argError("transport_mode", nil)
 	case len(o.TransportData) > protocol.MaxTransportData:
@@ -172,7 +172,11 @@ func validateOptions(o *Options) *Error {
 	if err != nil {
 		return argError(protocol.Detail(err.Error()), err)
 	}
-	o.Sockets.LocalAddrs, o.Sockets.Limits = addrs, limits
+	families, err := socketconfig.Families(o.Sockets.Families, addrs)
+	if err != nil {
+		return argError("families", err)
+	}
+	o.Sockets.LocalAddrs, o.Sockets.Limits, o.Sockets.Families = addrs, limits, families
 	o.TransportData = slices.Clone(o.TransportData)
 	return nil
 }
@@ -362,11 +366,6 @@ func (rt *runtime) acceptStart(s startMsg) error {
 	}
 	if rt.opts.ExpectRole != "" && m.Role != rt.opts.ExpectRole {
 		return fail(protocol.ReasonProtocolViolation, "role", msgframe.ErrRole)
-	}
-	if feature := rt.opts.RequiredFeature; feature != "" && !m.Control.Has(feature) {
-		rt.start, rt.role, rt.startAt, rt.started = m, m.Role, s.at, true
-		rt.initCounters()
-		return fail(protocol.ReasonControlVersionMismatch, "direct_generation", nil)
 	}
 	m, _ = m.Normalize()
 	if err := rt.setupSession(m, s.at); err != nil {

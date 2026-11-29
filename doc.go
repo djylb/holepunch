@@ -18,7 +18,8 @@
 // the socket deadlines and hop limits have been restored. FilterResidual
 // lets a datagram protocol discard late authenticated handshake packets.
 //
-// SocketOptions supplies address and port preferences, optional port
+// SocketOptions supplies address and port preferences, address-family
+// restrictions, optional port
 // mapping, path count and local probe limits. Env supplies the clock,
 // network access and logger. The coordinator sets the probe and handshake
 // budgets within protocol limits. Diagnostics describes NAT observations,

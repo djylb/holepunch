@@ -330,6 +330,9 @@ func (s *Server) AppendObservers(base []protocol.ObserverSpec, shared, candidate
 	available := append(s.observersAt(protocol.FamilyUDP4, addrs), s.observersAt(protocol.FamilyUDP6, addrs)...)
 	out := slices.Clone(base)
 	for _, a := range candidates {
+		if slices.ContainsFunc(out, func(o protocol.ObserverSpec) bool { return o.Addr.Addr() == a }) {
+			continue
+		}
 		var group []protocol.ObserverSpec
 		for _, o := range available {
 			if o.Addr.Addr() == a {

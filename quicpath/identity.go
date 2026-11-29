@@ -104,7 +104,7 @@ func (e *Endpoint) tlsConfig(res hp.Result, opt PathOptions, onPinError func(err
 		switch {
 		case len(state.PeerCertificates) == 0 || subtle.ConstantTimeCompare(pin[:], want[:]) != 1:
 			cause = ErrPin
-		case opt.VerifyPeer != nil:
+		case len(opt.Peer) != 0 && opt.VerifyPeer != nil:
 			if pe := life.Safe("VerifyPeer", func() { cause = opt.VerifyPeer(slices.Clone(opt.Peer), pin) }); pe != nil {
 				cause = pe
 			}

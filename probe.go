@@ -93,6 +93,9 @@ func (rt *runtime) probePhase() error {
 	ctx := rt.g.Context()
 	var fams []*famState
 	for _, f := range []protocol.Family{protocol.FamilyUDP4, protocol.FamilyUDP6} {
+		if !rt.allowsFamily(f) {
+			continue
+		}
 		obs := nat.Observers(f, rt.start.Probe.Observers)
 		if len(obs) == 0 {
 			continue
@@ -279,7 +282,7 @@ func earlyFamilies(warm, multipath bool, acked, complete int32) int32 {
 func (rt *runtime) bindUnobserved(ctx context.Context) ([]*famState, error) {
 	var out []*famState
 	for _, fs := range rt.fams {
-		if fs.primary != nil || len(nat.Observers(fs.fam, rt.start.Probe.Observers)) > 0 {
+		if !rt.allowsFamily(fs.fam) || fs.primary != nil || len(nat.Observers(fs.fam, rt.start.Probe.Observers)) > 0 {
 			continue
 		}
 		a := rt.preferredAddr(fs.fam)
@@ -331,6 +334,10 @@ func (rt *runtime) bindSiblings(ctx context.Context, fs *famState) {
 		fs.siblings = append(fs.siblings, sib)
 		idx++
 	}
+}
+
+func (rt *runtime) allowsFamily(f protocol.Family) bool {
+	return len(rt.opts.Sockets.Families) == 0 || slices.Contains(rt.opts.Sockets.Families, f)
 }
 
 // preferredAddr is the bind address of a family's primary socket.

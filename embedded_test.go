@@ -73,7 +73,7 @@ func checkEmbeddedPair(t *testing.T, noObserver bool) {
 			})
 		})
 	}
-	_, pairErr := host.Pair(ctx, peers[0], peers[1], coord.PairOptions{})
+	_, pairErr := pairPeers(ctx, host, peers[0], peers[1], coord.PairOptions{})
 	wg.Wait()
 	for _, s := range sessions {
 		if s != nil {
@@ -88,4 +88,81 @@ func checkEmbeddedPair(t *testing.T, noObserver bool) {
 	if err := errors.Join(pairErr, errs[0], errs[1]); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestEmbeddedAddressFamilies(t *testing.T) {
+	for _, explicit := range []bool{false, true} {
+		name := "inferred"
+		if explicit {
+			name = "explicit"
+		}
+		t.Run(name, func(t *testing.T) {
+			checkEmbeddedFamilies(t, explicit)
+		})
+	}
+}
+
+func checkEmbeddedFamilies(t *testing.T, explicit bool) {
+	t.Helper()
+	run, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	n := nattest.NewNetwork()
+	defer func() { _ = n.Close() }()
+	host, err := coord.NewHost(run, coord.HostConfig{Policy: holepunchtest.AllowAll(), NoObserver: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = host.Close() }()
+	var peers [2]coord.Peer
+	var sessions [2]*holepunch.Session
+	var errs [2]error
+	var wg sync.WaitGroup
+	for i := range peers {
+		machine := n.PublicHost(netip.IPv4Unspecified(), netip.IPv6Unspecified())
+		opts := holepunch.Options{Env: holepunch.Env{Net: machine}}
+		if i == 0 {
+			opts.Env.Net = ipv4OnlyNetwork{Network: machine, t: t}
+			if explicit {
+				opts.Sockets.Families = []protocol.Family{protocol.FamilyUDP4}
+			} else {
+				opts.Sockets.LocalAddrs = machine.Addrs()[:1]
+			}
+		}
+		client, server := holepunchtest.SignalPair()
+		peers[i] = coord.Peer{ID: holepunch.PeerID{byte(i + 1)}, Signal: server}
+		wg.Go(func() { sessions[i], errs[i] = holepunch.Punch(run, client, opts) })
+	}
+	result, pairErr := pairPeers(run, host, peers[0], peers[1], coord.PairOptions{PreferredFamily: protocol.FamilyUDP6})
+	wg.Wait()
+	for i, s := range sessions {
+		if s == nil {
+			continue
+		}
+		if path := s.Result().Path; path.Family != protocol.FamilyUDP4 {
+			t.Errorf("peer %d used %v", i, path.Family)
+		}
+		for _, round := range s.Diagnostics().Rounds {
+			for _, side := range round.Sides {
+				if side.Family != protocol.FamilyUDP4 {
+					t.Errorf("peer %d received target plan for %v", i, side.Family)
+				}
+			}
+		}
+		_ = s.Close()
+	}
+	if err := errors.Join(pairErr, errs[0], errs[1]); err != nil || result.SessionID == "" {
+		t.Fatalf("pair result: %v, %v", result.SessionID, err)
+	}
+}
+
+type ipv4OnlyNetwork struct {
+	holepunch.Network
+	t *testing.T
+}
+
+func (n ipv4OnlyNetwork) ListenPacket(ctx context.Context, network string, addr netip.AddrPort, purpose string) (net.PacketConn, error) {
+	if network != "udp4" {
+		n.t.Errorf("restricted endpoint opened %v", network)
+	}
+	return n.Network.ListenPacket(ctx, network, addr, purpose)
 }

@@ -307,7 +307,7 @@ func pairStartRate(ctx context.Context, h *coord.Host, n int) (float64, error) {
 		clients = append(clients, a, b)
 		done := make(chan error, 1)
 		wg.Go(func() {
-			_, err := h.Pair(ctx, loadPeer(2*i, x), loadPeer(2*i+1, y), coord.PairOptions{})
+			_, err := pairPeers(ctx, h, loadPeer(2*i, x), loadPeer(2*i+1, y), coord.PairOptions{})
 			done <- err
 		})
 		for _, sig := range []holepunch.Signal{a, b} {
@@ -328,7 +328,7 @@ func pairStartRate(ctx context.Context, h *coord.Host, n int) (float64, error) {
 	return float64(n) / time.Since(start).Seconds(), nil
 }
 
-// TestLoadControlPlane drives scripted clients through Host.Pair in NoObserver
+// TestLoadControlPlane drives scripted clients through Host.Open in NoObserver
 // mode. It measures admission throughput, goroutines and heap per active pair,
 // dispatch latency and frame activity on idle links.
 func TestLoadControlPlane(t *testing.T) {
@@ -391,7 +391,7 @@ func TestLoadControlPlane(t *testing.T) {
 			wg.Go(func() { record(cl.run(ctx, peer, summarized, park)) })
 		}
 		wg.Go(func() {
-			_, err := h.Pair(ctx, peers[0], peers[1], coord.PairOptions{})
+			_, err := pairPeers(ctx, h, peers[0], peers[1], coord.PairOptions{})
 			if err == nil {
 				okPairs.Add(1)
 			}

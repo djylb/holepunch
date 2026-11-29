@@ -78,11 +78,9 @@ type Ping struct {
 
 // Pong answers a ping.
 type Pong struct {
-	// Generation identifies the current direct-delivery protocol before probing ends.
-	Generation   Feature `json:"generation,omitempty"`
-	Seq          uint8   `json:"seq"`            // echoed
-	HoldUs       uint32  `json:"hold_us"`        // ping read → pong written, local monotonic
-	ClientUnixMs int64   `json:"client_unix_ms"` // the client's wall clock; diagnostic only
+	Seq          uint8  `json:"seq"`            // echoed
+	HoldUs       uint32 `json:"hold_us"`        // ping read → pong written, local monotonic
+	ClientUnixMs int64  `json:"client_unix_ms"` // the client's wall clock; diagnostic only
 }
 
 // PongFor is the answer to ping p read at readAt (Frame.At) and written at
@@ -91,7 +89,7 @@ type Pong struct {
 // clock-skew diagnostics only.
 func PongFor(p Ping, readAt, now time.Time) Pong {
 	hold := max(now.Sub(readAt).Microseconds(), 0)
-	return Pong{Generation: FeatureDirectV2, Seq: p.Seq, HoldUs: uint32(min(hold, math.MaxUint32)), ClientUnixMs: now.UnixMilli()}
+	return Pong{Seq: p.Seq, HoldUs: uint32(min(hold, math.MaxUint32)), ClientUnixMs: now.UnixMilli()}
 }
 
 // ---- 2 probe_report (C→S) ----

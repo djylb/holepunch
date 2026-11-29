@@ -38,6 +38,7 @@ jobs:
             go.mod
             standalone/go.sum
             quicpath/go.sum
+            e2e/legacyclient/go.sum
       - name: gofmt
         run: |
           out=$(gofmt -l .)
@@ -102,6 +103,7 @@ jobs:
             go.mod
             standalone/go.sum
             quicpath/go.sum
+            e2e/legacyclient/go.sum
       # The load tests (-tags load, Unix only) are run by hand; vet keeps
       # them compiling.
       - name: vet load
@@ -132,6 +134,7 @@ jobs:
             go.mod
             standalone/go.sum
             quicpath/go.sum
+            e2e/legacyclient/go.sum
       - name: install tools
         run: |
           go install "$GOLANGCI_LINT"
@@ -179,6 +182,7 @@ jobs:
             go.mod
             standalone/go.sum
             quicpath/go.sum
+            e2e/legacyclient/go.sum
       - name: target
         run: |
           {

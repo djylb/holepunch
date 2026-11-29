@@ -18,9 +18,8 @@ type Feature string
 // implementation has, not features.
 const FeatureSandwich Feature = "sandwich" // execute FamilySide.sandwich
 
-// FeatureDirectV2 identifies the current direct-delivery generation, including
-// its QUIC pin encoding. It is exchanged only on the confidential signal.
-const FeatureDirectV2 Feature = "direct_v2"
+// FeatureLateFamily permits adding a verified family after the summary.
+const FeatureLateFamily Feature = "late_family"
 
 // Valid reports whether f has the feature-name syntax [a-z][a-z0-9_]{0,31}.
 func (f Feature) Valid() bool { return isName(string(f), maxFeatureName) }
@@ -41,7 +40,7 @@ func DefaultControlSpec() ControlSpec {
 
 // SupportedFeatures are the features this implementation understands.
 func SupportedFeatures() []Feature {
-	return []Feature{FeatureSandwich, FeatureDirectV2}
+	return []Feature{FeatureSandwich, FeatureLateFamily}
 }
 
 // AcceptFeatures is the client's echo: offered ∩ supported, exact match,

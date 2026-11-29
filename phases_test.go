@@ -624,6 +624,9 @@ func TestOptionChecks(t *testing.T) {
 		{"multicast address", Options{Sockets: SocketOptions{LocalAddrs: []netip.Addr{netip.MustParseAddr("ff02::1")}}}},
 		{"repeated family", Options{Sockets: SocketOptions{LocalAddrs: []netip.Addr{v4, v4.Next()}}}},
 		{"repeated mapped address", Options{Sockets: SocketOptions{LocalAddrs: []netip.Addr{netip.AddrFrom16(v4.As16()), v4}}}},
+		{"invalid family", Options{Sockets: SocketOptions{Families: []protocol.Family{"other"}}}},
+		{"duplicate families", Options{Sockets: SocketOptions{Families: []protocol.Family{protocol.FamilyUDP4, protocol.FamilyUDP4}}}},
+		{"bind outside families", Options{Sockets: SocketOptions{LocalAddrs: []netip.Addr{v4}, Families: []protocol.Family{protocol.FamilyUDP6}}}},
 		{"too many hops", Options{Sockets: SocketOptions{Limits: &protocol.Policy{LowTTLHops: make([]int, protocol.MaxLowTTLHops+1)}}}},
 		{"bad birthday", Options{Sockets: SocketOptions{Limits: &protocol.Policy{Budget: protocol.Budget{Birthday: "huge"}}}}},
 	} {

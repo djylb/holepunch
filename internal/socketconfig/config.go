@@ -37,3 +37,28 @@ func Copy(addrs []netip.Addr, maxPaths int, limits *protocol.Policy) ([]netip.Ad
 	}
 	return local, limits, nil
 }
+
+// Families snapshots explicit restrictions or derives them from local binds.
+func Families(families []protocol.Family, addrs []netip.Addr) ([]protocol.Family, error) {
+	if len(families) > 2 {
+		return nil, errors.New("families")
+	}
+	if len(families) == 0 {
+		var inferred []protocol.Family
+		for _, a := range addrs {
+			inferred = append(inferred, protocol.FamilyOf(a))
+		}
+		return inferred, nil
+	}
+	for i, f := range families {
+		if !f.Valid() || slices.Contains(families[:i], f) {
+			return nil, errors.New("families")
+		}
+	}
+	for _, a := range addrs {
+		if !slices.Contains(families, protocol.FamilyOf(a)) {
+			return nil, errors.New("families")
+		}
+	}
+	return slices.Clone(families), nil
+}
