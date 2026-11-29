@@ -11,37 +11,9 @@ import (
 	"time"
 
 	"github.com/djylb/holepunch"
-	"github.com/djylb/holepunch/internal/udpwire"
 	"github.com/djylb/holepunch/protocol"
 	"github.com/djylb/holepunch/standalone/quicpath"
 )
-
-// Verify both ends derived fresh packet keys from the actual successive starts.
-func checkSessionIsolation(t *testing.T, a, b protocol.PunchStart) {
-	t.Helper()
-	codec := func(s protocol.PunchStart, role udpwire.Role) *udpwire.Codec {
-		t.Helper()
-		c, err := udpwire.NewCodec(s.Token, s.Wire.RouteID, role, udpwire.PadPolicy{Min: s.Wire.PayloadMin, Max: s.Wire.PayloadMax}, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return c
-	}
-	p := codec(a, udpwire.RoleInitiator)
-	packet, err := p.Seal(nil, &udpwire.Header{Type: udpwire.TPunch, Role: udpwire.RoleInitiator, Seq: p.NextSeq()}, nil, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	plain := make([]byte, udpwire.MaxPlaintext)
-	var h udpwire.Header
-	var tlvs udpwire.TLVs
-	if why := codec(a, udpwire.RoleResponder).Open(packet, plain, &h, &tlvs); why != udpwire.OK {
-		t.Fatalf("packet rejected in its own session: %v", why)
-	}
-	if why := codec(b, udpwire.RoleResponder).Open(packet, plain, &h, &tlvs); why != udpwire.ErrAuth {
-		t.Fatalf("old packet under new credentials: %v", why)
-	}
-}
 
 // The embedding still implements the network contract, but this value cannot
 // serve directly as a map key for sharing the fixed UDP port.

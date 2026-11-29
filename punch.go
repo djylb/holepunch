@@ -80,6 +80,22 @@ type SocketOptions struct {
 	ExcludeOverlay bool
 }
 
+// ValidatedCopy validates the address, family, path and probing limits,
+// canonicalizes the local addresses and returns an independent copy of the
+// slices and limits. The PortMapper, if set, is shared.
+func (o SocketOptions) ValidatedCopy() (SocketOptions, error) {
+	addrs, limits, err := socketconfig.Copy(o.LocalAddrs, o.MaxPaths, o.Limits)
+	if err != nil {
+		return SocketOptions{}, err
+	}
+	families, err := socketconfig.Families(o.Families, addrs)
+	if err != nil {
+		return SocketOptions{}, err
+	}
+	o.LocalAddrs, o.Limits, o.Families = addrs, limits, families
+	return o, nil
+}
+
 // Options configures one UDP attempt. Set ExpectRole to bind it to a role
 // assigned by the application. Only a background offer and a local background
 // request permit the longer background probe.
@@ -168,15 +184,11 @@ func validateOptions(o *Options) *Error {
 	case !o.Mode.Valid():
 		return argError("mode", nil)
 	}
-	addrs, limits, err := socketconfig.Copy(o.Sockets.LocalAddrs, o.Sockets.MaxPaths, o.Sockets.Limits)
+	sockets, err := o.Sockets.ValidatedCopy()
 	if err != nil {
 		return argError(protocol.Detail(err.Error()), err)
 	}
-	families, err := socketconfig.Families(o.Sockets.Families, addrs)
-	if err != nil {
-		return argError("families", err)
-	}
-	o.Sockets.LocalAddrs, o.Sockets.Limits, o.Sockets.Families = addrs, limits, families
+	o.Sockets = sockets
 	o.TransportData = slices.Clone(o.TransportData)
 	return nil
 }
@@ -365,7 +377,7 @@ func (rt *runtime) acceptStart(s startMsg) error {
 		return fail(r, d, s.err)
 	}
 	if rt.opts.ExpectRole != "" && m.Role != rt.opts.ExpectRole {
-		return fail(protocol.ReasonProtocolViolation, "role", msgframe.ErrRole)
+		return fail(protocol.ReasonProtocolViolation, "role", ErrRole)
 	}
 	m, _ = m.Normalize()
 	if err := rt.setupSession(m, s.at); err != nil {

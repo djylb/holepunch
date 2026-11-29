@@ -5,9 +5,8 @@ import (
 	"errors"
 
 	hp "github.com/djylb/holepunch"
-	"github.com/djylb/holepunch/internal/errs"
-	"github.com/djylb/holepunch/internal/life"
 	"github.com/djylb/holepunch/protocol"
+	"github.com/djylb/holepunch/standalone/internal/errs"
 	"github.com/djylb/timeshim"
 )
 
@@ -127,7 +126,7 @@ func (r *superviseRunner[T, E]) start() {
 	r.result = results
 	p.group.Go("path-attempt", func(context.Context) {
 		var result superviseOutcome[T]
-		if err := life.Safe("deliver", func() { result.handle, result.err = p.cfg.Deliver(ctx, info) }); err != nil {
+		if err := hp.RecoverCallback("deliver", func() { result.handle, result.err = p.cfg.Deliver(ctx, info) }); err != nil {
 			result.err = err
 		}
 		results <- result
@@ -348,7 +347,7 @@ func (r *superviseRunner[T, E]) release(handle T) {
 		return
 	}
 	var err error
-	if pe := life.Safe("path.close", func() { err = handle.Close() }); pe != nil {
+	if pe := hp.RecoverCallback("path.close", func() { err = handle.Close() }); pe != nil {
 		err = pe
 	}
 	if err != nil {
@@ -358,7 +357,7 @@ func (r *superviseRunner[T, E]) release(handle T) {
 
 func (r *superviseRunner[T, E]) finish() {
 	p := r.p
-	if err := life.Safe("path.timer.stop", r.stopTimer); err != nil {
+	if err := hp.RecoverCallback("path.timer.stop", r.stopTimer); err != nil {
 		p.cleanup = errors.Join(p.cleanup, err)
 	}
 	for i := range r.slots {

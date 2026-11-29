@@ -121,7 +121,6 @@ func TestMaintainedGenerations(t *testing.T) {
 	if s1.Token == s2.Token || s1.Wire.RouteID == s2.Wire.RouteID || s1.SessionID == s2.SessionID {
 		t.Fatal("replacement reused session credentials")
 	}
-	checkSessionIsolation(t, s1, s2)
 	if !first.Confirm() || first.Confirm() {
 		t.Fatal("first evidence on the draining generation lost")
 	}

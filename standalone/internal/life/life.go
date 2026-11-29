@@ -118,6 +118,22 @@ func (g *Group) exited() {
 	g.mu.Unlock()
 }
 
+// Fail cancels the group with cause.
+func (g *Group) Fail(cause error) { g.cancel(cause) }
+
+// Cause preserves both the standard context error and the cancellation cause.
+func Cause(ctx context.Context) error {
+	err := ctx.Err()
+	if err == nil {
+		return nil
+	}
+	cause := context.Cause(ctx)
+	if cause == nil || errors.Is(err, cause) {
+		return err
+	}
+	return errors.Join(err, cause)
+}
+
 // Own registers c to be closed by Close. It returns false, without
 // registering, when c is nil or a typed nil. Once Close has begun, Own
 // closes c immediately and returns false, so a resource created during

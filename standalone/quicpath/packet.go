@@ -7,7 +7,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/djylb/holepunch/internal/life"
+	"github.com/djylb/holepunch"
 )
 
 // A real UDP socket keeps its kernel-specific batch and ECN support. For an
@@ -25,7 +25,7 @@ func transportConn(pc net.PacketConn) (net.PacketConn, error) {
 		return pc, nil
 	}
 	c := &packetConn{PacketConn: pc}
-	pe := life.Safe("quic.localAddr", func() {
+	pe := holepunch.RecoverCallback("quic.localAddr", func() {
 		if ap, ok := addrPort(pc.LocalAddr()); ok && ap.IsValid() {
 			c.local = net.UDPAddrFromAddrPort(ap)
 		}
@@ -42,7 +42,7 @@ func transportConn(pc net.PacketConn) (net.PacketConn, error) {
 func (c *packetConn) LocalAddr() net.Addr { return c.local }
 
 func (c *packetConn) ReadFrom(buf []byte) (n int, addr net.Addr, err error) {
-	pe := life.Safe("quic.read", func() {
+	pe := holepunch.RecoverCallback("quic.read", func() {
 		n, addr, err = c.PacketConn.ReadFrom(buf)
 		if err != nil {
 			return
@@ -70,7 +70,7 @@ func (c *packetConn) ReadFrom(buf []byte) (n int, addr net.Addr, err error) {
 }
 
 func (c *packetConn) WriteTo(buf []byte, addr net.Addr) (n int, err error) {
-	pe := life.Safe("quic.write", func() {
+	pe := holepunch.RecoverCallback("quic.write", func() {
 		n, err = c.PacketConn.WriteTo(buf, addr)
 		if n < 0 || n > len(buf) {
 			n = 0

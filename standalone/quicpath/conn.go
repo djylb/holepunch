@@ -12,9 +12,8 @@ import (
 	"github.com/quic-go/quic-go"
 
 	"github.com/djylb/holepunch"
-	"github.com/djylb/holepunch/internal/errs"
-	"github.com/djylb/holepunch/internal/life"
 	"github.com/djylb/holepunch/protocol"
+	"github.com/djylb/holepunch/standalone/internal/errs"
 )
 
 const (
@@ -130,7 +129,7 @@ func (d *Direct) Confirm() bool {
 		return false
 	}
 	var at time.Time
-	if pe := life.Safe("quic.confirm.clock", func() { at = d.set.owner.pathClock().Now() }); pe != nil {
+	if pe := holepunch.RecoverCallback("quic.confirm.clock", func() { at = d.set.owner.pathClock().Now() }); pe != nil {
 		d.Reject(pe)
 		return false
 	}
@@ -299,7 +298,7 @@ func (d *Direct) complete(err error) {
 // cannot prevent the subsequent releases.
 func closeResource(fn func() error) error {
 	var err error
-	if pe := life.Safe("quic.close", func() { err = fn() }); pe != nil {
+	if pe := holepunch.RecoverCallback("quic.close", func() { err = fn() }); pe != nil {
 		return pe
 	}
 	return err
@@ -309,7 +308,7 @@ func closeResource(fn func() error) error {
 // errors.
 func classify(cause error) error {
 	var err error
-	if pe := life.Safe("quic.classify", func() { err = transportCause(cause) }); pe != nil {
+	if pe := holepunch.RecoverCallback("quic.classify", func() { err = transportCause(cause) }); pe != nil {
 		return pe
 	}
 	return err

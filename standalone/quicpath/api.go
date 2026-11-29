@@ -12,11 +12,10 @@ import (
 	"time"
 
 	hp "github.com/djylb/holepunch"
-	"github.com/djylb/holepunch/internal/authorize"
-	"github.com/djylb/holepunch/internal/errs"
-	"github.com/djylb/holepunch/internal/life"
-	"github.com/djylb/holepunch/internal/socketconfig"
 	"github.com/djylb/holepunch/protocol"
+	"github.com/djylb/holepunch/standalone/internal/authorize"
+	"github.com/djylb/holepunch/standalone/internal/errs"
+	"github.com/djylb/holepunch/standalone/internal/life"
 	"github.com/djylb/timeshim"
 	"github.com/quic-go/quic-go"
 )
@@ -84,11 +83,7 @@ type Endpoint struct {
 // sockets are opened on demand when a connection is attempted.
 func NewEndpoint(cfg EndpointConfig) (*Endpoint, error) {
 	var err error
-	cfg.Sockets.LocalAddrs, cfg.Sockets.Limits, err = socketconfig.Copy(cfg.Sockets.LocalAddrs, cfg.Sockets.MaxPaths, cfg.Sockets.Limits)
-	if err != nil {
-		return nil, invalid(err.Error())
-	}
-	cfg.Sockets.Families, err = socketconfig.Families(cfg.Sockets.Families, cfg.Sockets.LocalAddrs)
+	cfg.Sockets, err = cfg.Sockets.ValidatedCopy()
 	if err != nil {
 		return nil, invalid(err.Error())
 	}
@@ -130,7 +125,7 @@ func NewEndpoint(cfg EndpointConfig) (*Endpoint, error) {
 		}
 		leaf := cfg.Certificate.Certificate[0]
 		id = &identity{cert: *cfg.Certificate, pin: sha256.Sum256(leaf)}
-	} else if p := life.Safe("endpoint.identity", func() { id, err = newIdentity(cfg.Env.Clock.Now()) }); p != nil {
+	} else if p := hp.RecoverCallback("endpoint.identity", func() { id, err = newIdentity(cfg.Env.Clock.Now()) }); p != nil {
 		return nil, p
 	}
 	if err != nil {
@@ -369,7 +364,7 @@ func closeSignal(sig hp.Signal) error {
 		return nil
 	}
 	var err error
-	if pe := life.Safe("signal.close", func() { err = sig.Close() }); pe != nil {
+	if pe := hp.RecoverCallback("signal.close", func() { err = sig.Close() }); pe != nil {
 		return pe
 	}
 	return err
@@ -403,12 +398,12 @@ func (e *Endpoint) attempt(ctx context.Context, sig hp.Signal, open OpenFunc, op
 			if !punchFailed {
 				port = 0
 			}
-			if pe := life.Safe("endpoint.failure", func() { e.failed(err, port, gen, skip) }); pe != nil {
+			if pe := hp.RecoverCallback("endpoint.failure", func() { e.failed(err, port, gen, skip) }); pe != nil {
 				err = errors.Join(err, pe)
 			}
 		}
 	}()
-	pe := life.Safe("endpoint.attempt", func() {
+	pe := hp.RecoverCallback("endpoint.attempt", func() {
 		attempt, stop := bounded(ctx, e.pathClock(), e.cfg.AttemptTimeout)
 		defer stop()
 		func() {

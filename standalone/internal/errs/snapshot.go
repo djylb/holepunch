@@ -5,7 +5,7 @@ import (
 	"errors"
 
 	hp "github.com/djylb/holepunch"
-	"github.com/djylb/holepunch/internal/life"
+	"github.com/djylb/holepunch/standalone/internal/life"
 )
 
 // Snapshot detaches the diagnostics returned by errors.As, including when an

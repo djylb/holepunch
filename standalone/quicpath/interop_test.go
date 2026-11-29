@@ -16,8 +16,6 @@ import (
 	hp "github.com/djylb/holepunch"
 	"github.com/djylb/holepunch/coord"
 	"github.com/djylb/holepunch/holepunchtest"
-	"github.com/djylb/holepunch/internal/controlwire"
-	"github.com/djylb/holepunch/internal/msgframe"
 	"github.com/djylb/holepunch/natprobe"
 	"github.com/djylb/holepunch/protocol"
 	fixture "github.com/djylb/holepunch/standalone/e2e/interopfixture"
@@ -205,18 +203,12 @@ func (s *earlySignal) Send(ctx context.Context, msg []byte) error {
 	if err := s.Signal.Send(ctx, msg); err != nil {
 		return err
 	}
-	frame, err := controlwire.ParseMessage(msg, func(typ controlwire.Type) int { return protocol.MessageType(typ).MaxPayload() })
+	message, err := holepunchtest.DecodeMessage(msg)
 	if err != nil {
 		return err
 	}
-	if protocol.MessageType(frame.Type) == protocol.MsgProbeReport {
-		report, err := msgframe.Unmarshal[protocol.ProbeReport](frame)
-		if err != nil {
-			return err
-		}
-		if report.Early {
-			s.once.Do(func() { close(s.gate) })
-		}
+	if report, ok := message.(*protocol.ProbeReport); ok && report.Early {
+		s.once.Do(func() { close(s.gate) })
 	}
 	return nil
 }

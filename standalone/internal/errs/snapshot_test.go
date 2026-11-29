@@ -6,11 +6,11 @@ import (
 	"testing"
 
 	hp "github.com/djylb/holepunch"
-	"github.com/djylb/holepunch/internal/goroutines"
+	"github.com/djylb/holepunch/holepunchtest"
 	"github.com/djylb/holepunch/protocol"
 )
 
-func TestMain(m *testing.M) { goroutines.VerifyTestMain(m) }
+func TestMain(m *testing.M) { holepunchtest.VerifyTestMain(m) }
 
 func TestWrappedSnapshotRetainsCauses(t *testing.T) {
 	cause := errors.New("mapper")

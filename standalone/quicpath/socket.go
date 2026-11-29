@@ -9,8 +9,7 @@ import (
 	"time"
 
 	"github.com/djylb/holepunch"
-	"github.com/djylb/holepunch/internal/life"
-	"github.com/djylb/holepunch/internal/netaddr"
+	"github.com/djylb/holepunch/standalone/internal/life"
 	"github.com/quic-go/quic-go"
 )
 
@@ -178,7 +177,7 @@ func addrPort(a net.Addr) (netip.AddrPort, bool) {
 	}
 	// The textual fallback only serves injected net.Addr implementations.
 	// Even a complete UDP datagram bounds the amount of text we inspect.
-	if len(address) > netaddr.MaxUDPPayload {
+	if len(address) > 1<<16-1 {
 		return netip.AddrPort{}, false
 	}
 	ap, err := netip.ParseAddrPort(address)

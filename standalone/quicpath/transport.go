@@ -11,9 +11,8 @@ import (
 	"time"
 
 	"github.com/djylb/holepunch"
-	"github.com/djylb/holepunch/internal/life"
-	"github.com/djylb/holepunch/internal/msgframe"
 	"github.com/djylb/holepunch/protocol"
+	"github.com/djylb/holepunch/standalone/internal/life"
 	"github.com/djylb/timeshim"
 	"github.com/quic-go/quic-go"
 )
@@ -26,7 +25,7 @@ const (
 )
 
 // ErrRole reports disagreement with the role assigned by the coordinator.
-var ErrRole = msgframe.ErrRole
+var ErrRole = holepunch.ErrRole
 
 // ErrNoBackup means every confirmed route uses the excluded socket and remote.
 var ErrNoBackup = errors.New("quicpath: no confirmed alternative")
@@ -197,7 +196,7 @@ func (s *TransportSet) open(parent context.Context, selectRoutes func() ([]int, 
 	if len(indices) == 0 {
 		return nil, ErrNoBackup
 	}
-	if pe := life.Safe("quic.open", func() { direct, err = s.openRoutes(parent, indices) }); pe != nil {
+	if pe := holepunch.RecoverCallback("quic.open", func() { direct, err = s.openRoutes(parent, indices) }); pe != nil {
 		return nil, pe
 	}
 	return direct, err
@@ -312,7 +311,7 @@ func (s *TransportSet) accept(ctx context.Context, indices []int) connectionResu
 	for _, i := range indices {
 		if !workers.Go("quic.accept", func(ctx context.Context) {
 			var r connectionResult
-			if pe := life.Safe("quic.accept", func() { r = s.acceptOne(ctx, i) }); pe != nil {
+			if pe := holepunch.RecoverCallback("quic.accept", func() { r = s.acceptOne(ctx, i) }); pe != nil {
 				r.err = pe
 			}
 			results <- r
@@ -333,7 +332,7 @@ func (s *TransportSet) accept(ctx context.Context, indices []int) connectionResu
 			_ = r.qc.CloseWithError(codeClosed, "closed")
 		}
 	}
-	_ = workers.Close(life.JoinTimeout)
+	_ = workers.Close(0)
 	return first
 }
 
@@ -365,7 +364,7 @@ func (s *TransportSet) listener(ctx context.Context, sock *socket, p holepunch.P
 	sock.opening = a
 	sock.mu.Unlock()
 	tr := &quic.Transport{Conn: sock.pc}
-	if pe := life.Safe("quic.listen", func() { a.ln, a.err = tr.Listen(s.tls, s.listenConfig(sock, p)) }); pe != nil {
+	if pe := holepunch.RecoverCallback("quic.listen", func() { a.ln, a.err = tr.Listen(s.tls, s.listenConfig(sock, p)) }); pe != nil {
 		a.err = pe
 	}
 	if a.err != nil {

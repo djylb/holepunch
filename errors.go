@@ -52,6 +52,9 @@ func (e *Error) Unwrap() error { return e.Err }
 // ErrClosed means the operation ended because its owning handle was closed.
 var ErrClosed = errors.New("holepunch: closed")
 
+// ErrRole means the coordinator assigned a role other than the one expected.
+var ErrRole = errors.New("holepunch: unexpected peer role")
+
 // PanicError is a panic the library recovered: reachable through Error.Err
 // (Reason internal, Detail "panic:<goroutine>"), and returned by
 // coord.Host.Close and portmapper.Mapper.Map. Its methods are
@@ -59,6 +62,12 @@ var ErrClosed = errors.New("holepunch: closed")
 // textual forms never contain it) and Unwrap (the panic value when it was an
 // error). Match it with errors.As.
 type PanicError = life.PanicError
+
+// RecoverCallback calls fn and returns a *PanicError if it panics. The name
+// identifies the callback in the error. Call it without holding locks.
+//
+//holepunch:callback
+func RecoverCallback(name string, fn func()) error { return life.Safe(name, fn) }
 
 // failure is the structured cause the runtime fails its groups with; the
 // final *Error is built from it.

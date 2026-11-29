@@ -7,9 +7,9 @@ import (
 	"time"
 
 	hp "github.com/djylb/holepunch"
-	"github.com/djylb/holepunch/internal/errs"
-	"github.com/djylb/holepunch/internal/life"
 	"github.com/djylb/holepunch/protocol"
+	"github.com/djylb/holepunch/standalone/internal/errs"
+	"github.com/djylb/holepunch/standalone/internal/life"
 	"github.com/djylb/lifecycle/backoff"
 	"github.com/djylb/timeshim"
 )
@@ -141,7 +141,7 @@ func newSupervisePath[T superviseHandle, E any](ctx context.Context, cfg supervi
 		r.mode = protocol.ModeInteractive
 	}
 	p.group.Go("path", func(context.Context) {
-		if err := life.Safe("path", r.run); err != nil {
+		if err := hp.RecoverCallback("path", r.run); err != nil {
 			p.stop(err)
 		}
 		r.finish()

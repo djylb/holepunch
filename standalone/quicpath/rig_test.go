@@ -17,16 +17,13 @@ import (
 	"github.com/djylb/holepunch"
 	"github.com/djylb/holepunch/coord"
 	"github.com/djylb/holepunch/holepunchtest"
-	"github.com/djylb/holepunch/internal/controlwire"
-	"github.com/djylb/holepunch/internal/goroutines"
-	"github.com/djylb/holepunch/internal/msgframe"
 	"github.com/djylb/holepunch/natprobe"
 	"github.com/djylb/holepunch/nattest"
 	"github.com/djylb/holepunch/protocol"
 	"github.com/djylb/holepunch/standalone/quicpath"
 )
 
-func TestMain(m *testing.M) { goroutines.VerifyTestMain(m) }
+func TestMain(m *testing.M) { holepunchtest.VerifyTestMain(m) }
 
 type rig struct {
 	ctx    context.Context
@@ -117,20 +114,12 @@ type observeSignal struct {
 }
 
 func (s *observeSignal) Send(ctx context.Context, b []byte) error {
-	f, err := controlwire.ParseMessage(b, nil)
-	if err != nil {
-		return err
-	}
-	msg, err := msgframe.Decode(f)
+	msg, err := holepunchtest.DecodeMessage(b)
 	if err != nil {
 		return err
 	}
 	s.visit(msg)
-	f, err = msgframe.Encode(msg)
-	if err != nil {
-		return err
-	}
-	out, err := controlwire.AppendFrame(nil, f)
+	out, err := holepunchtest.EncodeMessage(msg)
 	if err != nil {
 		return err
 	}

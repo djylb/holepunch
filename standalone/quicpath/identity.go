@@ -16,7 +16,6 @@ import (
 	"time"
 
 	hp "github.com/djylb/holepunch"
-	"github.com/djylb/holepunch/internal/life"
 	"github.com/djylb/holepunch/protocol"
 )
 
@@ -103,7 +102,7 @@ func (e *Endpoint) tlsConfig(res hp.Result, opt PathOptions, onPinError func(err
 		case len(state.PeerCertificates) == 0 || subtle.ConstantTimeCompare(pin[:], want[:]) != 1:
 			cause = ErrPin
 		case len(opt.Peer) != 0 && opt.VerifyPeer != nil:
-			if pe := life.Safe("VerifyPeer", func() { cause = opt.VerifyPeer(slices.Clone(opt.Peer), pin) }); pe != nil {
+			if pe := hp.RecoverCallback("VerifyPeer", func() { cause = opt.VerifyPeer(slices.Clone(opt.Peer), pin) }); pe != nil {
 				cause = pe
 			}
 			if cause != nil {

@@ -219,3 +219,26 @@ func TestSessionLengthIntervals(t *testing.T) {
 		t.Errorf("two sessions share the length range %v", ranges[0])
 	}
 }
+
+func TestPunchSessionIsolation(t *testing.T) {
+	r := newRand(77)
+	tokenA, routeA := randomSession(r)
+	tokenB, routeB := randomSession(r)
+	pad := NewPadPolicy(r)
+	p := newSessionCodec(t, tokenA, routeA, RoleInitiator, pad)
+	own := newSessionCodec(t, tokenA, routeA, RoleResponder, pad)
+	other := newSessionCodec(t, tokenB, routeB, RoleResponder, pad)
+	packet, err := p.Seal(nil, &Header{Type: TPunch, Role: RoleInitiator, Seq: p.NextSeq()}, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain := make([]byte, MaxPlaintext)
+	var h Header
+	var tlvs TLVs
+	if why := own.Open(packet, plain, &h, &tlvs); why != OK {
+		t.Fatalf("packet rejected in its own session: %v", why)
+	}
+	if why := other.Open(packet, plain, &h, &tlvs); why != ErrAuth {
+		t.Fatalf("old packet under new credentials: %v", why)
+	}
+}
