@@ -40,6 +40,9 @@ this digest to the expected identity. Without the callback, the application
 trusts the coordinator to deliver the correct pin. An empty `Peer` also
 skips the callback and uses only the signaled pin. Distribute the result of
 `endpoint.LocalPin()` through the independent channel if you use one.
+Each endpoint generates a self-signed certificate unless
+`EndpointConfig.Certificate` supplies one, such as a long-lived device
+identity whose pin the directory already knows.
 
 The endpoint verifies the advertised pin on each full TLS handshake. A
 local mismatch or `VerifyPeer` rejection ends this attempt before delivery.

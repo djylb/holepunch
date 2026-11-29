@@ -291,3 +291,21 @@ func TestTupleConflictScope(t *testing.T) {
 		t.Fatal("tuple failure persisted as a fixed-port bind failure")
 	}
 }
+
+func TestEndpointCertificate(t *testing.T) {
+	id, err := newIdentity(time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, err := NewEndpoint(EndpointConfig{ALPN: "test", Certificate: &id.cert})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = e.Close() })
+	if e.LocalPin() != id.pin {
+		t.Fatal("LocalPin does not match the supplied certificate")
+	}
+	if _, err := NewEndpoint(EndpointConfig{ALPN: "test", Certificate: &tls.Certificate{}}); err == nil {
+		t.Fatal("accepted a certificate without a leaf")
+	}
+}

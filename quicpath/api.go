@@ -3,6 +3,8 @@ package quicpath
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"crypto/tls"
 	"errors"
 	"io"
 	"slices"
@@ -22,11 +24,15 @@ import (
 // EndpointConfig configures a reusable QUIC endpoint. Zero timeouts use
 // the defaults. Negative timeouts leave the corresponding stage unlimited.
 type EndpointConfig struct {
-	Env            hp.Env
-	Policy         hp.Policy
-	Sockets        hp.SocketOptions
-	ALPN           string
-	QUIC           *quic.Config
+	Env     hp.Env
+	Policy  hp.Policy
+	Sockets hp.SocketOptions
+	ALPN    string
+	QUIC    *quic.Config
+	// Certificate is the TLS identity both directions present. Its leaf's
+	// SHA-256 is the pin LocalPin reports and the signal carries. Nil
+	// generates a fresh self-signed certificate for the endpoint.
+	Certificate    *tls.Certificate
 	OpenTimeout    time.Duration
 	AttemptTimeout time.Duration
 }
@@ -118,7 +124,13 @@ func NewEndpoint(cfg EndpointConfig) (*Endpoint, error) {
 	cfg.OpenTimeout = cmp.Or(cfg.OpenTimeout, 15*time.Second)
 	cfg.AttemptTimeout = cmp.Or(cfg.AttemptTimeout, 240*time.Second)
 	var id *identity
-	if p := life.Safe("endpoint.identity", func() { id, err = newIdentity(cfg.Env.Clock.Now()) }); p != nil {
+	if cfg.Certificate != nil {
+		if len(cfg.Certificate.Certificate) == 0 || cfg.Certificate.PrivateKey == nil {
+			return nil, invalid("certificate")
+		}
+		leaf := cfg.Certificate.Certificate[0]
+		id = &identity{cert: *cfg.Certificate, pin: sha256.Sum256(leaf)}
+	} else if p := life.Safe("endpoint.identity", func() { id, err = newIdentity(cfg.Env.Clock.Now()) }); p != nil {
 		return nil, p
 	}
 	if err != nil {
