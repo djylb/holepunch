@@ -71,8 +71,6 @@ func peerPin(data []byte) (pin [sha256.Size]byte, err error) {
 	if !ok {
 		return pin, ErrNoPin
 	}
-	// Keep the existing declaration encoding, including colon-separated hex.
-	raw = bytes.ReplaceAll(bytes.TrimSpace(raw), []byte(":"), nil)
 	if len(raw) != hex.EncodedLen(len(pin)) {
 		return pin, ErrNoPin
 	}
