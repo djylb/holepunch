@@ -58,7 +58,7 @@ type sessionResult struct {
 	// StrategyKey is the hex StrategyKey of the pair ("" when no key was
 	// derived); it contains no plain address.
 	StrategyKey string
-	Warm        [2]warmStart  // how each side started (warm starts: engineConfig.NoWarm)
+	Warm        [2]warmStart  // how each side started
 	Rounds      []roundRecord // <= 8, rescue round included
 	RTT         [2]time.Duration
 	ClockOffset [2]time.Duration // diagnostic only (pong.client_unix_ms)
@@ -101,7 +101,7 @@ func (r sessionResult) clone() sessionResult {
 	return r
 }
 
-// WarmStart is how a side of a session started (engineConfig.NoWarm).
+// WarmStart is how a side of a session started.
 type warmStart string
 
 // Warm starts.

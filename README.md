@@ -241,8 +241,8 @@ selected path's guidance.
   `Session.Diagnostics()` and `Direct.Diagnostics()` return snapshots of
   NAT observations, rounds, counters and timing.
 - `PairOptions.PreferredFamily` can favor a previously successful family
-  when fresh measurements support it. `HostConfig.NoWarm` disables warm
-  starts. Probe budgets and authorization apply on every attempt.
+  when fresh measurements support it. Probe budgets and authorization apply
+  on every attempt.
 
 ## Tools
 

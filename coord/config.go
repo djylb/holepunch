@@ -116,12 +116,12 @@ type engineConfig struct {
 	Observer func(event)
 	// Budget holds the extreme switch.
 	Budget BudgetConfig
-	// NoWarm disables starting on a first ACK and remembered EIM traits.
+	// noWarm disables starting on a first ACK and remembered EIM traits.
 	// A warm start needs a Registry, TraitsMemory, ClientKey and a fresh
 	// observation consistent with the cached public address. Independently,
 	// with dual-stack observers a completed, verified family can start while
 	// the other is still probing. Result.Warm records which evidence was used.
-	NoWarm bool
+	noWarm bool
 	// ObserveProgress also turns every accepted punch_progress into an event.
 	ObserveProgress bool
 	// OnResult receives every session's Result exactly once, after all of the

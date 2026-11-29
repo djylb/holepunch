@@ -48,7 +48,6 @@ type options struct {
 	noExtraReply  bool
 	allowExtreme  bool
 	verifiedOnly  bool
-	noWarm        bool
 	debug         bool
 }
 
@@ -81,8 +80,6 @@ func parse(args []string) (options, error) {
 	fs.BoolVar(&o.allowExtreme, "allow-extreme", false, "allow the extreme per-round budget class")
 	fs.BoolVar(&o.verifiedOnly, "verified-targets-only", false, "never aim at addresses a client only reported itself: "+
 		"a client the server sees at a private address (on the server's LAN) then connects only to peers on that LAN")
-	fs.BoolVar(&o.noWarm, "no-warm", false, "always wait for a client's probing to end, instead of planning a client the server "+
-		"has seen before on its first probe answers and the NAT traits remembered of it")
 	fs.IntVar(&o.maxSessions, "max-sessions", 0, "concurrent sessions (0: the coordinator's default)")
 	fs.DurationVar(&o.heartbeat, "heartbeat", server.DefaultHeartbeat, "heartbeat interval of the host links")
 	fs.DurationVar(&o.handshakeWait, "handshake-timeout", server.DefaultHandshakeTimeout, "bound of a client's TLS handshake and first request")
@@ -248,6 +245,6 @@ func hostConfig(o options, groups []natprobe.ObserverGroup, log *slog.Logger) co
 	return coord.HostConfig{
 		Env: holepunch.Env{Logger: log}, Policy: holepunch.PolicyFuncs{Pair: func(context.Context, holepunch.PeerID, holepunch.PeerID) error { return nil }},
 		Groups: groups, BasePort: uint16(o.probePort), PortCount: o.probePorts, STUN: o.stun, NoExtraReply: o.noExtraReply,
-		Budget: coord.BudgetConfig{AllowExtreme: o.allowExtreme}, Limits: coord.Limits{MaxSessions: o.maxSessions}, Targets: o.targets(), NoWarm: o.noWarm,
+		Budget: coord.BudgetConfig{AllowExtreme: o.allowExtreme}, Limits: coord.Limits{MaxSessions: o.maxSessions}, Targets: o.targets(),
 	}
 }

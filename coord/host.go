@@ -44,7 +44,6 @@ type HostConfig struct {
 	NoExtraReply   bool
 	NoObserver     bool
 	Targets        TargetPolicy
-	NoWarm         bool
 	Budget         BudgetConfig
 }
 
@@ -173,7 +172,7 @@ func startHost(ctx context.Context, cfg HostConfig) (*Host, error) {
 			_ = obs.close()
 		}
 	}()
-	ec := engineConfig{RequireDirectV2: true, Clock: cfg.Env.Clock, NoObserver: cfg.NoObserver, Targets: cfg.Targets, Timeouts: cfg.Timeouts, Limits: cfg.Limits, TTL: cfg.TTL, Budget: cfg.Budget, NoWarm: cfg.NoWarm}
+	ec := engineConfig{RequireDirectV2: true, Clock: cfg.Env.Clock, NoObserver: cfg.NoObserver, Targets: cfg.Targets, Timeouts: cfg.Timeouts, Limits: cfg.Limits, TTL: cfg.TTL, Budget: cfg.Budget}
 	if logger := cfg.Env.Logger; logger != nil {
 		ec.Observer = func(e event) {
 			level := slog.LevelDebug

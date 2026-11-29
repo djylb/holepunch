@@ -123,7 +123,7 @@ func familyAfterGo(t *testing.T, warm, verified bool) {
 				PortAlloc: protocol.AllocPreserving, PortAllocConf: protocol.ConfHigh}, true)
 	}
 	r := newRig(t, withRegistry(reg), func(c *engineConfig) {
-		c.NoWarm = !warm
+		c.noWarm = !warm
 		c.TraitsMemory = mem
 		c.DefaultProbe = protocol.ProbeSpec{Observers: append(srv.Observers(u4), srv.Observers(u6)...)}
 	})

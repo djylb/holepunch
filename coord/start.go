@@ -393,10 +393,10 @@ func (c *coordinator) probeSpec(role protocol.Role, opts *sessionOptions, single
 }
 
 // warmFor reports whether a client of key may start warm (not
-// engineConfig.NoWarm): the coordinator merges with natprobe, has a traits memory,
+// engineConfig.noWarm): the coordinator merges with natprobe, has a traits memory,
 // and the client a key the memory can know it by.
 func (c *coordinator) warmFor(key string, ab ablation.Set) bool {
-	return !c.cfg.NoWarm && !c.set.unverified && c.set.traits != nil && key != "" && !ab.NoMemory
+	return !c.cfg.noWarm && !c.set.unverified && c.set.traits != nil && key != "" && !ab.NoMemory
 }
 
 func (c *coordinator) incrementalFor(spec protocol.ProbeSpec) bool {
