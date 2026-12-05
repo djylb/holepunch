@@ -6,10 +6,10 @@ import (
 	"github.com/djylb/netmon"
 )
 
-// systemGateway returns the IPv4 default gateway of the host's routing
+// SystemGateway returns the IPv4 default gateway of the host's routing
 // table for the interface of local; an invalid or unspecified local selects
 // the preferred IPv4 default route.
-func systemGateway(local netip.Addr) (netip.Addr, error) {
+func SystemGateway(local netip.Addr) (netip.Addr, error) {
 	routes, err := netmon.DefaultRoutes()
 	if err != nil {
 		return netip.Addr{}, err

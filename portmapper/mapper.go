@@ -86,7 +86,7 @@ func New(cfg Config) *Mapper {
 	m.cleanup, m.stopCleanup = context.WithCancel(context.Background())
 	if m.discover == nil {
 		m.discover = func(_ context.Context, local netip.Addr) (netip.Addr, error) {
-			return systemGateway(local)
+			return SystemGateway(local)
 		}
 	}
 	return m

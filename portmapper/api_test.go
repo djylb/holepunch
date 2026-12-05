@@ -21,7 +21,7 @@ var _ portMapper = (*Mapper)(nil)
 
 // TestExportedAPI pins the exported surface to its seven symbols.
 func TestExportedAPI(t *testing.T) {
-	want := []string{"Config", "ErrNoGateway", "ErrUnsupported", "Mapper", "Mapper.Close", "Mapper.Map", "New"}
+	want := []string{"Config", "ErrNoGateway", "ErrUnsupported", "Mapper", "Mapper.Close", "Mapper.Map", "New", "SystemGateway"}
 	consts, others := testkit.ExportedNames(t)
 	got := slices.Concat(consts, others)
 	slices.Sort(got)
