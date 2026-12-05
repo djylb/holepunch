@@ -8,6 +8,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/djylb/netmon"
 )
 
 // TestWatch: Watch reports a change of the usable addresses once, ignores
@@ -41,7 +43,7 @@ func checkWatch(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		if err := watch(ctx, time.Millisecond, list, noGateway, func(a []Addr) { got <- a }); err != nil {
+		if err := watch(ctx, pollOnly, list, noRoutes, func(a []Addr) { got <- a }); err != nil {
 			t.Error(err)
 		}
 	}()
@@ -68,13 +70,13 @@ func checkWatchAfterPanic(t *testing.T) {
 	defer cancel()
 	n := 0
 	reports := 0
-	err := watch(ctx, time.Millisecond, func() ([]Addr, error) {
+	err := watch(ctx, pollOnly, func() ([]Addr, error) {
 		n++
 		if n%2 == 1 {
 			return nil, nil
 		}
 		return []Addr{{Prefix: netip.PrefixFrom(netip.IPv4Unspecified().Next(), 32), Interface: "test", Up: true, Kind: LAN}}, nil
-	}, noGateway, func([]Addr) {
+	}, noRoutes, func([]Addr) {
 		reports++
 		if reports == 1 {
 			panic("notification failed")
@@ -89,24 +91,34 @@ func checkWatchAfterPanic(t *testing.T) {
 	}
 }
 
-func noGateway() (netip.Addr, error) { return netip.Addr{}, ErrNoDefaultRoute }
+// pollOnly drives watch by a fast poll alone, without the host's
+// notifications.
+var pollOnly = netmon.WatchOptions{
+	Poll:      time.Millisecond,
+	Subscribe: func(chan<- struct{}, netmon.NotifyOptions) (func(), error) { return func() {}, nil },
+}
 
-func TestWatchGatewayChange(t *testing.T) { synctest.Test(t, checkWatchGatewayChange) }
+func noRoutes() ([]netmon.DefaultRoute, error) { return nil, nil }
 
-func checkWatchGatewayChange(t *testing.T) {
+func TestWatchRouteChange(t *testing.T) { synctest.Test(t, checkWatchRouteChange) }
+
+func checkWatchRouteChange(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
 	gw := netip.IPv4Unspecified().Next()
 	reads, notifications := 0, 0
-	err := watch(ctx, time.Millisecond, func() ([]Addr, error) { return nil, nil }, func() (netip.Addr, error) {
+	route := func(gw netip.Addr) []netmon.DefaultRoute {
+		return []netmon.DefaultRoute{{Gateway: gw, Interface: "eth0", InterfaceIndex: 2}}
+	}
+	err := watch(ctx, pollOnly, func() ([]Addr, error) { return nil, nil }, func() ([]netmon.DefaultRoute, error) {
 		reads++
 		switch reads {
 		case 1, 3:
-			return gw, nil
+			return route(gw), nil
 		case 2:
-			return netip.Addr{}, errors.New("transient failure")
+			return nil, errors.New("transient failure")
 		default:
-			return gw.Next(), nil
+			return route(gw.Next()), nil
 		}
 	}, func([]Addr) { notifications++; cancel() })
 	if err != nil || notifications != 1 || reads != 4 {

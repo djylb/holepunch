@@ -11,14 +11,16 @@
 // Container and virtual-machine bridges are LANs: traffic over them is
 // direct, between a host and its containers or machines.
 //
-// The package depends on the standard library only, starts no goroutine and
-// keeps no state.
+// The package reads the host's state with github.com/djylb/netmon. Apart from
+// Watch, it starts no goroutine and keeps no state.
 package hostaddr
 
 import (
 	"net"
 	"net/netip"
 	"strings"
+
+	"github.com/djylb/netmon"
 )
 
 // Kind is the kind of network an address is on.
@@ -72,35 +74,28 @@ func List() ([]Addr, error) {
 }
 
 // Interfaces returns the host's network interfaces and, at the same index,
-// each one's addresses with their prefixes, IPv4-mapped addresses unmapped.
-// An interface whose addresses cannot be read is listed without any.
-//
-// Where the system refuses package net's interface list — Android 11 and
-// later to ordinary apps, some sandboxes — Linux reads the addresses from a
-// netlink address dump instead, which those systems allow: every interface
-// with an address is then reported up, with the loopback and
-// point-to-point flags its addresses show and the name of its IPv4 label
-// (an IPv6-only interface has none).
-//
-//holepunch:netimpl
+// each one's addresses with their prefixes. Where the system refuses the
+// standard library's interface list (Android 11 and later to ordinary apps,
+// some sandboxes), the list comes from netmon.Interfaces: the interfaces
+// that have an address, reported up, with the loopback and point-to-point
+// flags their addresses show.
 func Interfaces() ([]net.Interface, [][]netip.Prefix, error) {
-	ifaces, err := net.Interfaces()
+	ifaces, err := netmon.Interfaces()
 	if err != nil {
-		if fi, fa, ferr := interfacesFallback(); ferr == nil {
-			return fi, fa, nil
-		}
 		return nil, nil, err
 	}
+	list, err := netmon.Addresses(ifaces)
+	if err != nil {
+		return nil, nil, err
+	}
+	at := make(map[int]int, len(ifaces)) // interface index -> position
+	for i, ifc := range ifaces {
+		at[ifc.Index] = i
+	}
 	addrs := make([][]netip.Prefix, len(ifaces))
-	for i := range ifaces {
-		list, err := ifaces[i].Addrs()
-		if err != nil {
-			continue
-		}
-		for _, a := range list {
-			if p, ok := prefixOf(a); ok {
-				addrs[i] = append(addrs[i], p)
-			}
+	for _, a := range list {
+		if i, ok := at[a.InterfaceIndex]; ok {
+			addrs[i] = append(addrs[i], a.Prefix)
 		}
 	}
 	return ifaces, addrs, nil
@@ -183,25 +178,4 @@ func inCGN(a netip.Addr) bool {
 	}
 	b := a.As4()
 	return b[0] == 100 && b[1]&0xC0 == 64
-}
-
-// prefixOf converts an interface address of package net, unmapping an
-// IPv4-mapped one.
-func prefixOf(a net.Addr) (netip.Prefix, bool) {
-	n, ok := a.(*net.IPNet)
-	if !ok {
-		return netip.Prefix{}, false
-	}
-	ip, ok := netip.AddrFromSlice(n.IP)
-	if !ok {
-		return netip.Prefix{}, false
-	}
-	ones, _ := n.Mask.Size()
-	if ip.Is4In6() {
-		ip = ip.Unmap()
-		if ones >= 96 {
-			ones -= 96
-		}
-	}
-	return netip.PrefixFrom(ip, ones), true
 }

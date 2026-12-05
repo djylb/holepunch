@@ -8,7 +8,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/djylb/holepunch/hostaddr"
 	"github.com/djylb/holepunch/internal/life"
 	"github.com/djylb/holepunch/protocol"
 	"github.com/djylb/timeshim"
@@ -87,7 +86,7 @@ func New(cfg Config) *Mapper {
 	m.cleanup, m.stopCleanup = context.WithCancel(context.Background())
 	if m.discover == nil {
 		m.discover = func(_ context.Context, local netip.Addr) (netip.Addr, error) {
-			return hostaddr.IPv4Gateway(local)
+			return systemGateway(local)
 		}
 	}
 	return m

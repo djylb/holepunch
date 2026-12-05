@@ -1,2 +1,4 @@
+github.com/djylb/netmon v0.0.0-20261205092511-f750cfaa8e52 h1:0LjBvSZM8kii56LGrFn+i9A/+UFSTIXLB73A+XTkw7c=
+github.com/djylb/netmon v0.0.0-20261205092511-f750cfaa8e52/go.mod h1:Kn82D3jNp4j43N4iesvTYsi4kzyDx8ZcEIi9Db4wg+c=
 github.com/djylb/timeshim v0.0.0-20261129010139-fb420a78a208 h1:VRHupVE4bEfCcKuNoNI+Y0jz44jQ9e3R4DSuXSNUCsE=
 github.com/djylb/timeshim v0.0.0-20261129010139-fb420a78a208/go.mod h1:btb4BaMuOhpcFZzNgd0ZiXt621fpdKjgi6uClfmtZek=

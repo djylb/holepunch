@@ -384,7 +384,7 @@ func TestTraitsPredicates(t *testing.T) {
 // internal/controlwire → std + internal/wiretype + internal/life +
 // internal/faultinject + timeshim; internal/life → std + internal/trunc;
 // internal/wiretype, internal/trunc, internal/netaddr, internal/ratelimit
-// and udpsock → std; hostaddr → std + internal/life; stun → std + internal/life + internal/ratelimit.
+// and udpsock → std; hostaddr → std + internal/life + netmon; stun → std + internal/life + internal/ratelimit.
 func TestDependencyRules(t *testing.T) {
 	const module = "github.com/djylb/holepunch"
 	allowed := map[string][]string{
@@ -397,7 +397,7 @@ func TestDependencyRules(t *testing.T) {
 		"stun":                 {module + "/internal/ratelimit", module + "/internal/life"},
 		"internal/ratelimit":   nil,
 		"udpsock":              nil,
-		"hostaddr":             {module + "/internal/life"},
+		"hostaddr":             {module + "/internal/life", "github.com/djylb/netmon"},
 	}
 	for dir, extra := range allowed {
 		files, err := filepath.Glob(filepath.Join("..", dir, "*.go"))

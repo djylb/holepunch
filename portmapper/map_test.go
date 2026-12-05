@@ -10,7 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/djylb/holepunch/hostaddr"
 	"github.com/djylb/holepunch/internal/life"
 	"github.com/djylb/holepunch/internal/testkit"
 	"github.com/djylb/holepunch/protocol"
@@ -505,13 +504,13 @@ func TestMapOutboundAddressFailures(t *testing.T) {
 }
 
 func TestMapNoGateway(t *testing.T) {
-	noRoute := func(context.Context, netip.Addr) (netip.Addr, error) { return netip.Addr{}, hostaddr.ErrNoDefaultRoute }
+	noRoute := func(context.Context, netip.Addr) (netip.Addr, error) { return netip.Addr{}, errNoDefaultRoute }
 	m := newTestMapper(t, Config{Gateway: noRoute}, testEnv{})
 	// Without a gateway PCP and NAT-PMP are not tried, and UPnP finds no
 	// device without multicast.
 	for _, p := range []protocol.PortMappingPolicy{{}, policy(0, protocol.PortMapPCP, protocol.PortMapNATPMP)} {
 		_, _, err := m.Map(context.Background(), listenLoopback(t), p)
-		if !errors.Is(err, ErrNoGateway) || !errors.Is(err, hostaddr.ErrNoDefaultRoute) {
+		if !errors.Is(err, ErrNoGateway) || !errors.Is(err, errNoDefaultRoute) {
 			t.Fatalf("Map(%+v) error = %v, want ErrNoGateway", p, err)
 		}
 	}

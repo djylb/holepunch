@@ -71,10 +71,10 @@ go get github.com/djylb/holepunch
 | `github.com/djylb/holepunch/standalone/quicpath`       | part of the standalone module: QUIC over the punched paths, with pinned peers       |
 | `github.com/djylb/holepunch/standalone/...` | separate module: a complete server and clients built on the library   |
 
-`stun`, `udpsock` and `hostaddr` have no external dependencies and are
-useful on their own. The time source is a `timeshim.Clock` from
-`github.com/djylb/timeshim`, the root module's only external dependency.
-A nil clock is the real one.
+`stun`, `udpsock` and `hostaddr` are useful on their own; `hostaddr` and the
+`portmapper` gateway lookup read the host's interfaces and routes with
+`github.com/djylb/netmon`. The time source is a `timeshim.Clock` from
+`github.com/djylb/timeshim`. A nil clock is the real one.
 
 ## Usage
 
