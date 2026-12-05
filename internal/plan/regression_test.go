@@ -584,14 +584,21 @@ func TestExtremeGate(t *testing.T) {
 // mismatch). Covers valid variant names and encoded size <= Cap.
 func TestSweepMarshal(t *testing.T) {
 	f := protocol.FamilyUDP4
-	combos := map[string][2]protocol.Traits{
-		"easy": {openTraits(f), pdfTraits(f)}, "open_x_edm": {openTraits(f), rndTraits(f)},
-		"pdf_x_seq": {pdfTraits(f), seqTraits(f)}, "pdf_x_rnd": {pdfTraits(f), rndTraits(f)},
-		"seq_x_seq": {seqTraits(f), seqTraits(f)}, "seq_x_rnd": {seqTraits(f), rndTraits(f)},
-		"rnd_x_rnd": {rndTraits(f), rndTraits(f)},
+	combos := []struct {
+		name string
+		c    [2]protocol.Traits
+	}{
+		{"easy", [2]protocol.Traits{openTraits(f), pdfTraits(f)}},
+		{"open_x_edm", [2]protocol.Traits{openTraits(f), rndTraits(f)}},
+		{"pdf_x_seq", [2]protocol.Traits{pdfTraits(f), seqTraits(f)}},
+		{"pdf_x_rnd", [2]protocol.Traits{pdfTraits(f), rndTraits(f)}},
+		{"seq_x_seq", [2]protocol.Traits{seqTraits(f), seqTraits(f)}},
+		{"seq_x_rnd", [2]protocol.Traits{seqTraits(f), rndTraits(f)}},
+		{"rnd_x_rnd", [2]protocol.Traits{rndTraits(f), rndTraits(f)}},
 	}
 	var p DefaultPlanner
-	for name, c := range combos {
+	for _, combo := range combos {
+		name, c := combo.name, combo.c
 		for _, ext := range []bool{false, true} {
 			cl := p.Classify(classifyInput(c[0], c[1]))
 			var prev []api.RoundOutcome
