@@ -91,6 +91,13 @@ func (s *session) roundInputLocked(k int, now time.Duration) plan.RoundInput {
 		FireAt:            s.fireAtLocked(a, now),
 		Mappings:          st.rounds.mappings,
 	}
+	for r := range in.LowTTL {
+		if rep := s.reportLocked(r); rep != nil {
+			for _, f := range []protocol.Family{protocol.FamilyUDP4, protocol.FamilyUDP6} {
+				in.LowTTL[r][f.Index()] = s.lowTTLOK(rep.Caps, f)
+			}
+		}
+	}
 	// The planner runs outside the lock and may write its input: nothing
 	// of it is shared with the session state.
 	return in.Clone()

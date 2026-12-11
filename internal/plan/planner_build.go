@@ -399,7 +399,7 @@ func buildSideTemplate(in input, fp familyPlan, tmpl sideTmpl, vr variant, isSpr
 			Repeats: guessRepeats, TTL: first.TTL})
 	}
 	if (in.Round == 1 || fp.Restart) && len(targets) > 0 && takesBaseline(fp, roleIdx) {
-		sb.direct = withBaseline(sb.direct, targets, tmpl.sendDelayMs)
+		sb.direct = withBaseline(sb.direct, targets, tmpl.sendDelayMs, baselineAt(tmpl, roleTemplate(vr, fp.SideA, 1-roleIdx), ttlOK))
 	}
 	if rs := resendStage(in, fp, tmpl, roleIdx, sprayIP, ttlOK, blocked); rs != nil {
 		sb.direct = append(sb.direct, *rs)

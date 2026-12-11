@@ -3,6 +3,7 @@ package plan
 import (
 	"net/netip"
 	"testing"
+	"time"
 
 	api "github.com/djylb/holepunch/plan"
 	"github.com/djylb/holepunch/protocol"
@@ -103,5 +104,92 @@ func TestSprayTTLOnWire(t *testing.T) {
 	rv, _ := variantOf(vRescue)
 	if !dec.Rescue || dec.Sides[0][0].Stages[0].TTL != rv.a.stages[0].ttl || dec.Sides[1][0].Stages[0].TTL != rv.b.stages[0].ttl || rv.b.stages[0].ttl == 0 {
 		t.Fatalf("rescue ttl: %+v", dec.Sides)
+	}
+}
+
+// TestOpenedFirstRound: when both sides may send low TTL, easy's and
+// pres's first round opens by role — the receiver's Direct packets leave at
+// the opener hop with no send delay, its normal-TTL baseline only after the
+// sender fired, and the sender follows openDelayMs later at the normal
+// TTL — so no normal-TTL packet reaches a NAT before its own client sent
+// through it. Without low TTL on either side, or with the policy off, the
+// round stays simultaneous, as it does behind one public IP, where the
+// peer's NAT is the side's own.
+func TestOpenedFirstRound(t *testing.T) {
+	f := protocol.FamilyUDP4
+	off := false
+	pairs := []struct {
+		name    string
+		a, b    protocol.Traits
+		variant string
+	}{
+		{"pdf×pdf", pdfTraits(f), withObserved(pdfTraits(f), observedFor(f, 12)), "easy_r1_direct"},
+		{"pres×pres", presTraits(f), withObserved(presTraits(f), observedFor(f, 8)), "pres_r1"},
+	}
+	var p DefaultPlanner
+	for _, c := range pairs {
+		for _, tc := range []struct {
+			name   string
+			lowTTL [2]bool
+			policy bool
+			samePI bool
+			opened bool
+		}{
+			{"both", [2]bool{true, true}, true, false, true},
+			{"initiator only", [2]bool{true, false}, true, false, false},
+			{"responder only", [2]bool{false, true}, true, false, false},
+			{"policy off", [2]bool{true, true}, false, false, false},
+			{"one public IP", [2]bool{true, true}, true, true, false},
+		} {
+			name := c.name + "/" + tc.name
+			ci := api.ClassifyInput{Initiator: view(c.a), Responder: view(c.b), Policy: protocol.Policy{Budget: protocol.DefaultBudget()},
+				Timeouts: protocol.DefaultTimeouts()}
+			if !tc.policy {
+				ci.Policy.LowTTL = &off
+			}
+			if tc.samePI {
+				ci.Pair.SamePublicIP = map[protocol.Family]bool{f: true}
+			}
+			cl := p.Classify(ci)
+			in := api.RoundInput{Round: 1, Class: cl, RTT: [2]time.Duration{40 * time.Millisecond, 40 * time.Millisecond},
+				Remaining: 58 * time.Second, D: 150 * time.Millisecond, BudgetLeft: [2]int{-1, -1},
+				Views: [2]protocol.PeerView{ci.Initiator, ci.Responder}, Policy: ci.Policy, MaxRounds: 6, HandshakeMs: 60000}
+			in.LowTTL[0][f.Index()], in.LowTTL[1][f.Index()] = tc.lowTTL[0], tc.lowTTL[1]
+			dec := p.Round(classified(in, ci))
+			if dec.Stop != "" || dec.VariantName != c.variant {
+				t.Fatalf("%s: round 1 is %q (stop %q), want %s", name, dec.VariantName, dec.Stop, c.variant)
+			}
+			var senders, openers int
+			for role := range 2 {
+				fs, peer := dec.Sides[role][0], dec.Sides[1-role][0]
+				for _, st := range fs.Stages {
+					if st.Kind != protocol.StageDirect {
+						continue
+					}
+					switch {
+					case !tc.opened && (st.TTL != 0 || fs.SendDelayMs != 0 || st.AtMs != 0):
+						t.Errorf("%s role %d: simultaneous round has %s", name, role, describe(fs))
+					case tc.opened && st.TTL == 0 && max(st.AtMs, fs.SendDelayMs) < max(peer.SendDelayMs, fs.SendDelayMs):
+						t.Errorf("%s role %d: normal-TTL Direct at %d ms before the peer fires at %d ms: %s",
+							name, role, st.AtMs, peer.SendDelayMs, describe(fs))
+					}
+				}
+				switch fs.Role {
+				case protocol.SideSender:
+					senders++
+					if fs.SendDelayMs != openDelayMs {
+						t.Errorf("%s: sender delay %d, want %d", name, fs.SendDelayMs, openDelayMs)
+					}
+				case protocol.SideReceiver:
+					openers++
+					if fs.SendDelayMs != 0 || fs.Stages[0].TTL == 0 && fs.Stages[0].AtMs < openDelayMs {
+						t.Errorf("%s: the opener does not open with low TTL first: %s", name, describe(fs))
+					}
+				}
+			}
+			if want := map[bool]int{true: 1, false: 0}[tc.opened]; senders != want || openers != want {
+				t.Errorf("%s: %d senders, %d openers, want %d each", name, senders, openers, want)
+			}
+		}
 	}
 }

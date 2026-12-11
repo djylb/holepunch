@@ -1,6 +1,8 @@
 package plan
 
 import (
+	"slices"
+
 	api "github.com/djylb/holepunch/plan"
 	"github.com/djylb/holepunch/protocol"
 )
@@ -156,6 +158,9 @@ type variant struct {
 // and an unverified family runs the variant's Direct stages only
 // (directOnly), so a variant without one does not run in it.
 func forFamily(vr variant, fp familyPlan) (variant, bool) {
+	if fp.LowTTL {
+		vr = opened(vr)
+	}
 	if vr.swapIfOpen && fp.CatA == CatOpen && fp.CatB == CatOpen {
 		vr.a, vr.b = vr.b, vr.a
 	}
@@ -164,6 +169,50 @@ func forFamily(vr variant, fp familyPlan) (variant, bool) {
 	}
 	vr = directOnly(vr)
 	return vr, vr.a.direct() || vr.b.direct()
+}
+
+// The opened first round. A NAT that keeps the local port remaps it when
+// the peer's packet reaches it before its own client sent to the peer:
+// the inbound packet leaves a connection whose reply tuple is the one the
+// outbound mapping needs (on Linux a conntrack tuple clash), so the
+// client's packets then leave from a port the peer never aims at. Both
+// sides firing together at the normal TTL race for that; easy_r1 and
+// pres_r1 lost it in about a third of the rounds between two Linux NATs.
+// When both sides can send low TTL the round opens by role instead: the B
+// side opens its own mapping with low-TTL packets, which leave its NAT and
+// expire before the peer's, and the A side follows openDelayMs later at
+// the normal TTL, which the opened mapping lets in. Without low TTL on
+// either side the round stays simultaneous: one-sided low TTL would leave
+// a normal-TTL packet first to reach the other NAT.
+const (
+	openDelayMs = 80 // the sender's delay, easy_r2's
+	openHop     = 4  // the opener's preferred hop
+)
+
+// opened returns vr as a first round opened by role, or vr unchanged for a
+// variant that does not fire both sides together at the normal TTL.
+func opened(vr variant) variant {
+	switch vr.id {
+	case vEasy1, vPres1:
+	default:
+		return vr
+	}
+	vr.a = openSide(vr.a, protocol.SideSender, openDelayMs, 0)
+	vr.b = openSide(vr.b, protocol.SideReceiver, 0, openHop)
+	return vr
+}
+
+// openSide is s with role, its send delay and its Direct stages at delay
+// with ttl.
+func openSide(s sideTmpl, role protocol.SideRole, delay uint16, ttl uint8) sideTmpl {
+	s.role, s.sendDelayMs = role, delay
+	s.stages = slices.Clone(s.stages)
+	for i, st := range s.stages {
+		if st.kind == protocol.StageDirect {
+			s.stages[i].atMs, s.stages[i].ttl = delay, ttl
+		}
+	}
+	return s
 }
 
 // directOnly is vr in a family the server could not verify: its

@@ -132,7 +132,7 @@ func TestRound1Baseline(t *testing.T) {
 								continue // the OPEN side only replies, by design
 							}
 							peer, _ := findFamily(in.Views[1-role], fp.Family)
-							checkBaseline(t, fmt.Sprintf("%s/%s/%s role %d", name, fp.Family, dec.VariantName, role), fs, peer)
+							checkBaseline(t, fmt.Sprintf("%s/%s/%s role %d", name, fp.Family, dec.VariantName, role), fs, dec.Sides[1-role][fi], peer)
 							runs++
 						}
 					}
@@ -151,7 +151,9 @@ func TestRound1Baseline(t *testing.T) {
 // sockets — the peer's observed endpoint first — with at least D(3) a
 // target and plainPackets in all. Direct stages go out from every round
 // socket, the primary first.
-func checkBaseline(t *testing.T, name string, fs protocol.FamilySide, peer protocol.FamilyView) {
+// A side that opens with low TTL while its peer sends later fires its
+// baseline after the peer did (baselineAt), never before the peer's delay.
+func checkBaseline(t *testing.T, name string, fs, peerSide protocol.FamilySide, peer protocol.FamilyView) {
 	t.Helper()
 	var want []netip.AddrPort
 	for _, e := range peer.Endpoints {
@@ -163,9 +165,19 @@ func checkBaseline(t *testing.T, name string, fs protocol.FamilySide, peer proto
 		t.Errorf("%s: the side only replies: %s", name, describe(fs))
 		return
 	}
+	by := fs.SendDelayMs
+	opener := peerSide.SendDelayMs > fs.SendDelayMs && !slices.ContainsFunc(fs.Stages, func(st protocol.Stage) bool {
+		return st.Kind == protocol.StageDirect && st.TTL == 0 && st.AtMs <= fs.SendDelayMs
+	})
+	if opener {
+		by = 2 * peerSide.SendDelayMs
+	}
 	for _, st := range fs.Stages {
-		if st.Kind != protocol.StageDirect || st.TTL != 0 || st.AtMs > fs.SendDelayMs || !slices.Contains(st.Targets, peer.Traits.Observed) {
+		if st.Kind != protocol.StageDirect || st.TTL != 0 || st.AtMs > by || !slices.Contains(st.Targets, peer.Traits.Observed) {
 			continue
+		}
+		if opener && st.AtMs < peerSide.SendDelayMs {
+			t.Errorf("%s: the low-TTL opener's baseline fires at %d ms, before its peer's %d ms: %s", name, st.AtMs, peerSide.SendDelayMs, describe(fs))
 		}
 		for _, w := range want {
 			if !slices.Contains(st.Targets, w) {

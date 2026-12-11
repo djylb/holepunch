@@ -206,6 +206,12 @@ type RoundInput struct {
 	Recent10sDistinct [2]int
 	Gone              [2]bool // the side's control link is gone
 	RescueUsed        bool    // the session's one rescue round ran
+	// LowTTL is, by role and Family.Index, whether the side may send
+	// low-TTL packets in the family: its sockets can set the TTL
+	// (probe_report caps) and neither the policy nor an ablation forbids
+	// it. A first round whose both sides may opens by role
+	// (variant.opened).
+	LowTTL [2][2]bool
 	// Views are the planner views by role: the ClassifyInput views and the
 	// endpoints the coordinator admitted since.
 	Views [2]protocol.PeerView

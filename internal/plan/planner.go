@@ -54,6 +54,10 @@ type familyPlan struct {
 	// random (B) side is the one that heard; its traits are planned
 	// as random (asRandom).
 	OneWay bool
+	// LowTTL: both sides may send low-TTL packets in the family
+	// (RoundInput.LowTTL) and are not behind one public IP, so its first
+	// round opens by role (opened).
+	LowTTL bool
 	// Restart: the family runs the first round of the ladder an escalation
 	// switched to, which carries the plain-punching baseline like a
 	// session's first round.
@@ -146,6 +150,9 @@ func newInput(in api.RoundInput) input {
 		if i >= 0 && !slices.ContainsFunc(fams, func(fp familyPlan) bool { return fp.Family == f }) {
 			fp := all[i]
 			fp.From = max(0, in.FamilyFrom[f.Index()])
+			// Behind one public IP the peer's NAT is the side's own: no hop
+			// count stops between the two, and nothing races there.
+			fp.LowTTL = lowTTLEnabled(in.Policy) && in.LowTTL[0][f.Index()] && in.LowTTL[1][f.Index()] && !in.Pair.SamePublicIP[f]
 			fams = append(fams, fp)
 		}
 	}
