@@ -530,10 +530,17 @@ func (sh *portShare) write(c *sharedConn, out []byte, to netip.AddrPort) (int, e
 // setHop applies hops at once, under the write turn, so that an unsupported
 // TTL shows as the error of SetHopLimit.
 func (sh *portShare) setHop(c *sharedConn, hops int) error {
-	if err := sh.acquire(c); err != nil {
-		return err
+	// Not a write: an expired write deadline of an earlier send must not
+	// refuse the hop limit, or the session falls back to normal TTL.
+	select {
+	case sh.turn <- struct{}{}:
+	case <-c.closed:
+		return net.ErrClosed
 	}
 	defer func() { <-sh.turn }()
+	if deadline.ChannelClosed(c.closed) {
+		return net.ErrClosed
+	}
 	if err := sh.hop.set(hops); err != nil {
 		return err
 	}

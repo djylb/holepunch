@@ -836,3 +836,20 @@ func TestPinnedPortPermissionDenied(t *testing.T) {
 		t.Fatalf("permission error was classified as a port conflict: %v", err)
 	}
 }
+
+// An expired write deadline left by an earlier send does not refuse the
+// hop limit: the next round's low-TTL packets would otherwise go out at
+// normal TTL for the rest of the session.
+func TestSharedHopLimitAfterWriteDeadline(t *testing.T) {
+	h, _ := shareHosts(t)
+	var sp SharedPorts
+	a := joinT(t, &sp, h, nil)
+	defer func() { _ = a.Close() }()
+	_ = a.SetWriteDeadline(time.Now().Add(-time.Second))
+	if err := a.SetHopLimit(3); err != nil {
+		t.Fatalf("hop limit after an expired write deadline: %v", err)
+	}
+	if _, err := a.WriteToUDPAddrPort([]byte("x"), netip.MustParseAddrPort("198.51.100.2:9")); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("write err = %v", err)
+	}
+}
