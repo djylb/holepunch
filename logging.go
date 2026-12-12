@@ -3,7 +3,6 @@ package holepunch
 import (
 	"fmt"
 	"log/slog"
-	"strings"
 	"time"
 
 	"github.com/djylb/holepunch/internal/life"
@@ -99,23 +98,23 @@ func (rt *runtime) logRoundPlan(rp protocol.RoundPlan, delay time.Duration) {
 	}
 	args := []any{"round", int(rp.Round), "variant", rp.Variant, "go_delay", delay}
 	for _, side := range rp.Sides {
-		var b strings.Builder
-		fmt.Fprintf(&b, "%s delay=%dms", side.Role, side.SendDelayMs)
+		var b []byte
+		b = fmt.Appendf(b, "%s delay=%dms", side.Role, side.SendDelayMs)
 		for _, st := range side.Stages {
-			fmt.Fprintf(&b, " %s@%d", st.Kind, st.AtMs)
+			b = fmt.Appendf(b, " %s@%d", st.Kind, st.AtMs)
 			if st.TTL > 0 {
-				fmt.Fprintf(&b, "/ttl%d", st.TTL)
+				b = fmt.Appendf(b, "/ttl%d", st.TTL)
 			}
 			switch {
 			case len(st.Targets) > 0:
-				fmt.Fprintf(&b, "x%d%v", max(st.Repeats, 1), st.Targets)
+				b = fmt.Appendf(b, "x%d%v", max(st.Repeats, 1), st.Targets)
 			case st.Span > 0:
-				fmt.Fprintf(&b, "[%v:%d span %d]", st.IP, st.Anchor, st.Span)
+				b = fmt.Appendf(b, "[%v:%d span %d]", st.IP, st.Anchor, st.Span)
 			case st.Count > 0:
-				fmt.Fprintf(&b, "[%v count %d]", st.IP, st.Count)
+				b = fmt.Appendf(b, "[%v count %d]", st.IP, st.Count)
 			}
 		}
-		args = append(args, string(side.Family), b.String())
+		args = append(args, string(side.Family), string(b))
 	}
 	rt.log(slog.LevelDebug, "holepunch: round plan", args...)
 }
