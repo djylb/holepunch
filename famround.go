@@ -70,8 +70,14 @@ type familyRound struct {
 	seed         [8]byte
 	extras       atomic.Int32 // peer_targets targets scheduled this round
 	inject       chan []extraTarget
-	rejected     atomic.Int32 // targets admission refused this round (round_result.rejected)
-	budgetSaid   atomic.Bool
+	// normalFrom is when the side may first send at the normal TTL: its
+	// send delay after the fire time, or the start of its first normal-TTL
+	// Direct stage when it opens with low TTL before that (an opener, plan's
+	// opened). peer_targets wait for it, so that no normal-TTL packet
+	// reaches the peer's NAT before the peer sent through it.
+	normalFrom time.Time
+	rejected   atomic.Int32 // targets admission refused this round (round_result.rejected)
+	budgetSaid atomic.Bool
 }
 
 // execute is a family's round goroutine: it builds the round's schedule —
@@ -117,7 +123,8 @@ func (fr *familyRound) execute(_ context.Context) {
 	for ctx.Err() == nil {
 		select {
 		case more := <-fr.inject:
-			direct = append(fr.extraItems(more, rt.clk.Now()), direct...)
+			direct = append(direct, fr.extraItems(more, rt.clk.Now())...)
+			slices.SortStableFunc(direct, func(a, b sendItem) int { return a.due.Compare(b.due) })
 		default:
 		}
 		if fr.halted.Load() {

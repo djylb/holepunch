@@ -24,11 +24,20 @@ func (fr *familyRound) schedule(fresh []*udpSock) (direct, spray []sendItem) {
 	if rt.abl.NoRoleAssign || side.Role == protocol.SideReplyOnly {
 		delay = 0
 	}
+	var lowFrom, normalFrom time.Time
 	for si, st := range side.Stages {
 		start := fr.run.fireAt.Add(max(time.Duration(st.AtMs)*time.Millisecond, delay))
 		var hops []int
 		if w.lowTTL && st.TTL > 0 && !rt.abl.NoRoleAssign {
 			hops = rt.hopCycle(int(st.TTL))
+		}
+		if st.Kind == protocol.StageDirect {
+			switch {
+			case len(hops) > 0 && (lowFrom.IsZero() || start.Before(lowFrom)):
+				lowFrom = start
+			case len(hops) == 0 && (normalFrom.IsZero() || start.Before(normalFrom)):
+				normalFrom = start
+			}
 		}
 		adm := w.admitStage(rt, side, st)
 		if adm.rejected > 0 {
@@ -51,6 +60,10 @@ func (fr *familyRound) schedule(fresh []*udpSock) (direct, spray []sendItem) {
 			}
 		case protocol.StageReplyOnly:
 		}
+	}
+	fr.normalFrom = fr.run.fireAt.Add(delay)
+	if !lowFrom.IsZero() && normalFrom.After(lowFrom) {
+		fr.normalFrom = normalFrom
 	}
 	slices.SortStableFunc(direct, func(a, b sendItem) int { return a.due.Compare(b.due) })
 	return direct, spray
@@ -243,14 +256,18 @@ func (fr *familyRound) freshPeerItems(si int, st protocol.Stage, ip netip.Addr, 
 	return out
 }
 
-// extraItems schedules peer_targets from the primary socket, now and at the
-// Direct offsets after it, on the round's peer_targets quota: at most
+// extraItems schedules peer_targets from the primary socket, now — or once
+// an opener may send at the normal TTL (normalFrom) — and at the Direct
+// offsets after it, on the round's peer_targets quota: at most
 // protocol.MaxPushPerRound targets a round, protocol.PushPackets packets each. The
 // window ports go after the explicit targets, in the order of the round's
 // spray seed (scatterWindows), and a batch beyond the quota loses its last
 // ones: some window ports, drawn by that order, before any explicit target.
 func (fr *familyRound) extraItems(targets []extraTarget, now time.Time) []sendItem {
 	rt := fr.rt
+	if now.Before(fr.normalFrom) {
+		now = fr.normalFrom // an opener's peer_targets wait for its normal TTL (normalFrom)
+	}
 	base := int(fr.extras.Load())
 	targets = scatterWindows(fr.seed, base, targets)
 	if over := len(targets) - max(protocol.MaxPushPerRound-base, 0); over > 0 {

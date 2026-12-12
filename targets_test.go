@@ -401,3 +401,49 @@ func TestBackgroundRoundGateRefusalsNoHalt(t *testing.T) {
 		t.Fatalf("run of %d consecutive ports", got.MaxConsecutiveRun)
 	}
 }
+
+// peer_targets wait until the side may send at the normal TTL: a low-TTL
+// opener's until its first normal-TTL Direct stage, any other side until
+// its send delay. A pushed target sent at the normal TTL as the round fires
+// would reach the peer's NAT before the peer sent through it and remap
+// the peer's port.
+func TestExtraItemsWaitForNormalTTL(t *testing.T) {
+	_, h := simHost(t)
+	rt := newTestRuntime(t, fakeClock(t), h)
+	rt.policy.LowTTLHops = []int{4, 7}
+	s := openPrimary(t, rt)
+	peer := netipAP("198.51.100.7", 4000)
+	fire := rt.clk.Now().Add(time.Second)
+	for _, c := range []struct {
+		name string
+		side protocol.FamilySide
+		want time.Duration
+	}{
+		{"opener", protocol.FamilySide{Family: protocol.FamilyUDP4, Role: protocol.SideReceiver, Stages: []protocol.Stage{
+			{Kind: protocol.StageDirect, AtMs: 160, Targets: []netip.AddrPort{peer}, Repeats: 3},
+			{Kind: protocol.StageDirect, Targets: []netip.AddrPort{peer}, Repeats: 5, TTL: 4},
+		}}, 160 * time.Millisecond},
+		{"sender", protocol.FamilySide{Family: protocol.FamilyUDP4, Role: protocol.SideSender, SendDelayMs: 80, Stages: []protocol.Stage{
+			{Kind: protocol.StageDirect, AtMs: 80, Targets: []netip.AddrPort{peer}, Repeats: 5},
+		}}, 80 * time.Millisecond},
+		{"simultaneous", protocol.FamilySide{Family: protocol.FamilyUDP4, Role: protocol.SideBoth, Stages: []protocol.Stage{
+			{Kind: protocol.StageDirect, Targets: []netip.AddrPort{peer}, Repeats: 5},
+		}}, 0},
+	} {
+		fr := &familyRound{rt: rt, run: &roundRun{fireAt: fire}, socks: []*udpSock{s}, side: c.side,
+			w: &worker{fam: protocol.FamilyUDP4, fs: rt.fam(protocol.FamilyUDP4), lowTTL: true, verified: map[netip.Addr]bool{peer.Addr(): true}}}
+		direct, _ := fr.schedule(nil)
+		if len(direct) == 0 {
+			t.Fatalf("%s: nothing scheduled", c.name)
+		}
+		items := fr.extraItems([]extraTarget{{to: netipAP("198.51.100.7", 4100), kind: candidate.KindTargets}}, rt.clk.Now())
+		if len(items) == 0 {
+			t.Fatalf("%s: no peer_targets items", c.name)
+		}
+		for _, it := range items {
+			if it.due.Before(fire.Add(c.want)) {
+				t.Errorf("%s: peer_targets packet due %v after the fire time, want at least %v", c.name, it.due.Sub(fire), c.want)
+			}
+		}
+	}
+}
