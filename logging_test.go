@@ -48,7 +48,7 @@ func TestOptionsLogger(t *testing.T) {
 			t.Fatalf("client %d: %v", i, r.err)
 		}
 		out := logs[i].String()
-		for _, want := range []string{"holepunch: session started", "holepunch: phase", "stage=go_received", "stage=confirmed",
+		for _, want := range []string{"holepunch: session started", "holepunch: phase", "holepunch: round plan", "stage=go_received", "stage=confirmed",
 			"holepunch: session done", "session_id=" + ps.sess.sid} {
 			if !strings.Contains(out, want) {
 				t.Errorf("client %d: no %q in\n%s", i, want, out)

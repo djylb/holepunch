@@ -324,6 +324,7 @@ func (rt *runtime) startRound(g stamped[protocol.PunchGo], pending carried) *rou
 	run.end = run.fireAt.Add(window)
 	rt.lastRTT = time.Duration(gm.RTTMs) * time.Millisecond
 	rt.roundsRun = append(rt.roundsRun, rp.Clone())
+	rt.logRoundPlan(rp, delay)
 	var fams []protocol.Family
 	limits, _ := rp.Budget.Limits()
 	ceil := newRoundCeiling(limits, rp.Sides)

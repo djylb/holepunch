@@ -1,7 +1,10 @@
 package holepunch
 
 import (
+	"fmt"
 	"log/slog"
+	"strings"
+	"time"
 
 	"github.com/djylb/holepunch/internal/life"
 	"github.com/djylb/holepunch/protocol"
@@ -83,6 +86,38 @@ func (rt *runtime) logProgress(ev progressEvent) {
 		args = append(args, "remote", ev.remote.String())
 	}
 	rt.log(level, "holepunch: progress", args...)
+}
+
+// logRoundPlan logs this side's plan of a round at Debug: per family its
+// role, send delay and stages (kind@ms, low-TTL hop, repeats and targets or
+// ports), the evidence for what the side sent when.
+//
+//holepunch:callback
+func (rt *runtime) logRoundPlan(rp protocol.RoundPlan, delay time.Duration) {
+	if !rt.logEnabled(slog.LevelDebug) {
+		return
+	}
+	args := []any{"round", int(rp.Round), "variant", rp.Variant, "go_delay", delay}
+	for _, side := range rp.Sides {
+		var b strings.Builder
+		fmt.Fprintf(&b, "%s delay=%dms", side.Role, side.SendDelayMs)
+		for _, st := range side.Stages {
+			fmt.Fprintf(&b, " %s@%d", st.Kind, st.AtMs)
+			if st.TTL > 0 {
+				fmt.Fprintf(&b, "/ttl%d", st.TTL)
+			}
+			switch {
+			case len(st.Targets) > 0:
+				fmt.Fprintf(&b, "x%d%v", max(st.Repeats, 1), st.Targets)
+			case st.Span > 0:
+				fmt.Fprintf(&b, "[%v:%d span %d]", st.IP, st.Anchor, st.Span)
+			case st.Count > 0:
+				fmt.Fprintf(&b, "[%v count %d]", st.IP, st.Count)
+			}
+		}
+		args = append(args, string(side.Family), b.String())
+	}
+	rt.log(slog.LevelDebug, "holepunch: round plan", args...)
 }
 
 // logFailure logs a failed Punch at Warn.
