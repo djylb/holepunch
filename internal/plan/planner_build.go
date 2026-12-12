@@ -409,10 +409,16 @@ func buildSideTemplate(in input, fp familyPlan, tmpl sideTmpl, vr variant, isSpr
 	sb.lan = lanStage(pa.lan, pa.overlay)
 
 	// Medium-confidence fallback: an EIM/Medium peer gets a small ±8 predict
-	// neighbourhood in the first round.
+	// neighbourhood in the first round, as the side opens: a low-TTL opener
+	// (baselineAt) sends it at its opener hop, which a normal-TTL packet
+	// reaching the peer's NAT first would undo.
 	if anchor := peerTr.Observed.Port(); in.Round == 1 && !blocked && openMapping(peerTr) && peerTr.MappingConf == protocol.ConfMedium &&
 		sprayIP.IsValid() && anchor != 0 && len(sb.sprays) == 0 {
-		sb.sprays = append(sb.sprays, sprayReq{kind: protocol.StagePredict, atMs: 0, want: mediumFallbackSpan, steps: []int16{1}, anchor: anchor})
+		var ttl uint8
+		if baselineAt(tmpl, roleTemplate(vr, fp.SideA, 1-roleIdx), ttlOK) > tmpl.sendDelayMs {
+			ttl = openerTTL(tmpl)
+		}
+		sb.sprays = append(sb.sprays, sprayReq{kind: protocol.StagePredict, atMs: 0, ttl: ttl, want: mediumFallbackSpan, steps: []int16{1}, anchor: anchor})
 		sb.sprayTotal += mediumFallbackSpan
 	}
 
@@ -470,6 +476,17 @@ func fitLAN(st *protocol.Stage, budget int) *protocol.Stage {
 		out.Repeats = 1
 	}
 	return &out
+}
+
+// openerTTL is the low-TTL hop a side opens with: that of its first
+// low-TTL Direct stage.
+func openerTTL(tmpl sideTmpl) uint8 {
+	for _, st := range tmpl.stages {
+		if st.kind == protocol.StageDirect && st.ttl > 0 {
+			return st.ttl
+		}
+	}
+	return 0
 }
 
 // mediumFallbackSpan is the ±8 neighbourhood of a Medium EIM peer;

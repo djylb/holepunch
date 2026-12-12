@@ -108,8 +108,9 @@ func TestSprayTTLOnWire(t *testing.T) {
 }
 
 // TestOpenedFirstRound: when both sides may send low TTL, easy's and
-// pres's first round opens by role — the receiver's Direct packets leave at
-// the opener hop with no send delay, its normal-TTL baseline only after the
+// pres's first round opens by role — the receiver's Direct packets, and a
+// Medium peer's predict neighbourhood, leave at the opener hop with no
+// send delay, its normal-TTL baseline only after the
 // sender fired, and the sender follows openDelayMs later at the normal
 // TTL — so no normal-TTL packet reaches a NAT before its own client sent
 // through it. Without low TTL on either side, or with the policy off, the
@@ -118,6 +119,10 @@ func TestSprayTTLOnWire(t *testing.T) {
 func TestOpenedFirstRound(t *testing.T) {
 	f := protocol.FamilyUDP4
 	off := false
+	medium := func(tr protocol.Traits) protocol.Traits {
+		tr.MappingConf = protocol.ConfMedium
+		return tr
+	}
 	pairs := []struct {
 		name    string
 		a, b    protocol.Traits
@@ -125,8 +130,15 @@ func TestOpenedFirstRound(t *testing.T) {
 	}{
 		{"pdf×pdf", pdfTraits(f), withObserved(pdfTraits(f), observedFor(f, 12)), "easy_r1_direct"},
 		{"pres×pres", presTraits(f), withObserved(presTraits(f), observedFor(f, 8)), "pres_r1"},
+		{"pdf×pdf medium", medium(pdfTraits(f)), medium(withObserved(pdfTraits(f), observedFor(f, 12))), "easy_r1_direct"},
 	}
 	var p DefaultPlanner
+	predicts := 0
+	defer func() {
+		if predicts == 0 {
+			t.Error("no Medium-confidence predict stage was planned")
+		}
+	}()
 	for _, c := range pairs {
 		for _, tc := range []struct {
 			name   string
@@ -163,11 +175,14 @@ func TestOpenedFirstRound(t *testing.T) {
 			for role := range 2 {
 				fs, peer := dec.Sides[role][0], dec.Sides[1-role][0]
 				for _, st := range fs.Stages {
-					if st.Kind != protocol.StageDirect {
+					if st.Kind != protocol.StageDirect && st.Kind != protocol.StagePredict && st.Kind != protocol.StageRandom {
 						continue
 					}
+					if st.Kind == protocol.StagePredict {
+						predicts++
+					}
 					switch {
-					case !tc.opened && (st.TTL != 0 || fs.SendDelayMs != 0 || st.AtMs != 0):
+					case !tc.opened && st.Kind == protocol.StageDirect && (st.TTL != 0 || fs.SendDelayMs != 0 || st.AtMs != 0):
 						t.Errorf("%s role %d: simultaneous round has %s", name, role, describe(fs))
 					case tc.opened && st.TTL == 0 && max(st.AtMs, fs.SendDelayMs) < max(peer.SendDelayMs, fs.SendDelayMs):
 						t.Errorf("%s role %d: normal-TTL Direct at %d ms before the peer fires at %d ms: %s",
