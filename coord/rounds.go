@@ -190,6 +190,13 @@ func (s *session) startRoundLocked(now time.Duration) effects {
 		st.rounds.firstGoAt = now
 		st.rounds.punchDeadline = now + ms(s.to.HandshakeTimeoutMs) + s.ttl.punchSlack
 	}
+	// A final report can arrive while waiting for ready or an anchor
+	// refresh. Once that go is committed we can preempt it too.
+	if (cur.n == 1 || st.refresh.k == cur.n) && st.plan.finalRaw[0] && st.plan.finalRaw[1] &&
+		len(st.adm.pair.SharedFamilies) == 1 && (st.early[0] != nil || st.early[1] != nil) {
+		st.work.lateFamily = true
+		s.kick()
+	}
 	push := s.goPushLocked()
 	for r, l := range st.links {
 		if l == nil || l.dead || st.gone[r] {
@@ -553,7 +560,7 @@ func (s *session) recordLocked(class plan.RoundClass, now time.Time) roundRecord
 	return rec
 }
 
-// endRoundLocked ends the round under way (both results in, or its deadline)
+// endRoundLocked ends the round under way (both results in, deadline, or a late family)
 // and applies the coordinator's stop rules before the planner is asked for
 // the next round on the session goroutine.
 func (s *session) endRoundLocked(now time.Duration) effects {
@@ -753,7 +760,6 @@ func (st *sessionState) hopelessFamilies() bool {
 // planner for the next round outside the lock and starts it if the session
 // is still waiting for it.
 func (s *session) nextRound() {
-	s.activateLateFamily()
 	drift := s.observeDrift()
 	offLock(s, func(now time.Duration) (planTicket, roundJob, bool) {
 		st := &s.st

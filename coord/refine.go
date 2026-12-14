@@ -2,6 +2,7 @@ package coord
 
 import (
 	"slices"
+	"time"
 
 	"github.com/djylb/holepunch/internal/nat"
 	"github.com/djylb/holepunch/plan"
@@ -170,21 +171,38 @@ func adoptTraits(v *protocol.PeerView, from protocol.PeerView) {
 	}
 }
 
-// activateLateFamily runs on the session goroutine between rounds. Both
-// endpoints must come from a cookie-verified public primary observation of
-// this registration. Existing admission sets (including drift and port
-// mappings) stay live. No unverified or LAN endpoints cross this boundary.
+type lateFamilyIn struct {
+	views   [2]protocol.FamilyView
+	cin     plan.ClassifyInput
+	planner plan.Planner
+}
+
+// activateLateFamily checks the final reports as soon as both have been
+// merged, and again at a normal round boundary. Only a classification
+// that accepts the verified family can cut a running round short.
 func (s *session) activateLateFamily() {
-	s.mu.Lock()
+	offLock(s, s.lateFamilyInputLocked, func(in lateFamilyIn) decision {
+		cls, planner, ok := s.classify(in.planner, in.cin)
+		return decision{cls: cls, planner: planner, ok: ok}
+	}, s.applyLateFamilyLocked)
+}
+
+// Both endpoints must come from a cookie-verified public primary observation
+// of this registration. No unverified or LAN endpoints cross this boundary.
+func (s *session) lateFamilyInputLocked(now time.Duration) (planTicket, lateFamilyIn, bool) {
 	st := &s.st
 	if st.state != statePunching || !st.plan.finalRaw[0] || !st.plan.finalRaw[1] || st.plan.lateFamily[0].Family.Valid() || s.handle == nil || len(st.adm.pair.SharedFamilies) != 1 {
-		s.mu.Unlock()
-		return
+		return planTicket{}, lateFamilyIn{}, false
+	}
+	cur := &st.rounds.cur
+	t := s.ticketLocked(cur.n+1, false)
+	t.preempt = !cur.evaluating
+	if !s.validLocked(t) || st.refresh.pending || st.refresh.ready || t.preempt && !s.canPreemptLocked(now) {
+		return planTicket{}, lateFamilyIn{}, false
 	}
 	for r := range 2 {
 		if !st.reports[r].Control.Has(protocol.FeatureLateFamily) {
-			s.mu.Unlock()
-			return
+			return planTicket{}, lateFamilyIn{}, false
 		}
 	}
 	f := protocol.FamilyUDP6
@@ -195,13 +213,11 @@ func (s *session) activateLateFamily() {
 	for r := range views {
 		fv, ok := familyView(st.plan.rawViews[r], f)
 		if !ok {
-			s.mu.Unlock()
-			return
+			return planTicket{}, lateFamilyIn{}, false
 		}
 		idx := slices.IndexFunc(fv.Endpoints, func(e protocol.Endpoint) bool { return e.VerifiedPublicPrimary(f) })
 		if idx < 0 {
-			s.mu.Unlock()
-			return
+			return planTicket{}, lateFamilyIn{}, false
 		}
 		fv.Endpoints = []protocol.Endpoint{fv.Endpoints[idx]}
 		views[r] = fv
@@ -212,32 +228,50 @@ func (s *session) activateLateFamily() {
 		*pv = withFamily(*pv, views[r])
 		cin.Measured[r] = withFamily(cin.Measured[r], views[r])
 	}
-	p, gen := st.plan.planner, st.plan.gen
-	s.mu.Unlock()
+	return t, lateFamilyIn{views: views, cin: cin, planner: st.plan.planner}, true
+}
 
-	cls, planner, ok := s.classify(p, cin)
-	if !ok || cls.Reject != "" || !slices.Contains(cls.Families, f) {
-		return
-	}
+// Let a rescue or a round with contact or results finish: both results
+// determine whether to rescue or repeat the rung on a lost confirmation.
+// Never cut a window short if the coordinator cannot grant another round.
+func (s *session) canPreemptLocked(now time.Duration) bool {
+	cur := &s.st.rounds.cur
+	return !cur.rescue && cur.results == [2]*protocol.RoundResult{} && cur.assists == [2][2]int{} &&
+		s.stopRulesLocked(plan.RoundNoReport, now) == nil
+}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if st.state != statePunching || st.plan.gen != gen {
-		return
+func (s *session) applyLateFamilyLocked(t planTicket, in lateFamilyIn, d decision, nowT time.Time) effects {
+	st := &s.st
+	cls := d.cls
+	f := in.views[0].Family
+	if !d.ok || cls.Reject != "" || !slices.Contains(cls.Families, f) {
+		return effects{}
 	}
-	st.plan.lateFamily, st.plan.familyFrom[f.Index()] = views, len(st.rounds.prev)
-	st.plan.cin, st.plan.cls, st.plan.planner = cin, cls, planner
+	var fx effects
+	if t.preempt {
+		now := s.since(nowT)
+		if !s.canPreemptLocked(now) {
+			return fx
+		}
+		// Record the interrupted round before setting the new ladder's
+		// starting index. Its grants remain charged.
+		fx = s.endRoundLocked(now)
+	}
+	// Keep existing admission sets (including drift and port mappings).
+	st.plan.lateFamily, st.plan.familyFrom[f.Index()] = in.views, len(st.rounds.prev)
+	st.plan.cin, st.plan.cls, st.plan.planner = in.cin, cls, d.planner
 	st.plan.order, st.plan.promoted = slices.Clone(cls.Ladder), false
 	// A round now spans a different pair of networks. Its feedback cannot
 	// be attributed to the strategy key chosen for the original pair.
 	st.plan.hasKey, st.plan.bgOnly = false, false
-	st.adm.pair.SharedFamilies = slices.Clone(cin.Pair.SharedFamilies)
-	for r, fv := range views {
+	st.adm.pair.SharedFamilies = slices.Clone(in.cin.Pair.SharedFamilies)
+	for r, fv := range in.views {
 		st.plan.views[r] = withFamily(st.plan.views[r], fv)
 		st.plan.pviews[r] = withFamily(st.plan.pviews[r], fv)
 		st.adm.indexFamily(r, fv)
 	}
 	st.plan.pairRND = pairRND(st.plan.views, cls)
+	return fx
 }
 
 func withFamily(v protocol.PeerView, fv protocol.FamilyView) protocol.PeerView {

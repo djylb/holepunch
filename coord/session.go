@@ -296,10 +296,11 @@ type roundState struct {
 
 // work is what the session goroutine has to do besides frames.
 type work struct {
-	plan      bool    // both reports are in: plan the session
-	evalRound bool    // a round ended: plan the next one
-	refreshed bool    // an anchor refresh ended: plan its round again
-	refine    [2]bool // the final report of a side planned warm came: check it against the plan
+	plan       bool    // both reports are in: plan the session
+	lateFamily bool    // check for a family merged while waiting for go
+	evalRound  bool    // a round ended: plan the next one
+	refreshed  bool    // an anchor refresh ended: plan its round again
+	refine     [2]bool // the final report of a side planned warm came: check it against the plan
 }
 
 // timelineCap bounds the progress timeline.

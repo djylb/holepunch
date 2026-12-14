@@ -5,6 +5,7 @@ import (
 	"hash/fnv"
 	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/djylb/holepunch/internal/ablation"
@@ -223,7 +224,10 @@ func TestMatrix(t *testing.T) {
 		for _, c := range cs {
 			t.Run(c.name, func(t *testing.T) {
 				t.Parallel()
-				k := runCell(t, c, runs, suite().level.String())
+				// A bubble gives the simulated world virtual time: the
+				// confirm bound measures the protocol, not machine load.
+				var k cellKPI
+				synctest.Test(t, func(t *testing.T) { k = runCell(t, c, runs, suite().level.String()) })
 				t.Logf("%s %s: %d/%d ok, confirm p50 %.0f ms p95 %.0f ms, packets max %.0f, rounds max %.0f [%s]",
 					c.name, c.class, k.Successes, k.Runs, k.ConfirmMs.P50, k.ConfirmMs.P95, k.PacketsPerSide.Max, k.Rounds.Max, k.Gate)
 				for _, p := range k.Problems {

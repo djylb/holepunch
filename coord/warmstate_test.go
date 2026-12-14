@@ -3,11 +3,13 @@ package coord
 import (
 	"net/netip"
 	"testing"
+	"time"
 
 	"github.com/djylb/holepunch/coord/internal/simclient"
 	"github.com/djylb/holepunch/internal/testkit"
 	"github.com/djylb/holepunch/natprobe"
 	"github.com/djylb/holepunch/nattest"
+	"github.com/djylb/holepunch/plan"
 	"github.com/djylb/holepunch/protocol"
 )
 
@@ -73,9 +75,20 @@ func TestWarmStates(t *testing.T) {
 		defer p.s.mu.Unlock()
 		return len(p.s.st.rounds.portmap[1]) == 1
 	})
+	// A port mapping alone leaves the round running until both results.
+	for i := range p.cl {
+		expect[protocol.PunchGo](t, p.cl[i])
+	}
+	if gos := p.endRound(1, [2]simclient.Outcome{fired(2), fired(2)}); gos[0] == nil || gos[0].Round != 2 {
+		t.Fatal("expected a normal second round")
+	}
 	p.s.Abort(protocol.ReasonCanceled, "")
-	if res := r.wait(p.s); res.Warm != [2]warmStart{warmHit, warmCold} {
+	res := r.wait(p.s)
+	if res.Warm != [2]warmStart{warmHit, warmCold} {
 		t.Fatalf("warm %v", res.Warm)
+	}
+	if res.Rounds[0].Class != plan.RoundNoContact {
+		t.Fatalf("a port mapping alone interrupted round 1: %+v", res.Rounds[0])
 	}
 
 	cold := newRig(t)
@@ -170,6 +183,8 @@ func familyAfterGo(t *testing.T, warm, verified, supportsAddition bool) {
 			t.Fatal("promoted a family still in use by the probers")
 		}
 	}
+	const elapsed = 100 * time.Millisecond
+	r.clk.Advance(elapsed)
 	for i := range clients {
 		v6 := clients[i].familyReport(p.starts[i], u6)
 		if !verified && i == 1 {
@@ -193,9 +208,25 @@ func familyAfterGo(t *testing.T, warm, verified, supportsAddition bool) {
 		}
 		return true
 	})
-	gos := p.endRound(1, [2]simclient.Outcome{fired(2), fired(2)})
+	var gos [2]*protocol.PunchGo
+	if verified && supportsAddition {
+		// Neither side reports a result, and the fake clock stays inside
+		// round 1. The last verified report alone must trigger go 2.
+		for i := range gos {
+			gos[i] = expect[protocol.PunchGo](t, p.cl[i])
+		}
+		p.s.mu.Lock()
+		rec := p.s.st.rounds.records[0]
+		from, keyed := p.s.st.plan.familyFrom[u6.Index()], p.s.st.plan.hasKey
+		p.s.mu.Unlock()
+		if rec.Duration != elapsed || rec.Class != plan.RoundNoReport || from != 1 || keyed {
+			t.Fatalf("preempted round %+v, family from %d, keyed %v", rec, from, keyed)
+		}
+	} else {
+		gos = p.endRound(1, [2]simclient.Outcome{fired(2), fired(2)})
+	}
 	for i, g := range gos {
-		if g == nil || g.Plan == nil {
+		if g == nil || g.Round != 2 || g.Plan == nil {
 			t.Fatal("no round 2")
 		}
 		if g.Retry == nil || g.Retry.PairClass == "" || !g.Retry.Advice.Valid() {

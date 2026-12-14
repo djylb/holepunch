@@ -11,12 +11,14 @@ import (
 
 // planTicket names one planning step that runs outside the lock: the
 // generation and state it began in, the round it plans (1 for the session
-// plan) and whether it plans that round again after its anchor refresh.
+// plan), and whether it is checking for preemption or replanning after
+// an anchor refresh.
 type planTicket struct {
 	gen     uint64
 	state   sessionStage
 	k       int
 	refresh bool
+	preempt bool // classify a late family while round k-1 is still running
 }
 
 // ticketLocked is the ticket of a step beginning now that plans round k.
@@ -35,6 +37,9 @@ func (s *session) validLocked(t planTicket) bool {
 		return false
 	case t.refresh && (!st.refresh.ready || st.refresh.gen != t.gen || st.refresh.k != t.k):
 		return false
+	case t.state == statePunching && t.preempt:
+		// A deadline may have ended the round during classification.
+		return !st.rounds.cur.evaluating && !st.plan.planning && st.rounds.cur.n+1 == t.k
 	case t.state == statePunching:
 		return st.plan.planning && st.rounds.cur.n+1 == t.k
 	}

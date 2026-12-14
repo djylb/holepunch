@@ -176,6 +176,9 @@ func (s *session) doWork() {
 			s.refine(r)
 		}
 	}
+	if w.evalRound || w.lateFamily || w.refine[0] || w.refine[1] {
+		s.activateLateFamily()
+	}
 	if w.evalRound {
 		s.nextRound()
 	}
