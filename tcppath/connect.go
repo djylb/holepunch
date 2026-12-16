@@ -34,9 +34,12 @@ const (
 // DialFunc opens a connection from the port assigned to this attempt.
 type DialFunc = func(context.Context, netip.AddrPort) (net.Conn, error)
 
-// Options describes one attempt. Both callbacks are required, run
+// Options describes one attempt. Exchange and Authenticate are required, run
 // synchronously and must honor context cancellation.
 type Options struct {
+	// Sockets applies one policy to listening, observation and peer dials.
+	Sockets tcpsock.Config
+
 	// Local specifies a concrete, unzoned global unicast or loopback IP.
 	// Private addresses are allowed. Use a dedicated nonzero
 	// port for same-port observation unless Passive selects it for you.
@@ -118,7 +121,7 @@ func open(ctx context.Context, o Options, observations *life.Group) (raw net.Con
 	var ep *tcpsock.Endpoint
 	var dial DialFunc
 	if o.Mode == Passive {
-		ep, err = tcpsock.Listen(ctx, o.Local)
+		ep, err = o.Sockets.Listen(ctx, o.Local)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -137,7 +140,7 @@ func open(ctx context.Context, o Options, observations *life.Group) (raw net.Con
 		}()
 	} else if o.Local.Port() != 0 {
 		// On Windows all opens from this port must share one reservation.
-		d, e := tcpsock.NewDialer(ctx, o.Local)
+		d, e := o.Sockets.NewDialer(ctx, o.Local)
 		if e != nil {
 			return nil, nil, e
 		}
@@ -155,7 +158,7 @@ func open(ctx context.Context, o Options, observations *life.Group) (raw net.Con
 	}
 	if ep == nil {
 		if dial == nil {
-			raw, err = tcpsock.DialContext(ctx, o.Local, remote)
+			raw, err = o.Sockets.DialContext(ctx, o.Local, remote)
 		} else {
 			raw, err = dial(ctx, remote)
 		}

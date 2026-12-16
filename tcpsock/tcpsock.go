@@ -20,6 +20,7 @@ import (
 	"sync"
 	"syscall"
 
+	"github.com/djylb/holepunch/internal/life"
 	"github.com/djylb/holepunch/internal/netaddr"
 )
 
@@ -44,6 +45,41 @@ type binding struct {
 	release func() error
 }
 
+// Config applies a host socket policy to all TCP opens, including the
+// listener and every dial from a shared port. The zero value uses OS defaults.
+type Config struct {
+	// Control runs after port sharing is configured and before binding.
+	// Like net.Dialer.Control it receives tcp4 or tcp6 and the remote
+	// address for a dial, or the local address for a listener. It may run
+	// concurrently. Do not retain or close the socket. An error aborts
+	// this open without retrying on an uncontrolled socket.
+	//holepunch:callback
+	Control func(network, address string, conn syscall.RawConn) error
+}
+
+func (cfg Config) prepare(local netip.AddrPort, shared bool) (binding, error) {
+	b, err := prepare(local, shared)
+	if err != nil || cfg.Control == nil {
+		return b, err
+	}
+	setup := b.control
+	b.control = func(network, address string, conn syscall.RawConn) error {
+		if setup != nil {
+			if setupErr := setup(network, address, conn); setupErr != nil {
+				return setupErr
+			}
+		}
+		var controlErr error
+		if panicErr := life.Safe("tcpsock.Control", func() {
+			controlErr = cfg.Control(network, address, conn)
+		}); panicErr != nil {
+			return panicErr
+		}
+		return controlErr
+	}
+	return b, nil
+}
+
 // Dialer connects to distinct destinations from one fixed source address
 // without listening. Its methods may be called concurrently.
 type Dialer struct {
@@ -55,6 +91,11 @@ type Dialer struct {
 // dialing and do not reserve the port. The context controls setup only.
 // The caller must close the dialer.
 func NewDialer(ctx context.Context, local netip.AddrPort) (*Dialer, error) {
+	return Config{}.NewDialer(ctx, local)
+}
+
+// NewDialer applies the policy to each connection from the reserved port.
+func (cfg Config) NewDialer(ctx context.Context, local netip.AddrPort) (*Dialer, error) {
 	local = netaddr.Unmap(local)
 	if err := checkLocal(ctx, local); err != nil {
 		return nil, err
@@ -62,7 +103,7 @@ func NewDialer(ctx context.Context, local netip.AddrPort) (*Dialer, error) {
 	if local.Port() == 0 {
 		return nil, errors.New("tcpsock: need a nonzero local port")
 	}
-	b, err := prepare(local, true)
+	b, err := cfg.prepare(local, true)
 	if err != nil {
 		return nil, err
 	}
@@ -86,14 +127,19 @@ func (d *Dialer) Close() error { return d.endpoint.Close() }
 
 // Listen binds a specific local unicast IP. Port zero requests a free port.
 // The context controls setup only. The caller must close the endpoint.
+func Listen(ctx context.Context, local netip.AddrPort) (*Endpoint, error) {
+	return Config{}.Listen(ctx, local)
+}
+
+// Listen applies the policy to the listener and its outbound dials.
 //
 //holepunch:netimpl
-func Listen(ctx context.Context, local netip.AddrPort) (*Endpoint, error) {
+func (cfg Config) Listen(ctx context.Context, local netip.AddrPort) (*Endpoint, error) {
 	local = netaddr.Unmap(local)
 	if err := checkLocal(ctx, local); err != nil {
 		return nil, err
 	}
-	b, err := prepare(local, true)
+	b, err := cfg.prepare(local, true)
 	if err != nil {
 		return nil, err
 	}
@@ -193,11 +239,16 @@ func (e *Endpoint) Close() error {
 // Port zero requests a free source port. For simultaneous open, both peers
 // should use known, nonzero ports and dial each other concurrently.
 func DialContext(ctx context.Context, local, remote netip.AddrPort) (net.Conn, error) {
+	return Config{}.DialContext(ctx, local, remote)
+}
+
+// DialContext makes a single connection under the configured policy.
+func (cfg Config) DialContext(ctx context.Context, local, remote netip.AddrPort) (net.Conn, error) {
 	local = netaddr.Unmap(local)
 	if err := checkLocal(ctx, local); err != nil {
 		return nil, err
 	}
-	b, err := prepare(local, false)
+	b, err := cfg.prepare(local, false)
 	if err != nil {
 		return nil, err
 	}

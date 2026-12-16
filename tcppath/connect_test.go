@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -357,5 +358,86 @@ func TestSourceInUse(t *testing.T) {
 		if err == nil || c != nil || ctx.Err() != nil || calls != releases {
 			t.Fatalf("mode %d: got %v, %v, releases %d", mode, c, err, releases)
 		}
+	}
+}
+
+func TestSocketPolicy(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), guard)
+	defer cancel()
+	denied := errors.New("test route unavailable")
+	dst := address(listen(t).Addr())
+	for _, mode := range []tcppath.Mode{tcppath.Active, tcppath.Simultaneous, tcppath.Passive} {
+		local := loopback()
+		if mode == tcppath.Simultaneous {
+			ln, err := tcpsock.Listen(ctx, local)
+			if err != nil {
+				t.Fatal(err)
+			}
+			local = ln.LocalAddr()
+			if err = ln.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var controlled bool
+		o := tcppath.Options{
+			Local: local, Mode: mode,
+			Sockets: tcpsock.Config{Control: func(network, addr string, raw syscall.RawConn) error {
+				controlled = network == "tcp4" && raw != nil
+				if mode != tcppath.Passive && addr != dst.String() {
+					t.Errorf("dial to %s", addr)
+				}
+				return denied
+			}},
+			Exchange: func(context.Context, netip.AddrPort, tcppath.DialFunc) (netip.AddrPort, func() error, error) {
+				if mode == tcppath.Passive {
+					t.Error("advertised an unprotected listener")
+				}
+				return dst, nil, nil
+			},
+			Authenticate: func(context.Context, net.Conn) (net.Conn, error) {
+				t.Error("unexpected authentication")
+				return nil, denied
+			},
+		}
+		if c, err := tcppath.Connect(ctx, o); !controlled || !errors.Is(err, denied) || c != nil {
+			t.Fatalf("mode %v: controlled=%t conn=%v err=%v", mode, controlled, c, err)
+		}
+	}
+}
+
+func TestControlFailureReleasesObservedPort(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), guard)
+	defer cancel()
+	ob := listen(t)
+	peer := address(listen(t).Addr())
+	var local netip.AddrPort
+	var calls []string
+	o := tcppath.Options{
+		Local: loopback(), Mode: tcppath.Passive,
+		Sockets: tcpsock.Config{Control: func(_, addr string, _ syscall.RawConn) error {
+			calls = append(calls, addr)
+			if len(calls) == 2 {
+				panic("policy failed")
+			}
+			return nil
+		}},
+		Exchange: func(ctx context.Context, src netip.AddrPort, dial tcppath.DialFunc) (netip.AddrPort, func() error, error) {
+			local = src
+			_, err := dial(ctx, address(ob.Addr()))
+			return peer, nil, err
+		},
+		Authenticate: func(context.Context, net.Conn) (net.Conn, error) { return nil, errors.New("unexpected authentication") },
+	}
+	c, err := tcppath.Connect(ctx, o)
+	var caught *life.PanicError
+	if c != nil || !errors.As(err, &caught) || len(calls) != 2 || calls[1] != ob.Addr().String() {
+		t.Fatalf("calls=%v conn=%v err=%v", calls, c, err)
+	}
+	ln, err := tcpsock.Listen(ctx, local)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = ln.Close(); err != nil {
+		t.Fatal(err)
 	}
 }
