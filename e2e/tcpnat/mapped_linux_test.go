@@ -13,6 +13,8 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -68,7 +70,11 @@ func TestMappedTCP(t *testing.T) {
 		t.Fatal("wrong network namespace")
 	}
 
-	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	limit := 12 * time.Second
+	if os.Getenv("TCPNAT_RELEASE") != "" {
+		limit = 2 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), limit)
 	defer cancel()
 	if role == "coord" {
 		coordinate(t, ctx)
@@ -85,8 +91,8 @@ func TestMappedTCP(t *testing.T) {
 	t.Logf("%s %v to %v: authenticated, signaling gone, bidirectional transfer and EOF", role, c.LocalAddr(), c.RemoteAddr())
 }
 
-// Each private FIFO carries a fresh ticket and then only this peer's
-// introduction. The observation socket never carries signaling or business data.
+// Each private FIFO carries a fresh ticket, an optional timing probe and
+// this peer's introduction. Observations never carry signaling or business data.
 type ticket struct {
 	Observation [32]byte
 	Send, Want  [32]byte
@@ -147,15 +153,15 @@ func coordinate(t *testing.T, ctx context.Context) {
 	if calls != 1 || len(host.Diagnose().Bound) != 0 {
 		t.Fatal("expected one authorized pair and no UDP observers")
 	}
+	var wire [2][]byte
 	for i, intro := range [...]coord.TCPIntroduction{a, b} {
 		if intro.Remote != wan[1-i] {
 			t.Fatalf("incorrect introduction for %s: %v", peers[i].ID, intro.Remote)
 		}
-		wire, err := intro.Remote.MarshalBinary()
-		check(t, err)
-		_, err = signals[i].Write(wire)
+		wire[i], err = intro.Remote.MarshalBinary()
 		check(t, err)
 	}
+	introduce(t, ctx, signals, wire)
 	for _, p := range peers {
 		// Each peer writes this marker after verifying the direct connection.
 		check(t, expect(p.Conn, []byte{1}))
@@ -170,6 +176,8 @@ type attempt struct {
 	local, remote netip.AddrPort
 	ticket        ticket
 	releases      int
+	delay         time.Duration
+	dialing       bool
 }
 
 func (p *attempt) exchange(ctx context.Context, local netip.AddrPort, dial tcppath.DialFunc) (netip.AddrPort, func() error, error) {
@@ -194,6 +202,11 @@ func (p *attempt) exchange(ctx context.Context, local netip.AddrPort, dial tcppa
 	if _, err := c.Write(p.ticket.Observation[:]); err != nil {
 		return candidate, release, err
 	}
+	if p.delay > 0 {
+		if err := p.pong(ctx); err != nil {
+			return candidate, release, err
+		}
+	}
 	var wire [6]byte // IPv4 AddrPort
 	if _, err := io.ReadFull(p.signal, wire[:]); err != nil {
 		return candidate, release, err
@@ -204,10 +217,12 @@ func (p *attempt) exchange(ctx context.Context, local netip.AddrPort, dial tcppa
 	if candidate != p.remote {
 		return candidate, release, fmt.Errorf("unexpected candidate %v", candidate)
 	}
+	p.dialing = true
 	return candidate, release, nil
 }
 
 func (p *attempt) authenticate(_ context.Context, c net.Conn) (net.Conn, error) {
+	p.dialing = false
 	if address(c.LocalAddr()) != p.local || address(c.RemoteAddr()) != p.remote {
 		return nil, fmt.Errorf("unexpected direct path %v to %v", c.LocalAddr(), c.RemoteAddr())
 	}
@@ -230,17 +245,26 @@ func connect(t *testing.T, ctx context.Context, role string, mode tcppath.Mode) 
 	defer closeChecked(t, s)
 	deadline, _ := ctx.Deadline()
 	check(t, s.SetReadDeadline(deadline))
-	p := attempt{signal: s, local: endpoint("ACTIVE"), remote: endpoint("PASSIVE_WAN")}
+	p := attempt{
+		signal: s, local: endpoint("ACTIVE"), remote: endpoint("PASSIVE_WAN"),
+		delay: controlDelay(t, strings.ToUpper(role)),
+	}
 	if mode == tcppath.Passive {
 		p.local, p.remote = endpoint("PASSIVE"), endpoint("ACTIVE_WAN")
 	}
-	if os.Getenv("TCPNAT_MODE") == "simultaneous" {
+	if os.Getenv("TCPNAT_MODE") != "mapped" {
 		mode = tcppath.Simultaneous
 	}
 	check(t, binary.Read(s, binary.BigEndian, &p.ticket))
 	conn, err := tcppath.Connect(ctx, tcppath.Options{
 		Local: p.local, Mode: mode, Exchange: p.exchange, Authenticate: p.authenticate,
 	})
+	// Only ordinary dial failures after a verified introduction qualify
+	// as misses. A broken exchange or authentication must stay visible.
+	if p.dialing && p.releases == 1 &&
+		(errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, context.DeadlineExceeded)) {
+		t.Fatalf("%s direct miss: %v", role, err)
+	}
 	check(t, err)
 	t.Cleanup(func() { closeChecked(t, conn) })
 	if p.releases != 1 {
