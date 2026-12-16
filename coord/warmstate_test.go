@@ -219,7 +219,8 @@ func familyAfterGo(t *testing.T, warm, verified, supportsAddition, retry bool) {
 	})
 	var gos [2]*protocol.PunchGo
 	wantRound := uint8(2)
-	if retry {
+	switch {
+	case retry:
 		p.s.activateLateFamily()
 		p.s.mu.Lock()
 		added := p.s.st.plan.lateFamily[0].Family.Valid()
@@ -229,7 +230,7 @@ func familyAfterGo(t *testing.T, warm, verified, supportsAddition, retry bool) {
 		}
 		gos = p.endRound(2, [2]simclient.Outcome{fired(2), fired(2)})
 		wantRound = 3
-	} else if verified && supportsAddition {
+	case verified && supportsAddition:
 		// Neither side reports a result, and the fake clock stays inside
 		// round 1. The last verified report alone must trigger go 2.
 		for i := range gos {
@@ -242,7 +243,7 @@ func familyAfterGo(t *testing.T, warm, verified, supportsAddition, retry bool) {
 		if rec.Duration != elapsed || rec.Class != plan.RoundPreempted || from != 1 || keyed {
 			t.Fatalf("preempted round %+v, family from %d, keyed %v", rec, from, keyed)
 		}
-	} else {
+	default:
 		gos = p.endRound(1, [2]simclient.Outcome{fired(2), fired(2)})
 	}
 	for i, g := range gos {

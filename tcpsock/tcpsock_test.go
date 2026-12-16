@@ -134,6 +134,7 @@ func TestDialer(t *testing.T) {
 }
 
 func testDialer(t *testing.T, ip netip.AddrPort) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), guard)
 	defer cancel()
 	targets := []*net.TCPListener{server(t, ip), server(t, ip)}

@@ -70,9 +70,10 @@ func (cfg Config) prepare(local netip.AddrPort, shared bool) (binding, error) {
 			}
 		}
 		var controlErr error
-		if panicErr := life.Safe("tcpsock.Control", func() {
+		panicErr := life.Safe("tcpsock.Control", func() {
 			controlErr = cfg.Control(network, address, conn)
-		}); panicErr != nil {
+		})
+		if panicErr != nil {
 			return panicErr
 		}
 		return controlErr
