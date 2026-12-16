@@ -19,12 +19,16 @@
 // lets a datagram protocol discard late authenticated handshake packets.
 //
 // SocketOptions supplies address and port preferences, address-family
-// restrictions, optional port
-// mapping, path count and local probe limits. Env supplies the clock,
+// restrictions, optional port mapping, path count and local probe limits.
+// Env supplies the clock,
 // network access and logger. The coordinator sets the probe and handshake
 // budgets within protocol limits. Diagnostics describes NAT observations,
 // candidate paths, timings and outcomes. Use errors.As to inspect an Error
 // and errors.Is to distinguish cancellation and port conflicts.
+//
+// For TCP, use tcppath.Connect with your own signaling and authentication.
+// coord.Host.IntroduceTCP pairs observations from authenticated peers.
+// For lower-level port sharing use tcpsock. No external STUN is required.
 //
 // Package coord hosts the coordinator and observers. The quicpath module
 // provides authenticated QUIC delivery and continued path supervision.

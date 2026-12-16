@@ -143,12 +143,12 @@ func (s *soapService) externalIP(ctx context.Context) (string, error) {
 // mappingArgs are the arguments of AddPortMapping and AddAnyPortMapping, in
 // the order the specification lists them: some gateways read them by
 // position.
-func mappingArgs(ext, internalPort uint16, client string, lease uint32) [][2]string {
+func mappingArgs(ext uint16, port mappedPort, client string, lease uint32) [][2]string {
 	return [][2]string{
 		{"NewRemoteHost", ""},
 		{"NewExternalPort", strconv.Itoa(int(ext))},
-		{"NewProtocol", "UDP"},
-		{"NewInternalPort", strconv.Itoa(int(internalPort))},
+		{"NewProtocol", port.proto.String()},
+		{"NewInternalPort", strconv.Itoa(int(port.number))},
 		{"NewInternalClient", client},
 		{"NewEnabled", "1"},
 		{"NewPortMappingDescription", upnpMappingDescription},
@@ -156,16 +156,16 @@ func mappingArgs(ext, internalPort uint16, client string, lease uint32) [][2]str
 	}
 }
 
-// addPortMapping is AddPortMapping of a UDP mapping.
-func (s *soapService) addPortMapping(ctx context.Context, ext, internalPort uint16, client string, lease uint32) error {
-	_, err := s.call(ctx, "AddPortMapping", mappingArgs(ext, internalPort, client, lease))
+// addPortMapping is AddPortMapping.
+func (s *soapService) addPortMapping(ctx context.Context, ext uint16, port mappedPort, client string, lease uint32) error {
+	_, err := s.call(ctx, "AddPortMapping", mappingArgs(ext, port, client, lease))
 	return err
 }
 
-// addAnyPortMapping is AddAnyPortMapping of a UDP mapping: the gateway
+// addAnyPortMapping is AddAnyPortMapping: the gateway
 // returns the external port it reserved, ext when free.
-func (s *soapService) addAnyPortMapping(ctx context.Context, ext, internalPort uint16, client string, lease uint32) (uint16, error) {
-	out, err := s.call(ctx, "AddAnyPortMapping", mappingArgs(ext, internalPort, client, lease))
+func (s *soapService) addAnyPortMapping(ctx context.Context, ext uint16, port mappedPort, client string, lease uint32) (uint16, error) {
+	out, err := s.call(ctx, "AddAnyPortMapping", mappingArgs(ext, port, client, lease))
 	if err != nil {
 		return 0, err
 	}
@@ -176,12 +176,12 @@ func (s *soapService) addAnyPortMapping(ctx context.Context, ext, internalPort u
 	return uint16(p), nil
 }
 
-// deletePortMapping is DeletePortMapping of a UDP mapping.
-func (s *soapService) deletePortMapping(ctx context.Context, ext uint16) error {
+// deletePortMapping is DeletePortMapping.
+func (s *soapService) deletePortMapping(ctx context.Context, ext uint16, proto transport) error {
 	_, err := s.call(ctx, "DeletePortMapping", [][2]string{
 		{"NewRemoteHost", ""},
 		{"NewExternalPort", strconv.Itoa(int(ext))},
-		{"NewProtocol", "UDP"},
+		{"NewProtocol", proto.String()},
 	})
 	return err
 }

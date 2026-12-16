@@ -68,7 +68,7 @@ func TestSOAPRequest(t *testing.T) {
 	})
 	svc := &soapService{hc: hc, control: u, urn: urnWANIP1}
 	reply = `<Envelope><Body><AddPortMappingResponse/></Body></Envelope>`
-	if err := svc.addPortMapping(context.Background(), 40000, 40001, "192.168.1.2", 3600); err != nil {
+	if err := svc.addPortMapping(context.Background(), 40000, mappedPort{udp, 40001}, "192.168.1.2", 3600); err != nil {
 		t.Fatal(err)
 	}
 	if action != `"`+urnWANIP1+`#AddPortMapping"` || !strings.HasPrefix(ctype, "text/xml") || len(sent["SOAPAction"]) != 1 {
@@ -95,7 +95,7 @@ func TestSOAPRequest(t *testing.T) {
 		t.Fatalf("arguments %v in order %v", args, got)
 	}
 	reply = `<Envelope><Body><Fault><detail><UPnPError><errorCode>725</errorCode></UPnPError></detail></Fault></Body></Envelope>`
-	if err := svc.addPortMapping(context.Background(), 1, 1, "192.168.1.2", 60); upnpCode(err) != upnpErrPermanent {
+	if err := svc.addPortMapping(context.Background(), 1, mappedPort{udp, 1}, "192.168.1.2", 60); upnpCode(err) != upnpErrPermanent {
 		t.Fatalf("fault with HTTP 200: %v", err)
 	}
 	reply = `<Envelope><Body><R>` + strings.Repeat("x", maxSOAPResponse) + `</R></Body></Envelope>`

@@ -1,6 +1,6 @@
-// Package portmapper asks the local NAT gateway to forward a UDP port to a
-// socket — with PCP (RFC 6887), NAT-PMP (RFC 6886) or UPnP IGD — and keeps
-// the mapping alive until it is released.
+// Package portmapper asks the local NAT gateway to forward a UDP or TCP
+// port with PCP (RFC 6887), NAT-PMP (RFC 6886) or UPnP IGD and keeps the
+// mapping alive until it is released.
 //
 // Stability: beta. The API may change in a minor release.
 //
@@ -14,17 +14,23 @@
 // owns the release function; the winning socket's release moves to
 // Session.Close. Mapper.Close is the backstop that deletes whatever is left.
 //
+// For TCP, pass the listener's bound address to [Mapper.MapTCP]. TCP and
+// UDP can use the same port number. Keep each release function with its
+// listener or socket and call it before closing that listener or socket.
+//
 // # How a mapping is made
 //
-// Map waits at most Config.DiscoverTimeout for the IPv4 default gateway. It
-// then runs three things in parallel, each bounded by Config.AttemptTimeout:
+// Map and MapTCP wait at most Config.DiscoverTimeout for the IPv4 default
+// gateway. Each then runs three operations in parallel, each bounded by
+// Config.AttemptTimeout:
 // a PCP MAP request, a NAT-PMP external-address request and a UPnP discovery
 // (SSDP, device description, GetExternalIPAddress). Only the PCP request has
 // an effect on the gateway. The most preferred method that answered —
 // PCP, then NAT-PMP, then UPnP — provides the mapping, so a less preferred
-// mapping is never created and left behind. A mapping that Map created but
-// does not hand out, or that the gateway may have created although its answer
-// was lost, is deleted in the background.
+// mapping is never created and left behind. The Mapper cleans up abandoned
+// mappings in the background. If a create reply was lost, it attempts a
+// compensating delete for PCP and NAT-PMP. For UPnP the requested external
+// port could belong to another client, so the Mapper leaves it alone.
 //
 // The gateway lookup reads the operating system's routing table — Linux
 // /proc/net/route, the darwin and BSD routing table through sysctl
@@ -70,8 +76,9 @@
 //
 // # Bounds
 //
-// Map returns within Config.DiscoverTimeout plus twice Config.AttemptTimeout,
-// or earlier when its context ends. release and Close return within 2 s; a
-// gateway that does not confirm a delete makes them return an error, and the
-// mapping then expires with its lease.
+// Map and MapTCP return within Config.DiscoverTimeout plus twice
+// Config.AttemptTimeout, or earlier when the context ends. A concurrent
+// Close can add up to 2 s for cleanup. Release and Close return within 2 s.
+// An unconfirmed delete returns an error. A finite lease then expires on
+// its own, while a permanent UPnP mapping may require manual removal.
 package portmapper

@@ -69,8 +69,8 @@ type Mapper struct {
 	ssdpMulticast bool   // also search the SSDP multicast group
 }
 
-// New returns a Mapper. It starts no goroutine and opens no socket until Map
-// is called; a missing Config.Network makes every Map fail.
+// New returns a Mapper. It starts no goroutine and opens no socket until
+// Map or MapTCP is called. Both require Config.Network.
 func New(cfg Config) *Mapper {
 	cfg = cfg.withDefaults()
 	m := &Mapper{
@@ -112,11 +112,53 @@ func New(cfg Config) *Mapper {
 // wraps a *holepunch.PanicError. After Close, Map returns an error wrapping
 // net.ErrClosed.
 func (m *Mapper) Map(ctx context.Context, conn net.PacketConn, policy protocol.PortMappingPolicy) (info protocol.PortMappingInfo, release func() error, err error) {
+	return m.mapPort(ctx, policy, udp, func() (netip.AddrPort, error) { return localAddr(conn) })
+}
+
+// MapTCP asks the gateway to forward a TCP port to local. Pass the bound
+// address of a TCP listener with a nonzero port. An unspecified address
+// selects the host's outbound IPv4 address. The caller owns the listener
+// and should call release before closing it.
+//
+// MapTCP shares [Mapper.Map]'s policy, time bounds, errors and idempotent
+// release semantics. The context bounds setup only. After success the
+// mapping is renewed until release or [Mapper.Close]. TCP and UDP mappings
+// may share a port number. Map each transport only once per local endpoint.
+//
+// The returned info describes the initial grant. Internal is the resolved
+// local endpoint, External is the gateway's assignment and Lease is zero
+// for a permanent UPnP mapping. Method identifies the gateway protocol.
+// Neither info nor its Report records the transport. Keep that association
+// with the listener.
+func (m *Mapper) MapTCP(ctx context.Context, local netip.AddrPort, policy protocol.PortMappingPolicy) (info protocol.PortMappingInfo, release func() error, err error) {
+	return m.mapPort(ctx, policy, tcp, func() (netip.AddrPort, error) { return local, nil })
+}
+
+func (m *Mapper) mapPort(ctx context.Context, policy protocol.PortMappingPolicy, proto transport, local func() (netip.AddrPort, error)) (protocol.PortMappingInfo, func() error, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	where := "portmapper.Map"
+	if proto == tcp {
+		where = "portmapper.MapTCP"
+	}
 	var l *lease
-	if perr := life.Safe("portmapper.Map", func() { l, err = m.mapConn(ctx, conn, policy) }); perr != nil {
+	var err error
+	perr := life.Safe(where, func() {
+		if m.isClosed() {
+			err = errMapperClosed
+			return
+		}
+		if life.IsNil(m.cfg.Network) {
+			err = errNoNetwork
+			return
+		}
+		var ap netip.AddrPort
+		if ap, err = local(); err == nil {
+			l, err = m.acquire(ctx, policy, proto, ap)
+		}
+	})
+	if perr != nil {
 		return protocol.PortMappingInfo{}, nil, perr
 	}
 	if err != nil {
@@ -125,8 +167,8 @@ func (m *Mapper) Map(ctx context.Context, conn net.PacketConn, policy protocol.P
 	return l.info, l.release, nil
 }
 
-// Close deletes every mapping the Mapper still holds, makes the Maps in
-// flight return net.ErrClosed (each deletes what it had created) and joins
+// Close deletes every mapping the Mapper still holds, makes in-flight calls
+// to Map and MapTCP return net.ErrClosed (each deletes what it created) and joins
 // the Mapper's goroutines. It is idempotent and safe for concurrent use,
 // returns within about 2 s, and every call returns the first error.
 func (m *Mapper) Close() error {

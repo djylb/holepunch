@@ -13,7 +13,7 @@ var testNonce = [12]byte{'p', 'c', 'p', 'n', 'o', 'n', 'c', 'e', '1', '2', '3', 
 
 func TestBuildPCPMap(t *testing.T) {
 	client := netip.MustParseAddr("192.168.1.10")
-	pkt := buildPCPMap(client, testNonce, 12345, netip.MustParseAddrPort("203.0.113.20:54321"), 7200)
+	pkt := buildPCPMap(client, testNonce, mappedPort{udp, 12345}, netip.MustParseAddrPort("203.0.113.20:54321"), 7200)
 	if len(pkt) != pcpMapMsgLen {
 		t.Fatalf("len = %d, want %d", len(pkt), pcpMapMsgLen)
 	}
@@ -26,7 +26,7 @@ func TestBuildPCPMap(t *testing.T) {
 	if got := netip.AddrFrom16([16]byte(pkt[8:24])).Unmap(); got != client {
 		t.Fatalf("client = %s", got)
 	}
-	if !bytes.Equal(pkt[24:36], testNonce[:]) || pkt[36] != pcpProtoUDP {
+	if !bytes.Equal(pkt[24:36], testNonce[:]) || pkt[36] != 17 {
 		t.Fatal("nonce / protocol not encoded")
 	}
 	if binary.BigEndian.Uint16(pkt[40:42]) != 12345 || binary.BigEndian.Uint16(pkt[42:44]) != 54321 {
@@ -37,7 +37,7 @@ func TestBuildPCPMap(t *testing.T) {
 	}
 
 	// No suggestion: IPv4 "no preference" is ::ffff:0.0.0.0 (RFC 6887, section 11.1).
-	pkt = buildPCPMap(client, testNonce, 1, netip.AddrPort{}, 0)
+	pkt = buildPCPMap(client, testNonce, mappedPort{udp, 1}, netip.AddrPort{}, 0)
 	if got := netip.AddrFrom16([16]byte(pkt[44:60])); !got.Is4In6() || !got.Unmap().IsUnspecified() {
 		t.Fatalf("no-preference external = %s, want ::ffff:0.0.0.0", got)
 	}
@@ -49,7 +49,7 @@ func pcpReply(code pcpResultCode, nonce [12]byte, internal, ext uint16, extIP st
 	binary.BigEndian.PutUint32(b[4:8], lifetime)
 	binary.BigEndian.PutUint32(b[8:12], 42)
 	copy(b[24:36], nonce[:])
-	b[36] = pcpProtoUDP
+	b[36] = 17
 	binary.BigEndian.PutUint16(b[40:42], internal)
 	binary.BigEndian.PutUint16(b[42:44], ext)
 	ip := netip.MustParseAddr(extIP).As16()
@@ -58,7 +58,8 @@ func pcpReply(code pcpResultCode, nonce [12]byte, internal, ext uint16, extIP st
 }
 
 func TestParsePCPMap(t *testing.T) {
-	resp, ok, err := parsePCPMap(pcpReply(pcpSuccess, testNonce, 1000, 54321, "198.51.100.25", 3600), testNonce, 1000)
+	port := mappedPort{udp, 1000}
+	resp, ok, err := parsePCPMap(pcpReply(pcpSuccess, testNonce, 1000, 54321, "198.51.100.25", 3600), testNonce, port)
 	if err != nil || !ok {
 		t.Fatalf("parse = %v, %v", ok, err)
 	}
@@ -72,30 +73,30 @@ func TestParsePCPMap(t *testing.T) {
 		"other nonce":         pcpReply(pcpSuccess, other, 1000, 1, "198.51.100.25", 1),
 		"other internal port": pcpReply(pcpSuccess, testNonce, 1001, 1, "198.51.100.25", 1),
 		"short":               {pcpVersion, pcpOpMap | pcpOpReply},
-		"request":             buildPCPMap(netip.MustParseAddr("10.0.0.1"), testNonce, 1000, netip.AddrPort{}, 1),
+		"request":             buildPCPMap(netip.MustParseAddr("10.0.0.1"), testNonce, port, netip.AddrPort{}, 1),
 		"other opcode":        append([]byte{pcpVersion, pcpOpReply}, make([]byte, 58)...),
 	} {
-		if _, ok, err := parsePCPMap(b, testNonce, 1000); ok || err != nil {
+		if _, ok, err := parsePCPMap(b, testNonce, port); ok || err != nil {
 			t.Errorf("%s: ok=%v err=%v, want ignored", name, ok, err)
 		}
 	}
 
-	if _, _, err := parsePCPMap(pcpReply(pcpNotAuthorized, testNonce, 1000, 0, "0.0.0.0", 0), testNonce, 1000); err == nil || !strings.Contains(err.Error(), "NOT_AUTHORIZED") {
+	if _, _, err := parsePCPMap(pcpReply(pcpNotAuthorized, testNonce, 1000, 0, "0.0.0.0", 0), testNonce, port); err == nil || !strings.Contains(err.Error(), "NOT_AUTHORIZED") {
 		t.Fatalf("NOT_AUTHORIZED: err = %v", err)
 	}
-	if _, _, err := parsePCPMap(pcpReply(pcpAddressMismatch, other, 1000, 0, "0.0.0.0", 0), testNonce, 1000); err != nil {
+	if _, _, err := parsePCPMap(pcpReply(pcpAddressMismatch, other, 1000, 0, "0.0.0.0", 0), testNonce, port); err != nil {
 		t.Fatalf("an error answer to another request must be ignored, got %v", err)
 	}
 	// Header-only error answer.
 	hdr := pcpReply(pcpAddressMismatch, testNonce, 1000, 0, "0.0.0.0", 0)[:pcpHeaderLen]
-	if _, _, err := parsePCPMap(hdr, testNonce, 1000); err == nil || !strings.Contains(err.Error(), "ADDRESS_MISMATCH") {
+	if _, _, err := parsePCPMap(hdr, testNonce, port); err == nil || !strings.Contains(err.Error(), "ADDRESS_MISMATCH") {
 		t.Fatalf("header-only error: err = %v", err)
 	}
 	// A NAT-PMP-only server answers version 0.
-	if _, _, err := parsePCPMap([]byte{0, 0x81, 0, 1, 0, 0, 0, 0}, testNonce, 1000); !errors.Is(err, errPCPUnsupported) {
+	if _, _, err := parsePCPMap([]byte{0, 0x81, 0, 1, 0, 0, 0, 0}, testNonce, port); !errors.Is(err, errPCPUnsupported) {
 		t.Fatalf("NAT-PMP answer: err = %v, want errPCPUnsupported", err)
 	}
-	if _, _, err := parsePCPMap(pcpReply(pcpUnsuppVersion, testNonce, 1000, 0, "0.0.0.0", 0), testNonce, 1000); !errors.Is(err, errPCPUnsupported) {
+	if _, _, err := parsePCPMap(pcpReply(pcpUnsuppVersion, testNonce, 1000, 0, "0.0.0.0", 0), testNonce, port); !errors.Is(err, errPCPUnsupported) {
 		t.Fatalf("UNSUPP_VERSION: err = %v", err)
 	}
 	if got := pcpResultCode(200).String(); got != "result(200)" {
@@ -119,5 +120,24 @@ func TestValidMapping(t *testing.T) {
 		if err := validMapping(netip.MustParseAddrPort(tc.ext), tc.lifetime); (err == nil) != tc.ok {
 			t.Errorf("validMapping(%s, %d) = %v", tc.ext, tc.lifetime, err)
 		}
+	}
+}
+
+func TestPCPTransport(t *testing.T) {
+	port := mappedPort{tcp, 1000}
+	req := buildPCPMap(loopback, testNonce, port, netip.AddrPort{}, 60)
+	if req[36] != 6 {
+		t.Fatalf("MAP protocol = %d, want TCP (6)", req[36])
+	}
+	resp := pcpReply(pcpSuccess, testNonce, port.number, 5000, loopback.String(), 60)
+	if _, ok, _ := parsePCPMap(resp, testNonce, port); ok {
+		t.Fatal("accepted a UDP response for TCP")
+	}
+	resp[36] = 6
+	if _, ok, err := parsePCPMap(resp, testNonce, port); !ok || err != nil {
+		t.Fatalf("TCP response: ok=%v err=%v", ok, err)
+	}
+	if _, ok, _ := parsePCPMap(resp, testNonce, mappedPort{udp, port.number}); ok {
+		t.Fatal("accepted a TCP response for UDP")
 	}
 }

@@ -78,12 +78,13 @@ func upnpExternal(ctx context.Context, svc *soapService) (netip.Addr, error) {
 // upnpMapping is one live UPnP port mapping, owned by its lease.
 type upnpMapping struct {
 	svc      *soapService
-	internal netip.AddrPort
+	client   netip.Addr
+	port     mappedPort
 	external uint16
 	lease    uint32 // seconds; 0 is a permanent mapping
 }
 
-// create is the probe's creator: it adds a UDP mapping for port. It tries the
+// create is the probe's creator: it adds a mapping for port. It tries the
 // services in order. On each it asks for the internal port number as the
 // external port (IGD2 lets the gateway pick another free one), falls back to
 // a permanent mapping when the gateway only supports those, and after a port
@@ -91,11 +92,10 @@ type upnpMapping struct {
 // orphan: without knowing whether the gateway created a mapping whose answer
 // was lost, a delete could remove another host's mapping on that port, so
 // the lease bounds what is left.
-func (p *upnpProbe) create(ctx context.Context, port uint16, lease time.Duration) (liveMapping, protocol.PortMappingInfo, remover, error) {
+func (p *upnpProbe) create(ctx context.Context, port mappedPort, lease time.Duration) (liveMapping, protocol.PortMappingInfo, remover, error) {
 	if err := faultinject.Point(pointMap); err != nil {
 		return nil, protocol.PortMappingInfo{}, nil, err
 	}
-	internal := netip.AddrPortFrom(p.client, port)
 	var errs multiError
 	for i, svc := range p.services {
 		ext := p.external
@@ -106,8 +106,8 @@ func (p *upnpProbe) create(ctx context.Context, port uint16, lease time.Duration
 				continue
 			}
 		}
-		um := &upnpMapping{svc: svc, internal: internal, lease: uint32(lease / time.Second)}
-		err := um.add(ctx, port)
+		um := &upnpMapping{svc: svc, client: p.client, port: port, lease: uint32(lease / time.Second)}
+		err := um.add(ctx, port.number)
 		if upnpCode(err) == upnpErrConflict {
 			err = um.add(ctx, randomPort())
 		}
@@ -121,7 +121,7 @@ func (p *upnpProbe) create(ctx context.Context, port uint16, lease time.Duration
 		info := protocol.PortMappingInfo{
 			Method:   protocol.PortMapUPnP,
 			External: netip.AddrPortFrom(ext, um.external),
-			Internal: internal,
+			Internal: netip.AddrPortFrom(p.client, port.number),
 			Lease:    time.Duration(um.lease) * time.Second,
 		}
 		return um, info, nil, nil
@@ -136,9 +136,9 @@ func (um *upnpMapping) add(ctx context.Context, ext uint16) error {
 		var err error
 		got := ext
 		if um.svc.anyPort() {
-			got, err = um.svc.addAnyPortMapping(ctx, ext, um.internal.Port(), um.internal.Addr().String(), um.lease)
+			got, err = um.svc.addAnyPortMapping(ctx, ext, um.port, um.client.String(), um.lease)
 		} else {
-			err = um.svc.addPortMapping(ctx, ext, um.internal.Port(), um.internal.Addr().String(), um.lease)
+			err = um.svc.addPortMapping(ctx, ext, um.port, um.client.String(), um.lease)
 		}
 		if err != nil && um.lease != 0 && upnpCode(err) == upnpErrPermanent {
 			um.lease = 0 // only permanent mappings: release still deletes it
@@ -155,7 +155,7 @@ func (um *upnpMapping) add(ctx context.Context, ext uint16) error {
 }
 
 func (um *upnpMapping) renew(ctx context.Context) (time.Duration, error) {
-	err := um.svc.addPortMapping(ctx, um.external, um.internal.Port(), um.internal.Addr().String(), um.lease)
+	err := um.svc.addPortMapping(ctx, um.external, um.port, um.client.String(), um.lease)
 	if err != nil {
 		return 0, fmt.Errorf("upnp renew: %w", err)
 	}
@@ -163,7 +163,7 @@ func (um *upnpMapping) renew(ctx context.Context) (time.Duration, error) {
 }
 
 func (um *upnpMapping) remove(ctx context.Context) error {
-	if err := um.svc.deletePortMapping(ctx, um.external); err != nil {
+	if err := um.svc.deletePortMapping(ctx, um.external, um.port.proto); err != nil {
 		return fmt.Errorf("upnp delete: %w", err)
 	}
 	return nil

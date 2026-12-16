@@ -15,7 +15,7 @@ func FuzzPCPResponse(f *testing.F) {
 	f.Add(pcpReply(pcpNotAuthorized, testNonce, 1000, 0, "0.0.0.0", 0)[:pcpHeaderLen])
 	f.Add([]byte{0, 0x81, 0, 1, 0, 0, 0, 0})
 	f.Fuzz(func(t *testing.T, b []byte) {
-		resp, ok, err := parsePCPMap(b, testNonce, 1000)
+		resp, ok, err := parsePCPMap(b, testNonce, mappedPort{udp, 1000})
 		if !ok {
 			return
 		}
@@ -33,7 +33,7 @@ func FuzzNATPMPResponse(f *testing.F) {
 		if _, ok, err := parseNATPMPExternal(b); ok && (err != nil || len(b) < natpmpExtRespLen) {
 			t.Fatalf("external answer %x accepted with %v", b, err)
 		}
-		if _, _, ok, err := parseNATPMPMap(b, 1000); ok && (err != nil || len(b) < natpmpMapRespLen) {
+		if _, _, ok, err := parseNATPMPMap(b, mappedPort{udp, 1000}); ok && (err != nil || len(b) < natpmpMapRespLen) {
 			t.Fatalf("map answer %x accepted with %v", b, err)
 		}
 	})

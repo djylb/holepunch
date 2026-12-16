@@ -1,0 +1,70 @@
+package tcpsock
+
+import (
+	"context"
+	"errors"
+	"net"
+	"os"
+	"os/exec"
+	"syscall"
+	"testing"
+)
+
+// A socket without the reservation token must not be able to share
+// the listener, even when it explicitly requests Winsock address reuse.
+func TestReservation(t *testing.T) {
+	if len(os.Args) >= 3 && os.Args[len(os.Args)-2] == "--tcpsock-probe" {
+		checkReservedPort(t, os.Args[len(os.Args)-1])
+		return
+	}
+	e := listen(t, loopback())
+	ctx, cancel := context.WithTimeout(t.Context(), guard)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestReservation$", "-test.timeout=5s", "--", "--tcpsock-probe", e.LocalAddr().String())
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("reservation probe: %v, %s", err, out)
+	}
+	if dup, err := Listen(t.Context(), e.LocalAddr()); err == nil {
+		_ = dup.Close()
+		t.Fatal("obtained a second reservation")
+	}
+}
+
+func TestDialerReservation(t *testing.T) {
+	e := listen(t, loopback())
+	local := e.LocalAddr()
+	if err := e.Close(); err != nil {
+		t.Fatal(err)
+	}
+	d, err := NewDialer(t.Context(), local)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+	// The reservation must protect the port even before the first dial.
+	checkReservedPort(t, local.String())
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+	listen(t, local)
+}
+
+func checkReservedPort(t *testing.T, addr string) {
+	t.Helper()
+	lc := net.ListenConfig{Control: func(_, _ string, c syscall.RawConn) error {
+		var sockErr error
+		err := c.Control(func(fd uintptr) {
+			sockErr = syscall.SetsockoptInt(syscall.Handle(fd), syscall.SOL_SOCKET, syscall.SO_REUSEADDR, 1)
+		})
+		return errors.Join(err, sockErr)
+	}}
+	other, err := lc.Listen(t.Context(), "tcp4", addr)
+	if err == nil {
+		_ = other.Close()
+		t.Fatal("second listener bound the reserved port")
+	}
+	const wsaEACCES syscall.Errno = 10013
+	if !errors.Is(err, wsaEACCES) {
+		t.Fatalf("expected Winsock access denial, got %v", err)
+	}
+}

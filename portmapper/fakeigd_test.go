@@ -29,10 +29,11 @@ type fakeIGD struct {
 	ssdp          *net.UDPConn
 	done          chan struct{}
 	hangCh        chan struct{}
-	active        map[uint16]upnpEntry
+	active        map[mappedPort]upnpEntry
 	failAddsOn    string // AddPortMapping on this service fails
 	external      string
 	services      []string // svcIGD2, svcIGD1, svcPPP1, in description order
+	lastRenew     mappedPort
 	adds          int
 	renews        int
 	deletes       int
@@ -53,7 +54,7 @@ const (
 
 func newFakeIGD(t testing.TB, services ...string) *fakeIGD {
 	t.Helper()
-	f := &fakeIGD{services: services, external: "198.51.100.9", active: map[uint16]upnpEntry{}, done: make(chan struct{}), hangCh: make(chan struct{})}
+	f := &fakeIGD{services: services, external: "198.51.100.9", active: map[mappedPort]upnpEntry{}, done: make(chan struct{}), hangCh: make(chan struct{})}
 	f.srv = httptest.NewServer(http.HandlerFunc(f.serveHTTP))
 	c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
@@ -235,7 +236,18 @@ func (f *fakeIGD) serveSOAP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	extPort64, _ := strconv.ParseUint(args["NewExternalPort"], 10, 16)
-	extPort := uint16(extPort64)
+	extPort := mappedPort{number: uint16(extPort64)}
+	if action != "GetExternalIPAddress" {
+		switch args["NewProtocol"] {
+		case "TCP":
+			extPort.proto = tcp
+		case "UDP":
+			extPort.proto = udp
+		default:
+			soapFault(w, 402, "Invalid Args")
+			return
+		}
+	}
 	lease64, _ := strconv.ParseUint(args["NewLeaseDuration"], 10, 32)
 	switch action {
 	case "GetExternalIPAddress":
@@ -260,9 +272,10 @@ func (f *fakeIGD) serveSOAP(w http.ResponseWriter, r *http.Request) {
 					soapFault(w, upnpErrConflict, "ConflictInMappingEntry")
 					return
 				}
-				extPort = 50000 + uint16(len(f.active))
+				extPort.number = 50000 + uint16(len(f.active))
 			} else {
 				f.renews++
+				f.lastRenew = extPort
 			}
 		}
 		if _, ok := f.active[extPort]; !ok {
@@ -270,7 +283,7 @@ func (f *fakeIGD) serveSOAP(w http.ResponseWriter, r *http.Request) {
 		}
 		f.active[extPort] = entry
 		if action == "AddAnyPortMapping" {
-			soapResponse(w, service, action, "<NewReservedPort>"+strconv.Itoa(int(extPort))+"</NewReservedPort>")
+			soapResponse(w, service, action, "<NewReservedPort>"+strconv.Itoa(int(extPort.number))+"</NewReservedPort>")
 		} else {
 			soapResponse(w, service, action, "")
 		}

@@ -149,7 +149,7 @@ func TestMapUPnPPortConflict(t *testing.T) {
 	igd := newFakeIGD(t, svcIGD1)
 	m := newTestMapper(t, Config{}, testEnv{igd: igd})
 	pc := listenLoopback(t)
-	igd.set(func(f *fakeIGD) { f.active[portOf(pc)] = upnpEntry{internal: "192.0.2.1:1"} })
+	igd.set(func(f *fakeIGD) { f.active[mappedPort{udp, portOf(pc)}] = upnpEntry{internal: "192.0.2.1:1"} })
 
 	info, release, err := m.Map(context.Background(), pc, protocol.PortMappingPolicy{})
 	if err != nil {

@@ -33,10 +33,11 @@ type pcpEntry struct {
 }
 
 type fakeGW struct {
-	conn *net.UDPConn
-	port uint16
-	ext  netip.Addr
-	done chan struct{}
+	conn      *net.UDPConn
+	port      uint16
+	lastRenew mappedPort // guarded by mu
+	ext       netip.Addr
+	done      chan struct{}
 
 	mu            sync.Mutex
 	pcpMode       serveMode
@@ -46,8 +47,8 @@ type fakeGW struct {
 	holdPCP       bool // PCP requests wait for the first NAT-PMP external-address query
 	nextExt       uint16
 	grant         uint32 // maximum granted lifetime, seconds
-	pcpActive     map[uint16]pcpEntry
-	natActive     map[uint16]uint16
+	pcpActive     map[mappedPort]pcpEntry
+	natActive     map[mappedPort]uint16
 	pcpCreates    int
 	pcpRenews     int
 	pcpDeletes    int
@@ -72,8 +73,8 @@ func newFakeGW(t testing.TB) *fakeGW {
 		done:      make(chan struct{}),
 		grant:     3600,
 		nextExt:   40000,
-		pcpActive: map[uint16]pcpEntry{},
-		natActive: map[uint16]uint16{},
+		pcpActive: map[mappedPort]pcpEntry{},
+		natActive: map[mappedPort]uint16{},
 	}
 	go f.serve()
 	t.Cleanup(func() {
@@ -197,7 +198,7 @@ func (f *fakeGW) handlePCP(b []byte) []byte {
 	op := b[pcpHeaderLen:]
 	var nonce [12]byte
 	copy(nonce[:], op[:12])
-	internal := binary.BigEndian.Uint16(op[16:18])
+	internal := mappedPort{transport(op[12]), binary.BigEndian.Uint16(op[16:18])}
 	suggested := binary.BigEndian.Uint16(op[18:20])
 
 	resp := make([]byte, pcpMapMsgLen)
@@ -227,6 +228,7 @@ func (f *fakeGW) handlePCP(b []byte) []byte {
 	}
 	if exists {
 		f.pcpRenews++
+		f.lastRenew = internal
 	} else {
 		e = pcpEntry{nonce: nonce, ext: f.allocExt(suggested)}
 		f.pcpActive[internal] = e
@@ -260,17 +262,20 @@ func (f *fakeGW) handleNATPMP(b []byte) []byte {
 		ext4 := f.ext.As4()
 		copy(resp[8:12], ext4[:])
 		return resp
-	case natpmpOpMapUDP:
+	case natpmpOpMapUDP, natpmpOpMapTCP:
 		if len(b) < 12 {
 			return nil
 		}
-		internal := binary.BigEndian.Uint16(b[4:6])
+		internal := mappedPort{udp, binary.BigEndian.Uint16(b[4:6])}
+		if b[1] == natpmpOpMapTCP {
+			internal.proto = tcp
+		}
 		suggested := binary.BigEndian.Uint16(b[6:8])
 		lifetime := binary.BigEndian.Uint32(b[8:12])
 		resp := make([]byte, natpmpMapRespLen)
-		resp[1] = natpmpOpReply + natpmpOpMapUDP
+		resp[1] = natpmpOpReply + b[1]
 		binary.BigEndian.PutUint32(resp[4:8], 1234)
-		binary.BigEndian.PutUint16(resp[8:10], internal)
+		binary.BigEndian.PutUint16(resp[8:10], internal.number)
 		ext, exists := f.natActive[internal]
 		if lifetime == 0 {
 			if f.dropDeletes {
@@ -284,6 +289,7 @@ func (f *fakeGW) handleNATPMP(b []byte) []byte {
 		}
 		if exists {
 			f.natRenews++
+			f.lastRenew = internal
 		} else {
 			ext = f.allocExt(suggested)
 			f.natActive[internal] = ext

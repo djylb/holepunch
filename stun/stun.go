@@ -5,12 +5,11 @@
 // Binding Success Responses with XOR-MAPPED-ADDRESS (MAPPED-ADDRESS is
 // accepted as well, for RFC 3489 servers), and a header check that tells a
 // STUN message from other traffic on the same socket (RFC 7983). There is
-// no authentication, no FINGERPRINT check and no TCP.
+// no authentication or FINGERPRINT check.
 //
-// Query is a complete client on a caller's socket, Serve a complete server,
-// and DefaultServers lists public servers on several continents.
-//
-// Serving uses bounded per-socket rate limiter state.
+// Query and Serve use UDP. Serve limits replies per socket and per source.
+// DefaultServers lists public servers for Query.
+// QueryTCP and ServeTCPConn use an established TCP connection.
 package stun
 
 import (

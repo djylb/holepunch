@@ -15,4 +15,8 @@
 // [PairResult] describes the UDP protocol outcome, including final reports
 // actually received in initiator, responder order. A local QUIC handshake
 // and application confirmation are separate events at each endpoint.
+//
+// [Host.IntroduceTCP] exchanges candidates from dedicated, authenticated
+// TCP observation connections. For TCP alone, set [HostConfig.NoObserver]
+// and deliver the results over the application's private signaling channel.
 package coord

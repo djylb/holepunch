@@ -1,13 +1,14 @@
 # holepunch
 
-UDP hole punching for Go. Two clients that both reach a coordinator server
-can establish a direct UDP path. Choose a raw UDP session for a datagram
-protocol, or a certificate-pinned QUIC connection with automatic reconnection.
+Direct TCP and UDP connections for Go. Choose a TCP byte stream, a raw
+UDP session or certificate-pinned QUIC over UDP. The TCP path works with
+your existing signaling service and needs no external STUN server.
 
 The application authenticates the peers on its signaling channels and
-authorizes their pairing. The library measures their NATs, schedules punch
-rounds and hands over each confirmed path. The application decides when to
-switch its traffic, drain a previous path or keep using a relay.
+authorizes their pairing. For UDP, the library measures NAT behavior and
+schedules punch rounds. For TCP, the application coordinates the two
+endpoint roles. In both cases the application decides when to switch
+traffic, drain a previous path or keep using a relay.
 
 Requires Go 1.26.
 
@@ -17,7 +18,18 @@ Requires Go 1.26.
 go get github.com/djylb/holepunch
 ```
 
-## Features
+## TCP or UDP?
+
+| Task | Entry point |
+| --- | --- |
+| Connect two peers over TCP | [TCP rendezvous](#tcp-rendezvous) |
+| Bind a TCP listener and dial from its port | `tcpsock.Listen` and `Endpoint.DialContext` |
+| Request a gateway lease | `portmapper.Mapper.MapTCP` for TCP or `Map` for UDP |
+| Observe a socket with a STUN server of your choice | `stun.QueryTCP` or `stun.Query` |
+| Establish a raw UDP path | `holepunch.Punch` |
+| Run QUIC over the confirmed UDP path | `standalone/quicpath` |
+
+## UDP features
 
 - **NAT measurement.** A built-in observer server measures each client's
   mapping, filtering and port allocation from several ports, verifies the
@@ -64,6 +76,8 @@ go get github.com/djylb/holepunch
 | `github.com/djylb/holepunch/portmapper`     | UPnP IGD, NAT-PMP and PCP port mapping                                |
 | `github.com/djylb/holepunch/protocol`       | control messages, NAT traits, plans and reasons shared by both sides  |
 | `github.com/djylb/holepunch/stun`           | STUN Binding messages, a client query and a minimal server            |
+| `github.com/djylb/holepunch/tcppath`        | one authenticated TCP connection per attempt |
+| `github.com/djylb/holepunch/tcpsock`        | same-port TCP listeners and outgoing connections |
 | `github.com/djylb/holepunch/udpsock`        | UDP socket helpers: ICMP error reports, TTL / hop limit, truncation   |
 | `github.com/djylb/holepunch/hostaddr`       | the host's addresses classified as loopback, LAN, public or overlay   |
 | `github.com/djylb/holepunch/nattest`        | in-process NAT and network simulator for tests                        |
@@ -78,7 +92,56 @@ go get github.com/djylb/holepunch
 
 ## Usage
 
-### Pair two peers on the server
+### TCP rendezvous
+
+Use [`tcppath.Connect`](tcppath/example_test.go) with a deadline. Select
+`Passive` on the listener and `Active` on the dialer, or `Simultaneous`
+on both. These roles are independent of which peer authenticates as the
+TLS server. Supply two callbacks:
+
+- `Exchange` returns an authorized destination. It can use a known address
+  directly or call the supplied dial function to reach your observer.
+  The library keeps these sockets open through authentication.
+- `Authenticate` checks the peer and attempt, returning the authenticated
+  connection. The caller owns that connection on success. Canceling the
+  attempt after handoff leaves it open.
+
+For custom lifetimes use `tcpsock.Listen` for a listener that can dial,
+or `tcpsock.NewDialer` to open multiple outgoing connections from one
+port. Share the same object across observations and the final dial so
+Windows can use one port reservation. Use a dedicated local port.
+
+For an unknown mapping, use the coordinator as the observer:
+
+1. Each endpoint opens a dedicated TCP connection to the application’s
+   coordinator from the local port it intends to use. Keep it open during
+   setup. Authenticate each peer and bind both connections to the same
+   attempt. A proxy address, a UDP mapping, or a control connection from
+   another port cannot identify that TCP mapping.
+2. On the server, call `host.IntroduceTCP(ctx, a, b)` with the two
+   `coord.TCPPeer` values. For a TCP-only host use
+   `coord.HostConfig{Policy: policy, NoObserver: true}` to skip UDP sockets.
+   The host checks the pairing policy and returns each peer’s view of the
+   other. It borrows the connections without reading, writing or closing
+   them. Send each result only to its recipient over authenticated private
+   signaling. Check local routing policy before dialing a candidate.
+3. Choose one listener and one dialer if either side can accept connections.
+   Alternatively, both peers can agree to dial at the same time from fixed
+   source ports. Simultaneous open depends on the network and the OS.
+   Authenticate the resulting stream against the expected peer and attempt
+   before handing it to the application. The coordinator carries no payload.
+
+An observation is evidence of a mapping to one destination. It does not
+prove that another peer can connect. For an explicit gateway lease, keep
+the release function from `MapTCP` and call it before closing the listener.
+Use separate leases for TCP and UDP even when the port numbers match.
+
+For a standard STUN endpoint, call `stun.QueryTCP` sequentially on the same
+connection. You can serve this protocol yourself with `stun.ServeTCPConn`.
+The library never selects a third-party TCP server or starts periodic
+queries on its own. Close the stream on a failed transaction.
+
+### Pair two UDP peers on the server
 
 Create one host for the lifetime of the service. Supply the application's
 authorization function, which receives the identities established by the

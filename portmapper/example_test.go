@@ -54,3 +54,29 @@ func ExampleMapper() {
 	defer func() { _ = release() }() // before the socket is closed
 	fmt.Printf("peers can reach %s via %s (port_map %+v)\n", info.Internal, info.External, info.Report())
 }
+
+// ExampleMapper_MapTCP maps a TCP listener and keeps the lease until the
+// caller finishes serving. It is only compiled because it needs a gateway.
+func ExampleMapper_MapTCP() {
+	m := portmapper.New(portmapper.Config{Network: osNetwork{}})
+	defer func() { _ = m.Close() }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	var lc net.ListenConfig
+	ln, err := lc.Listen(ctx, "tcp4", ":0")
+	if err != nil {
+		return
+	}
+	defer func() { _ = ln.Close() }()
+
+	local := ln.Addr().(*net.TCPAddr).AddrPort()
+	info, release, err := m.MapTCP(ctx, local, protocol.PortMappingPolicy{})
+	if err != nil {
+		fmt.Println("no TCP mapping:", err)
+		return
+	}
+	defer func() { _ = release() }()
+	fmt.Printf("TCP %s forwards to %s via %s\n", info.External, info.Internal, info.Method)
+	// Serve connections on ln. The lease survives the setup deadline.
+}

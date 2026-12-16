@@ -2,6 +2,7 @@ package coord
 
 import (
 	"encoding/base64"
+	"net/netip"
 	"slices"
 	"time"
 
@@ -364,6 +365,17 @@ func hasOverlay(v protocol.FamilyView) bool {
 	return slices.ContainsFunc(v.Endpoints, func(e protocol.Endpoint) bool { return e.Source == protocol.EndpointOverlay })
 }
 
+// lanPrefix is the common scope heuristic for private candidates. A
+// prefix match alone does not establish authorization or reachability.
+func lanPrefix(ip netip.Addr) netip.Prefix {
+	bits := 24
+	if ip.Is6() {
+		bits = 64
+	}
+	prefix, _ := ip.Prefix(bits)
+	return prefix
+}
+
 // sameLAN reports whether the two views have LAN endpoints in one /24 (IPv4)
 // or /64 (IPv6): the LAN prefixes intersect.
 func sameLAN(a, b protocol.FamilyView) bool {
@@ -371,11 +383,7 @@ func sameLAN(a, b protocol.FamilyView) bool {
 		if x.Source != protocol.EndpointLAN {
 			continue
 		}
-		bits := 24
-		if x.Addr.Addr().Is6() {
-			bits = 64
-		}
-		px, _ := x.Addr.Addr().Prefix(bits)
+		px := lanPrefix(x.Addr.Addr())
 		for _, y := range b.Endpoints {
 			if y.Source == protocol.EndpointLAN && px.Contains(y.Addr.Addr()) {
 				return true

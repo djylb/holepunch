@@ -20,6 +20,7 @@ const (
 	natpmpVersion    = 0 // also what a NAT-PMP-only server answers a PCP request with
 	natpmpOpExternal = 0
 	natpmpOpMapUDP   = 1
+	natpmpOpMapTCP   = 2
 	natpmpOpReply    = 128
 	natpmpExtRespLen = 12
 	natpmpMapRespLen = 16
@@ -64,24 +65,31 @@ func parseNATPMPExternal(b []byte) (netip.Addr, bool, error) {
 	return netip.AddrFrom4([4]byte(b[8:12])), true, nil
 }
 
-func buildNATPMPMap(internalPort, suggestedPort uint16, lifetime uint32) []byte {
+func (p transport) natpmpOpcode() byte {
+	if p == tcp {
+		return natpmpOpMapTCP
+	}
+	return natpmpOpMapUDP
+}
+
+func buildNATPMPMap(port mappedPort, suggestedPort uint16, lifetime uint32) []byte {
 	pkt := make([]byte, 12)
 	pkt[0] = natpmpVersion
-	pkt[1] = natpmpOpMapUDP
-	binary.BigEndian.PutUint16(pkt[4:6], internalPort)
+	pkt[1] = port.proto.natpmpOpcode()
+	binary.BigEndian.PutUint16(pkt[4:6], port.number)
 	binary.BigEndian.PutUint16(pkt[6:8], suggestedPort)
 	binary.BigEndian.PutUint32(pkt[8:12], lifetime)
 	return pkt
 }
 
 // parseNATPMPMap returns the mapped external port and the granted lifetime
-// from the answer to a map request for internalPort.
-func parseNATPMPMap(b []byte, internalPort uint16) (external uint16, lifetime uint32, ok bool, err error) {
-	ok, err = natpmpHeader(b, natpmpOpMapUDP)
+// from the answer to a map request for port.
+func parseNATPMPMap(b []byte, port mappedPort) (external uint16, lifetime uint32, ok bool, err error) {
+	ok, err = natpmpHeader(b, port.proto.natpmpOpcode())
 	if !ok || err != nil || len(b) < natpmpMapRespLen {
 		return 0, 0, false, err
 	}
-	if binary.BigEndian.Uint16(b[8:10]) != internalPort {
+	if binary.BigEndian.Uint16(b[8:10]) != port.number {
 		return 0, 0, false, nil
 	}
 	return binary.BigEndian.Uint16(b[10:12]), binary.BigEndian.Uint32(b[12:16]), true, nil
@@ -125,18 +133,18 @@ type natpmpMapping struct {
 	server   netip.AddrPort
 	client   netip.Addr
 	external netip.AddrPort
-	port     uint16 // internal port
-	lifetime uint32 // requested lifetime, seconds
+	port     mappedPort // internal port
+	lifetime uint32     // requested lifetime, seconds
 }
 
 // create is the probe's creator: it requests a mapping of the probe's client
 // address and port.
-func (p *natpmpProbe) create(ctx context.Context, port uint16, lease time.Duration) (live liveMapping, info protocol.PortMappingInfo, orphan remover, err error) {
+func (p *natpmpProbe) create(ctx context.Context, port mappedPort, lease time.Duration) (live liveMapping, info protocol.PortMappingInfo, orphan remover, err error) {
 	if err := faultinject.Point(pointMap); err != nil {
 		return nil, info, nil, err
 	}
 	nm := &natpmpMapping{open: p.open, server: p.server, client: p.client, port: port, lifetime: uint32(lease / time.Second)}
-	extPort, lifetime, out, err := nm.request(ctx, port, nm.lifetime)
+	extPort, lifetime, out, err := nm.request(ctx, port.number, nm.lifetime)
 	if err != nil {
 		if out == unanswered {
 			orphan = nm
@@ -150,7 +158,7 @@ func (p *natpmpProbe) create(ctx context.Context, port uint16, lease time.Durati
 	info = protocol.PortMappingInfo{
 		Method:   protocol.PortMapNATPMP,
 		External: nm.external,
-		Internal: netip.AddrPortFrom(p.client, port),
+		Internal: netip.AddrPortFrom(p.client, port.number),
 		Lease:    time.Duration(lifetime) * time.Second,
 	}
 	return nm, info, nil, nil

@@ -76,14 +76,14 @@ func Query(ctx context.Context, conn net.PacketConn, server netip.AddrPort) (map
 			return netip.AddrPort{}, err
 		}
 		if !time.Now().Before(end) {
-			return netip.AddrPort{}, queryTimeout(ctx)
+			return netip.AddrPort{}, deadlineError(ctx, ErrNoResponse)
 		}
 		if _, err := conn.WriteTo(req, to); err != nil {
 			if ctx.Err() != nil {
 				return netip.AddrPort{}, context.Cause(ctx)
 			}
 			if !time.Now().Before(end) {
-				return netip.AddrPort{}, queryTimeout(ctx)
+				return netip.AddrPort{}, deadlineError(ctx, ErrNoResponse)
 			}
 			return netip.AddrPort{}, err
 		}
@@ -110,7 +110,7 @@ func Query(ctx context.Context, conn net.PacketConn, server netip.AddrPort) (map
 					return netip.AddrPort{}, context.Cause(ctx)
 				case errors.As(err, &ne) && ne.Timeout():
 					if !time.Now().Before(end) {
-						return netip.AddrPort{}, queryTimeout(ctx)
+						return netip.AddrPort{}, deadlineError(ctx, ErrNoResponse)
 					}
 				case errors.Is(err, net.ErrClosed) || soft >= maxSoftErrors:
 					return netip.AddrPort{}, err
@@ -135,12 +135,13 @@ func Query(ctx context.Context, conn net.PacketConn, server netip.AddrPort) (map
 	return netip.AddrPort{}, ErrNoResponse
 }
 
-func queryTimeout(ctx context.Context) error {
+// The socket timeout may arrive before the context timer publishes its cause.
+func deadlineError(ctx context.Context, fallback error) error {
 	if d, ok := ctx.Deadline(); ok && !time.Now().Before(d) {
 		<-ctx.Done()
 		return context.Cause(ctx)
 	}
-	return ErrNoResponse
+	return fallback
 }
 
 // sameAddr reports whether from is server.

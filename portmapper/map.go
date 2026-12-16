@@ -20,6 +20,27 @@ const (
 	maxLease = 24 * time.Hour
 )
 
+// A mappedPort keeps the IP protocol number with the internal port for
+// the entire lifetime of a mapping, including compensating deletes.
+type mappedPort struct {
+	proto  transport
+	number uint16
+}
+
+type transport uint8
+
+const (
+	tcp transport = 6
+	udp transport = 17
+)
+
+func (p transport) String() string {
+	if p == tcp {
+		return "TCP"
+	}
+	return "UDP"
+}
+
 // preference is the order in which methods provide a mapping.
 var preference = [...]protocol.PortMapMethod{protocol.PortMapPCP, protocol.PortMapNATPMP, protocol.PortMapUPnP}
 
@@ -39,7 +60,7 @@ type attemptResult struct {
 // creator requests a mapping of the local port after a successful probe. Like
 // pcpCreate, it returns as orphan a mapping the gateway may hold although the
 // request failed.
-type creator func(ctx context.Context, port uint16, lease time.Duration) (live liveMapping, info protocol.PortMappingInfo, orphan remover, err error)
+type creator func(ctx context.Context, port mappedPort, lease time.Duration) (live liveMapping, info protocol.PortMappingInfo, orphan remover, err error)
 
 // attempt is the parallel phase of one method. Its goroutine hands the result
 // to Map, or disposes of it when Map has stopped waiting.
@@ -57,20 +78,21 @@ func newAttempt(method protocol.PortMapMethod) *attempt {
 	return &attempt{method: method, ready: make(chan struct{})}
 }
 
-// mapConn is Map inside its recover boundary. It finds the gateway, runs the
+// acquire is shared by Map and MapTCP. It finds the gateway, runs the
 // parallel phase of every enabled method and lets the most preferred method
 // that succeeded provide the mapping.
-func (m *Mapper) mapConn(ctx context.Context, conn net.PacketConn, policy protocol.PortMappingPolicy) (*lease, error) {
-	if m.isClosed() {
-		return nil, errMapperClosed
+func (m *Mapper) acquire(ctx context.Context, policy protocol.PortMappingPolicy, proto transport, ap netip.AddrPort) (*lease, error) {
+	if !ap.IsValid() {
+		return nil, errors.New("portmapper: invalid local address")
 	}
-	if life.IsNil(m.cfg.Network) {
-		return nil, errNoNetwork
+	if ap.Port() == 0 {
+		return nil, fmt.Errorf("portmapper: conn local address %s has no port", ap)
 	}
-	bind, port, err := localAddr(conn)
-	if err != nil {
-		return nil, err
+	bind := ap.Addr().Unmap()
+	if !bind.Is4() && !bind.IsUnspecified() {
+		return nil, fmt.Errorf("%w: conn is bound to IPv6 address %s", ErrUnsupported, bind)
 	}
+	port := mappedPort{proto: proto, number: ap.Port()}
 	methods := enabledMethods(policy)
 	if len(methods) == 0 {
 		return nil, fmt.Errorf("%w: every method is disabled by the policy", ErrUnsupported)
@@ -153,7 +175,7 @@ func (m *Mapper) locate(ctx context.Context, bind netip.Addr) (local, gw netip.A
 	// out when it is bound to a wildcard address. Request sockets are bound to
 	// it so that PCP's client address matches the packets' source.
 	local = bind
-	if !local.IsValid() {
+	if local.IsUnspecified() {
 		if local, err = m.outbound(dctx); err != nil {
 			if ctx.Err() != nil {
 				err = m.ctxErr(ctx)
@@ -174,7 +196,7 @@ func (m *Mapper) locate(ctx context.Context, bind netip.Addr) (local, gw netip.A
 // runAttempt is the parallel phase of one method. It runs in a goroutine of
 // the group and always delivers exactly one result, also when the attempt
 // panics.
-func (m *Mapper) runAttempt(ctx context.Context, a *attempt, gw, local netip.Addr, port uint16, lease time.Duration) {
+func (m *Mapper) runAttempt(ctx context.Context, a *attempt, gw, local netip.Addr, port mappedPort, lease time.Duration) {
 	var r attemptResult
 	perr := life.Safe("portmap.attempt", func() {
 		actx, cancel := context.WithTimeout(ctx, m.cfg.AttemptTimeout)
@@ -250,7 +272,7 @@ func removeWithin(parent context.Context, r remover, timeout time.Duration) {
 // create turns the result of a method's parallel phase into a mapping: PCP's
 // was created in that phase, NAT-PMP and UPnP create theirs now. A panic
 // fails this method only, so the next one is still tried.
-func (m *Mapper) create(ctx context.Context, method protocol.PortMapMethod, r attemptResult, port uint16, lease time.Duration) (live liveMapping, info protocol.PortMappingInfo, err error) {
+func (m *Mapper) create(ctx context.Context, method protocol.PortMapMethod, r attemptResult, port mappedPort, lease time.Duration) (live liveMapping, info protocol.PortMappingInfo, err error) {
 	if r.orphan != nil {
 		m.discard(r.orphan, compensateTimeout)
 	}
@@ -288,33 +310,21 @@ func leaseDuration(p protocol.PortMappingPolicy) time.Duration {
 	return min(max(p.Lease(), minLease), maxLease)
 }
 
-// localAddr returns the IPv4 address conn is bound to (invalid for a wildcard
-// bind) and its port. LocalAddr is the only method of conn that is called.
-func localAddr(conn net.PacketConn) (netip.Addr, uint16, error) {
+// localAddr reads only the socket's bound address.
+func localAddr(conn net.PacketConn) (netip.AddrPort, error) {
 	if life.IsNil(conn) {
-		return netip.Addr{}, 0, errNilConn
+		return netip.AddrPort{}, errNilConn
 	}
 	var la net.Addr
 	if perr := life.Safe("conn.LocalAddr", func() { la = conn.LocalAddr() }); perr != nil {
-		return netip.Addr{}, 0, perr
+		return netip.AddrPort{}, perr
 	}
 	if life.IsNil(la) {
-		return netip.Addr{}, 0, errors.New("portmapper: conn has no local address")
+		return netip.AddrPort{}, errors.New("portmapper: conn has no local address")
 	}
 	ap := netaddr.AddrPortOf(la)
 	if !ap.IsValid() {
-		return netip.Addr{}, 0, fmt.Errorf("portmapper: conn local address %q is not an ip:port", la)
+		return netip.AddrPort{}, fmt.Errorf("portmapper: conn local address %q is not an ip:port", la)
 	}
-	if ap.Port() == 0 {
-		return netip.Addr{}, 0, fmt.Errorf("portmapper: conn local address %s has no port", la)
-	}
-	ip := ap.Addr().Unmap()
-	switch {
-	case !ip.IsValid() || ip.IsUnspecified():
-		return netip.Addr{}, ap.Port(), nil
-	case ip.Is4():
-		return ip, ap.Port(), nil
-	default:
-		return netip.Addr{}, 0, fmt.Errorf("%w: conn is bound to IPv6 address %s", ErrUnsupported, ip)
-	}
+	return ap, nil
 }

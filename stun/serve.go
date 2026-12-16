@@ -82,9 +82,15 @@ func (cfg ServerConfig) Serve(conn net.PacketConn) error {
 	}
 }
 
-// addrPort converts a datagram's source address.
+// addrPort converts a peer's socket address.
 func addrPort(a net.Addr) (netip.AddrPort, bool) {
 	switch a := a.(type) {
+	case *net.TCPAddr:
+		if a == nil || a.Port <= 0 || a.Port > 65535 {
+			return netip.AddrPort{}, false
+		}
+		ap := a.AddrPort()
+		return netip.AddrPortFrom(ap.Addr().WithZone(""), ap.Port()), ap.IsValid()
 	case *net.UDPAddr:
 		if a == nil {
 			return netip.AddrPort{}, false
