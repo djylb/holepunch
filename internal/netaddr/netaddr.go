@@ -76,6 +76,18 @@ func Unusable(a netip.Addr) bool {
 	return false
 }
 
+// TCPPeerIP accepts a concrete address for a TCP introduction. Hosts
+// can pair loopback peers, but a local zone has no meaning to a peer.
+func TCPPeerIP(ip netip.Addr) bool {
+	return ip.Zone() == "" && (ip.IsGlobalUnicast() || ip.IsLoopback())
+}
+
+// TCPDestination checks the port and address pair after unmapping.
+// A socket owner may allow a wider IP scope than an introduction does.
+func TCPDestination(local, remote netip.AddrPort) bool {
+	return remote.Port() != 0 && local.Addr().BitLen() == remote.Addr().BitLen() && local != remote
+}
+
 // UsableTarget reports whether ap can be the destination of an initiated
 // packet at all: a port and an address that is not Unusable. Which targets
 // a side may actually aim at is admission's call.

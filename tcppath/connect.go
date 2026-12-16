@@ -12,7 +12,6 @@ import (
 
 	"github.com/djylb/holepunch/internal/life"
 	"github.com/djylb/holepunch/internal/netaddr"
-	"github.com/djylb/holepunch/protocol"
 	"github.com/djylb/holepunch/tcpsock"
 )
 
@@ -81,7 +80,7 @@ func Connect(ctx context.Context, opts Options) (net.Conn, error) {
 	}
 	opts.Local = netaddr.Unmap(opts.Local)
 	switch {
-	case !unicast(opts.Local.Addr()):
+	case !netaddr.TCPPeerIP(opts.Local.Addr()):
 		return nil, errors.New("tcppath: invalid local IP")
 	case opts.Mode < Active || opts.Mode > Simultaneous:
 		return nil, errors.New("tcppath: invalid mode")
@@ -114,10 +113,6 @@ func Connect(ctx context.Context, opts Options) (net.Conn, error) {
 }
 
 func endpoint(a net.Addr) netip.AddrPort { return netaddr.Unmap(netaddr.AddrPortOf(a)) }
-
-func unicast(ip netip.Addr) bool {
-	return ip.Zone() == "" && (ip.IsGlobalUnicast() || ip.IsLoopback())
-}
 
 func open(ctx context.Context, o Options, observations *life.Group) (raw net.Conn, release func() error, err error) {
 	var ep *tcpsock.Endpoint
@@ -155,7 +150,7 @@ func open(ctx context.Context, o Options, observations *life.Group) (raw net.Con
 		return nil, release, err
 	}
 	remote = netaddr.Unmap(remote)
-	if !protocol.UsableEndpoint(protocol.FamilyOf(o.Local.Addr()), remote) || !unicast(remote.Addr()) || remote == o.Local {
+	if !netaddr.TCPPeerIP(remote.Addr()) || !netaddr.TCPDestination(o.Local, remote) {
 		return nil, release, errors.New("tcppath: invalid peer endpoint")
 	}
 	if ep == nil {

@@ -139,7 +139,7 @@ func tcpSource(addr net.Addr) netip.AddrPort {
 		return netip.AddrPort{}
 	}
 	ap := netaddr.Unmap(a.AddrPort())
-	if !ap.Addr().IsGlobalUnicast() && !ap.Addr().IsLoopback() {
+	if !netaddr.TCPPeerIP(ap.Addr()) {
 		return netip.AddrPort{}
 	}
 	return ap

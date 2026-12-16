@@ -207,7 +207,7 @@ func (b binding) dial(ctx context.Context, remote netip.AddrPort) (net.Conn, err
 		return nil, err
 	}
 	remote = netaddr.Unmap(remote)
-	if !unicast(remote.Addr()) || remote.Port() == 0 || remote.Addr().BitLen() != b.local.Addr().BitLen() || remote == b.local {
+	if !unicast(remote.Addr()) || !netaddr.TCPDestination(b.local, remote) {
 		return nil, fmt.Errorf("tcpsock: invalid destination %v for %v", remote, b.local)
 	}
 	d := net.Dialer{Control: b.control}
