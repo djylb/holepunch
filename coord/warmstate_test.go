@@ -104,15 +104,16 @@ func TestWarmStates(t *testing.T) {
 // The second family is measured only after both clients have received go 1.
 // A final report alone cannot register a new target: both cookies must match.
 func TestWarmFamilyAfterGo(t *testing.T) {
-	t.Run("verified", func(t *testing.T) { familyAfterGo(t, true, true, true) })
-	t.Run("missing cookie", func(t *testing.T) { familyAfterGo(t, true, false, true) })
+	t.Run("verified", func(t *testing.T) { familyAfterGo(t, true, true, true, false) })
+	t.Run("confirm retry", func(t *testing.T) { familyAfterGo(t, true, true, true, true) })
+	t.Run("missing cookie", func(t *testing.T) { familyAfterGo(t, true, false, true, false) })
 }
 
-func TestLegacyPeerKeepsSummaryFamilies(t *testing.T) { familyAfterGo(t, true, true, false) }
+func TestLegacyPeerKeepsSummaryFamilies(t *testing.T) { familyAfterGo(t, true, true, false, false) }
 
-func TestMeasuredFamilyAfterGo(t *testing.T) { familyAfterGo(t, false, true, true) }
+func TestMeasuredFamilyAfterGo(t *testing.T) { familyAfterGo(t, false, true, true, false) }
 
-func familyAfterGo(t *testing.T, warm, verified, supportsAddition bool) {
+func familyAfterGo(t *testing.T, warm, verified, supportsAddition, retry bool) {
 	t.Helper()
 	n := nattest.NewNetwork()
 	defer func() { _ = n.Close() }()
@@ -183,6 +184,14 @@ func familyAfterGo(t *testing.T, warm, verified, supportsAddition bool) {
 			t.Fatal("promoted a family still in use by the probers")
 		}
 	}
+	if retry {
+		hit := protocol.FamilyOutcome{Family: u4, Hit: true, Sent: 1, Recv: 1}
+		for _, g := range p.endRound(1, [2]simclient.Outcome{hit, hit}) {
+			if g == nil || g.Round != 2 || g.AddFamily != nil {
+				t.Fatalf("expected confirmation retry, got %+v", g)
+			}
+		}
+	}
 	const elapsed = 100 * time.Millisecond
 	r.clk.Advance(elapsed)
 	for i := range clients {
@@ -209,7 +218,18 @@ func familyAfterGo(t *testing.T, warm, verified, supportsAddition bool) {
 		return true
 	})
 	var gos [2]*protocol.PunchGo
-	if verified && supportsAddition {
+	wantRound := uint8(2)
+	if retry {
+		p.s.activateLateFamily()
+		p.s.mu.Lock()
+		added := p.s.st.plan.lateFamily[0].Family.Valid()
+		p.s.mu.Unlock()
+		if added {
+			t.Fatal("late family interrupted confirmation retry")
+		}
+		gos = p.endRound(2, [2]simclient.Outcome{fired(2), fired(2)})
+		wantRound = 3
+	} else if verified && supportsAddition {
 		// Neither side reports a result, and the fake clock stays inside
 		// round 1. The last verified report alone must trigger go 2.
 		for i := range gos {
@@ -219,15 +239,15 @@ func familyAfterGo(t *testing.T, warm, verified, supportsAddition bool) {
 		rec := p.s.st.rounds.records[0]
 		from, keyed := p.s.st.plan.familyFrom[u6.Index()], p.s.st.plan.hasKey
 		p.s.mu.Unlock()
-		if rec.Duration != elapsed || rec.Class != plan.RoundNoReport || from != 1 || keyed {
+		if rec.Duration != elapsed || rec.Class != plan.RoundPreempted || from != 1 || keyed {
 			t.Fatalf("preempted round %+v, family from %d, keyed %v", rec, from, keyed)
 		}
 	} else {
 		gos = p.endRound(1, [2]simclient.Outcome{fired(2), fired(2)})
 	}
 	for i, g := range gos {
-		if g == nil || g.Round != 2 || g.Plan == nil {
-			t.Fatal("no round 2")
+		if g == nil || g.Round != wantRound || g.Plan == nil {
+			t.Fatalf("no round %d", wantRound)
 		}
 		if g.Retry == nil || g.Retry.PairClass == "" || !g.Retry.Advice.Valid() {
 			t.Fatalf("later round lost its current retry classification: %+v", g)

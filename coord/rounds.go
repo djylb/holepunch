@@ -564,11 +564,14 @@ func (s *session) recordLocked(class plan.RoundClass, now time.Time) roundRecord
 // and applies the coordinator's stop rules before the planner is asked for
 // the next round on the session goroutine.
 func (s *session) endRoundLocked(now time.Duration) effects {
+	return s.endRoundAsLocked(now, s.st.rounds.cur.classNow())
+}
+
+func (s *session) endRoundAsLocked(now time.Duration, class plan.RoundClass) effects {
 	st := &s.st
 	cur := &st.rounds.cur
 	var fx effects
 	cur.evaluating = true
-	class := cur.classNow()
 	st.rounds.records = append(st.rounds.records, s.recordLocked(class, s.at(now)))
 	st.rounds.prev = append(st.rounds.prev, s.outcomeLocked(class))
 	rec := st.rounds.records[len(st.rounds.records)-1]
@@ -743,7 +746,7 @@ func (s *session) stopTermLocked(reason protocol.Reason, stopDetail protocol.Det
 // family. A hard primary cannot rule out a viable alternative.
 func (st *sessionState) hopelessFamilies() bool {
 	for _, f := range st.plan.cls.Families {
-		if st.rounds.nonRescue >= engine.CheapRounds && engine.SeqRndVerdict(st.plan.cin.Measured, f) {
+		if engine.CheapRoundsDone(st.rounds.prev, st.plan.familyFrom[f.Index()]) && engine.SeqRndVerdict(st.plan.cin.Measured, f) {
 			continue
 		}
 		for _, v := range st.plan.views {

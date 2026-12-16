@@ -35,6 +35,7 @@ const (
 	RoundOneWay                        // only one direction carried packets
 	RoundNoContact                     // no peer packet either way
 	RoundBlocked                       // udp_blocked, or ICMP unreachable >= 50
+	RoundPreempted                     // verified late family cut short a round without results
 )
 
 // ClassifyInput is the classification input. Every view is by role: the

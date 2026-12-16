@@ -190,3 +190,10 @@ func TestSeqRndVerdict(t *testing.T) {
 		t.Error("a verdict on APDF at Medium confidence")
 	}
 }
+
+func TestCheapRoundsExcludePreemptions(t *testing.T) {
+	prev := []api.RoundOutcome{{Class: api.RoundPreempted}, {Class: api.RoundNoContact}, {Rescue: true}, {Class: api.RoundNoContact}}
+	if CheapRoundsDone(prev[:3], 0) || !CheapRoundsDone(prev, 0) || CheapRoundsDone(prev, 2) {
+		t.Fatal("incorrect cheap-round accounting")
+	}
+}

@@ -194,6 +194,11 @@ func (s *session) lateFamilyInputLocked(now time.Duration) (planTicket, lateFami
 	if st.state != statePunching || !st.plan.finalRaw[0] || !st.plan.finalRaw[1] || st.plan.lateFamily[0].Family.Valid() || s.handle == nil || len(st.adm.pair.SharedFamilies) != 1 {
 		return planTicket{}, lateFamilyIn{}, false
 	}
+	// While evaluating, prev ends with the round just completed. During
+	// its retry the same outcome remains last until that retry finishes.
+	if prev := st.rounds.prev; len(prev) > 0 && prev[len(prev)-1].Class == plan.RoundConfirmLost {
+		return planTicket{}, lateFamilyIn{}, false
+	}
 	cur := &st.rounds.cur
 	t := s.ticketLocked(cur.n+1, false)
 	t.preempt = !cur.evaluating
@@ -237,7 +242,7 @@ func (s *session) lateFamilyInputLocked(now time.Duration) (planTicket, lateFami
 func (s *session) canPreemptLocked(now time.Duration) bool {
 	cur := &s.st.rounds.cur
 	return !cur.rescue && cur.results == [2]*protocol.RoundResult{} && cur.assists == [2][2]int{} &&
-		s.stopRulesLocked(plan.RoundNoReport, now) == nil
+		s.stopRulesLocked(plan.RoundPreempted, now) == nil
 }
 
 func (s *session) applyLateFamilyLocked(t planTicket, in lateFamilyIn, d decision, nowT time.Time) effects {
@@ -255,7 +260,7 @@ func (s *session) applyLateFamilyLocked(t planTicket, in lateFamilyIn, d decisio
 		}
 		// Record the interrupted round before setting the new ladder's
 		// starting index. Its grants remain charged.
-		fx = s.endRoundLocked(now)
+		fx = s.endRoundAsLocked(now, plan.RoundPreempted)
 	}
 	// Keep existing admission sets (including drift and port mappings).
 	st.plan.lateFamily, st.plan.familyFrom[f.Index()] = in.views, len(st.rounds.prev)

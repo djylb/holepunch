@@ -10,6 +10,22 @@ import (
 // r2 under its verdict (SeqRndVerdict).
 const CheapRounds = 2
 
+// CheapRoundsDone counts completed regular windows since the family
+// joined. A preempted window spent its grant and a MaxRounds slot, but
+// did not test a rung. Rescue rounds do not test the ladder either.
+func CheapRoundsDone(prev []api.RoundOutcome, from int) bool {
+	n := 0
+	for _, r := range prev[min(from, len(prev)):] {
+		if !r.Rescue && r.Class != api.RoundPreempted {
+			n++
+			if n >= CheapRounds {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // summaryVerdict reports whether Classify may end the session at summary
 // time, without sending a punch packet.
 //

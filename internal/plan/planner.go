@@ -227,11 +227,10 @@ func (DefaultPlanner) Round(r api.RoundInput) api.RoundDecision {
 	// An unconfirmed end without contact is hard_symmetric_random when both
 	// sides of each family are RND, or its only viable cheap rounds ran. The
 	// measurement decides, not a run-time correction.
-	cheapDone := countNonRescue(in.Prev) >= CheapRounds
 	hopeless := true
 	for _, f := range in.fams {
 		doubleRandom := f.CatA == CatRND && f.CatB == CatRND
-		if !doubleRandom && (!f.CheapOnly || !cheapDone) {
+		if !doubleRandom && (!f.CheapOnly || !CheapRoundsDone(in.Prev, f.From)) {
 			hopeless = false
 			break
 		}
@@ -369,8 +368,14 @@ func pickFamilies(in input, order []api.VariantID) (picks []familyPick, bindBloc
 	return picks, bindBlocked
 }
 
+// Both an interrupted window and a lost confirmation keep the same
+// variant and budget ceiling on the next attempt.
+func repeatRung(c api.RoundClass) bool {
+	return c == api.RoundConfirmLost || c == api.RoundPreempted
+}
+
 // nextIndex is the family's ladder position for this round: the last
-// recorded variant's position plus one, except ConfirmLost repeats it (same
+// recorded variant's position plus one, except repeatRung keeps it (same
 // variant, no step skipped), counting the rounds since the
 // family's ladder started (familyPlan.From). A family whose last record is
 // VInvalid has exhausted its ladder. Rescue rounds do not advance; a family
@@ -385,7 +390,7 @@ func nextIndex(in input, i int, ladder []api.VariantID) int {
 		if o.Rescue {
 			continue
 		}
-		if o.Class != api.RoundConfirmLost {
+		if !repeatRung(o.Class) {
 			rungs++
 		}
 		if v, ok := familyVariantOf(o, i, fam); ok {
@@ -405,7 +410,7 @@ func nextIndex(in input, i int, ladder []api.VariantID) int {
 		// the rounds the family ran.
 		base = runs - 1
 	}
-	if lastClass == api.RoundConfirmLost {
+	if repeatRung(lastClass) {
 		return base
 	}
 	return base + 1
@@ -512,7 +517,7 @@ func forceSingleSocket(in input, role int) bool {
 // assignClasses gives each running family its effective class and returns
 // the round's class, the highest of them. The guard is the
 // round's: at most one class above the previous round's actual class — the
-// same class after ConfirmLost, which repeats a variant without escalating
+// same class after a repeat, which repeats a variant without escalating
 // — and on the first round at most min(the family's Ladder[0]
 // class, balanced) unless memory promoted the primary variant. heavy needs
 // round 2 with random-EDM evidence in the family, else round 3.
@@ -521,7 +526,7 @@ func assignClasses(in input, picks []familyPick) protocol.BudgetClass {
 	var guard protocol.BudgetClass
 	if hasLast {
 		r := prevRank(last)
-		if last.Class != api.RoundConfirmLost {
+		if !repeatRung(last.Class) {
 			r++
 		}
 		guard = protocol.ClassOfRank(r)

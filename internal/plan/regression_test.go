@@ -1434,3 +1434,18 @@ func TestPredictPeerHugeVelocity(t *testing.T) {
 		assertEmittable(t, dec)
 	}
 }
+
+func TestPreemptedRoundKeepsRungAndChargesAttempt(t *testing.T) {
+	f := protocol.FamilyUDP4
+	a, b := openTraits(f), openTraits(f)
+	var p DefaultPlanner
+	cl := p.Classify(classifyInput(a, b))
+	first := p.Round(roundInput(cl, a, b, 1, nil))
+	prev := []api.RoundOutcome{outcomeOf(1, first, api.RoundPreempted)}
+	in := roundInput(cl, a, b, 2, prev)
+	in.MaxRounds = 2
+	d := p.Round(in)
+	if d.Stop != "" || d.Variant != first.Variant || d.Budget != first.Budget || !d.Final {
+		t.Fatalf("expected final attempt on %v/%v, got %v/%v final=%v stop=%v", first.Variant, first.Budget, d.Variant, d.Budget, d.Final, d.Stop)
+	}
+}
