@@ -98,6 +98,9 @@ func Listen(ctx context.Context, local netip.AddrPort) (*Endpoint, error) {
 		return nil, err
 	}
 	lc := net.ListenConfig{Control: b.control}
+	// Keep the listener and outbound sockets on plain TCP. Some Linux
+	// kernels cannot share a port across MPTCP and TCP sockets.
+	lc.SetMultipathTCP(false)
 	ln, err := lc.Listen(ctx, networkFor(local), b.local.String())
 	if err != nil {
 		_ = b.release()
@@ -211,6 +214,7 @@ func (b binding) dial(ctx context.Context, remote netip.AddrPort) (net.Conn, err
 		return nil, fmt.Errorf("tcpsock: invalid destination %v for %v", remote, b.local)
 	}
 	d := net.Dialer{Control: b.control}
+	d.SetMultipathTCP(false)
 	c, err := d.DialTCP(ctx, networkFor(b.local), b.local, remote)
 	if err != nil {
 		return nil, err

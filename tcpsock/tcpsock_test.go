@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"os"
 	"testing"
 	"time"
 
@@ -72,6 +73,12 @@ func exchange(t *testing.T, a, b net.Conn) {
 }
 
 func TestEndpoint(t *testing.T) {
+	testLoopbacks(t, testEndpoint)
+}
+
+func TestEndpointListenerMPTCPDefault(t *testing.T) {
+	// Model a process that enables MPTCP for listeners only.
+	t.Setenv("GODEBUG", os.Getenv("GODEBUG")+",multipathtcp=2")
 	testLoopbacks(t, testEndpoint)
 }
 
