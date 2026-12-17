@@ -53,6 +53,11 @@ type Config struct {
 	// address for a dial, or the local address for a listener. It may run
 	// concurrently. Do not retain or close the socket. An error aborts
 	// this open without retrying on an uncontrolled socket.
+	//
+	// Control should return promptly. For dials from a Dialer or Endpoint,
+	// Control runs synchronously after the dial is registered. Close waits
+	// for the dial to finish, so Control must not synchronously call Close
+	// on that Dialer or Endpoint or wait for it to close.
 	//holepunch:callback
 	Control func(network, address string, conn syscall.RawConn) error
 }
