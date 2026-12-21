@@ -10,7 +10,7 @@ require (
 )
 
 require (
-	github.com/djylb/netmon v0.0.0-20261221041840-1bc5eddfbd20 // indirect
+	github.com/djylb/netmon v0.0.0-20261221151806-2d3ecaceba96 // indirect
 	golang.org/x/crypto v0.61.0 // indirect
 	golang.org/x/net v0.65.0 // indirect
 	golang.org/x/sys v0.51.0 // indirect

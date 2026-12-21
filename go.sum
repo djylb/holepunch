@@ -1,4 +1,4 @@
-github.com/djylb/netmon v0.0.0-20261221041840-1bc5eddfbd20 h1:f6iHEeMY0miIx8jqPZ0bMFT1PyEb2KfhCPo6F/YHH34=
-github.com/djylb/netmon v0.0.0-20261221041840-1bc5eddfbd20/go.mod h1:0c3PV/u5sEZABy842nXZ7f7vQul/8J7ICb+Oodbk2lQ=
+github.com/djylb/netmon v0.0.0-20261221151806-2d3ecaceba96 h1:1ekcTu2Ombk1S5ptPkEf45zuL6kwRboP85Bf478+oGo=
+github.com/djylb/netmon v0.0.0-20261221151806-2d3ecaceba96/go.mod h1:0c3PV/u5sEZABy842nXZ7f7vQul/8J7ICb+Oodbk2lQ=
 github.com/djylb/timeshim v0.0.0-20261220195132-5e55432e8dd1 h1:y+H0cF+IiOpbTedOh9hi22HRVXmqa3sqBdChwgFkISE=
 github.com/djylb/timeshim v0.0.0-20261220195132-5e55432e8dd1/go.mod h1:btb4BaMuOhpcFZzNgd0ZiXt621fpdKjgi6uClfmtZek=
