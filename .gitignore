@@ -29,3 +29,5 @@ profile.cov
 
 # Offline inspection input
 /.inspect/
+go.work
+go.work.sum
