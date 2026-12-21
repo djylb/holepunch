@@ -15,16 +15,21 @@ import (
 const analyzer = "golang.org/x/tools/go/analysis/passes/fieldalignment/cmd/fieldalignment@v0.52.0"
 
 func main() {
-	for _, tags := range []string{"", "holepunch_faultinject"} {
-		if err := check(tags); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
+	// Each module is checked from its own directory: the repository has no
+	// workspace file, so one invocation cannot span both modules.
+	for _, dir := range []string{".", "standalone"} {
+		for _, tags := range []string{"", "holepunch_faultinject"} {
+			if err := check(dir, tags); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
 		}
 	}
 }
 
-func check(tags string) error {
-	cmd := exec.Command("go", "run", analyzer, "-json", "-tags="+tags, "./...", "./standalone/...")
+func check(dir, tags string) error {
+	cmd := exec.Command("go", "run", analyzer, "-json", "-tags="+tags, "./...")
+	cmd.Dir = dir
 	cmd.Stderr = os.Stderr
 	out, err := cmd.Output()
 	if err != nil {
@@ -50,7 +55,7 @@ func check(tags string) error {
 	}
 	if len(findings) != 0 {
 		slices.Sort(findings)
-		return fmt.Errorf("fieldalignment (-tags=%s)\n%s", tags, strings.Join(findings, "\n"))
+		return fmt.Errorf("fieldalignment (%s, -tags=%s)\n%s", dir, tags, strings.Join(findings, "\n"))
 	}
 	return nil
 }
