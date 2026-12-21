@@ -70,14 +70,14 @@ func TestQueryTCPFrame(t *testing.T) {
 			if err == nil {
 				t.Fatalf("wrong ID: %v, %v", got, err)
 			}
-			if got.IsValid() {
+			if got != (netip.AddrPort{}) {
 				t.Fatalf("wrong ID: %v, %v", got, err)
 			}
 		case c.cleanupErr != nil:
 			if !errors.Is(err, cleanup) {
 				t.Fatalf("cleanup: %v, %v", got, err)
 			}
-			if got.IsValid() {
+			if got != (netip.AddrPort{}) {
 				t.Fatalf("cleanup: %v, %v", got, err)
 			}
 		default:
