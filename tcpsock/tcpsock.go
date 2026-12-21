@@ -169,10 +169,10 @@ func (cfg Config) Listen(ctx context.Context, local netip.AddrPort) (*Endpoint, 
 }
 
 func (b binding) endpoint(ln net.Listener) *Endpoint {
-	life, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(context.Background())
 	return &Endpoint{
 		listener: ln, local: b.local, dial: b.dial, release: b.release,
-		life: life, cancel: cancel,
+		life: ctx, cancel: cancel,
 	}
 }
 

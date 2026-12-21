@@ -67,16 +67,25 @@ func TestQueryTCPFrame(t *testing.T) {
 		}
 		switch {
 		case c.wrongID:
-			if err == nil || got.IsValid() {
+			if err == nil {
+				t.Fatalf("wrong ID: %v, %v", got, err)
+			}
+			if got.IsValid() {
 				t.Fatalf("wrong ID: %v, %v", got, err)
 			}
 		case c.cleanupErr != nil:
-			if !errors.Is(err, cleanup) || got.IsValid() {
+			if !errors.Is(err, cleanup) {
+				t.Fatalf("cleanup: %v, %v", got, err)
+			}
+			if got.IsValid() {
 				t.Fatalf("cleanup: %v, %v", got, err)
 			}
 		default:
-			if err != nil || got != c.RemoteAddr().(*net.TCPAddr).AddrPort() {
-				t.Fatalf("mapped %v, %v", got, err)
+			if err != nil {
+				t.Fatalf("mapped: %v", err)
+			}
+			if got != c.RemoteAddr().(*net.TCPAddr).AddrPort() {
+				t.Fatalf("mapped %v", got)
 			}
 		}
 	}

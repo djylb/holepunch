@@ -94,6 +94,17 @@ func Connect(ctx context.Context, opts Options) (net.Conn, error) {
 	observations := life.New(ctx)
 	raw, release, err := open(ctx, opts, observations)
 	var conn net.Conn
+	defer func() {
+		if err == nil {
+			return
+		}
+		if raw != nil {
+			_ = raw.Close()
+		}
+		if !life.IsNil(conn) && conn != raw {
+			_ = life.Safe("tcppath.close", func() { _ = conn.Close() })
+		}
+	}()
 	if err == nil && ctx.Err() == nil {
 		conn, err = opts.authenticate(ctx, raw)
 	}
@@ -104,12 +115,6 @@ func Connect(ctx context.Context, opts Options) (net.Conn, error) {
 	}
 	err = errors.Join(err, observations.Close(0), life.Cause(ctx))
 	if err != nil {
-		if raw != nil {
-			_ = raw.Close()
-		}
-		if !life.IsNil(conn) && conn != raw {
-			_ = life.Safe("tcppath.close", func() { _ = conn.Close() })
-		}
 		return nil, err
 	}
 	return conn, nil
