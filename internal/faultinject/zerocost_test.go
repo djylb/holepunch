@@ -75,7 +75,7 @@ func compileZeroCost(t *testing.T, tags string) []byte {
 
 // The hex dump follows the instruction listing and is separated from its
 // printable rendering by at least two spaces.
-var hexDump = regexp.MustCompile(`^\s+0x[0-9a-f]+ ((?:[0-9a-f]{2} )*[0-9a-f]{2})  `)
+var hexDump = regexp.MustCompile(`^\s+0x[0-9a-f]+ ((?:[0-9a-f]{2} )*[0-9a-f]{2}) {2}`)
 
 var relocationLine = regexp.MustCompile(`^\s+rel (\S+) t=(\S+) (.+)$`)
 
