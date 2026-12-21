@@ -285,7 +285,10 @@ func (r *superviseRunner[T, E]) retry(number uint64, err error, n int) {
 		p.stop(err)
 		return
 	}
-	if isClosed(p.netChange) {
+	// A later attempt or network change already owns the next wake-up.
+	// An older loss may still terminate the path above, but must not
+	// replace a parked request or reset the replacement's retry delay.
+	if number < r.number || r.pending || isClosed(p.netChange) {
 		return
 	}
 	r.stopTimer()

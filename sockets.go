@@ -266,19 +266,20 @@ func (s *udpSock) receive(buf []byte) receivedDatagram {
 func (s *udpSock) readLoop(sink packetSink, cnt *famCounters) {
 	defer close(s.readDone)
 	buf := make([]byte, readBufferSize)
-	for {
+	// Clearing an unexpected timeout can overwrite a concurrent stopRead.
+	// Recheck before entering any further blocking read.
+	for !s.stopping.Load() {
 		d := s.receive(buf)
+		if s.stopping.Load() {
+			return
+		}
 		if err := d.err; err != nil {
 			var ne net.Error
 			switch {
 			case errors.As(err, &ne) && ne.Timeout() || errors.Is(err, os.ErrDeadlineExceeded):
-				if s.stopping.Load() {
-					return
+				if s.conn.SetReadDeadline(time.Time{}) == nil {
+					continue
 				}
-				_ = s.conn.SetReadDeadline(time.Time{})
-				continue
-			case errors.Is(err, net.ErrClosed):
-				return
 			case udpsock.IsICMPReport(err):
 				sink.noteICMP(s)
 				continue
@@ -287,9 +288,6 @@ func (s *udpSock) readLoop(sink packetSink, cnt *famCounters) {
 				continue
 			}
 			sink.readFailed(s)
-			return
-		}
-		if s.stopping.Load() {
 			return
 		}
 		if faultinject.Point(fiReadloopPacket) != nil {

@@ -72,3 +72,17 @@ func TestTerminalReasonBothRND(t *testing.T) {
 		t.Errorf("one-way with bothRND -> %s, want one_way_udp_only", r)
 	}
 }
+
+func TestTerminalReasonKeepsBidirectionalContact(t *testing.T) {
+	from := []netip.AddrPort{netip.AddrPortFrom(netip.IPv6Loopback(), 1)}
+	for name, ev := range map[string]api.Evidence{
+		"received": {Hit: [2]bool{true, true}},
+		"sources":  {SeenFrom: [2][]netip.AddrPort{from, from}},
+		"assists":  {PeerSeenUs: [2]bool{true, true}},
+		"mixed":    {Hit: [2]bool{true}, PeerSeenUs: [2]bool{true}},
+	} {
+		if got := TerminalReason(ev, true); got != protocol.ReasonCandidateTimeout {
+			t.Errorf("%s: %s, want candidate_timeout", name, got)
+		}
+	}
+}

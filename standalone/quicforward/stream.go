@@ -168,36 +168,59 @@ func (s *streamConn) LocalAddr() net.Addr { return s.qc.LocalAddr() }
 // RemoteAddr returns the QUIC connection's remote address.
 func (s *streamConn) RemoteAddr() net.Addr { return s.qc.RemoteAddr() }
 
-// relay copies a↔b until both directions end, then closes both. A
-// direction that ends cleanly half-closes its destination; one that fails
-// aborts both connections, which ends the other direction too. The second
-// direction runs on a goroutine of g.
-func relay(g *life.Group, a, b net.Conn) {
-	abort := func() {
-		_ = a.Close()
-		_ = b.Close()
+// relayEnd gives shutdown and both copy directions a single close owner.
+// Keep the original connection for io.Copy and optional half-close methods.
+type relayEnd struct {
+	conn   net.Conn
+	closed atomic.Bool
+}
+
+func (e *relayEnd) Close() error {
+	if !e.closed.CompareAndSwap(false, true) {
+		return nil
 	}
+	var err error
+	if pe := life.Safe("quicforward.close", func() { err = e.conn.Close() }); pe != nil {
+		return pe
+	}
+	return err
+}
+
+func (e *relayEnd) release(g *life.Group) {
+	_ = e.Close()
+	g.Disown(e)
+}
+
+// relay half-closes each destination on EOF and aborts both directions
+// on error, including a panic from an application connection.
+func relay(g *life.Group, local *relayEnd, stream net.Conn) {
+	remote := &relayEnd{conn: stream}
+	abort := func() {
+		_ = local.Close()
+		_ = remote.Close()
+	}
+	defer abort()
 	done := make(chan struct{})
 	if !g.Go("quicforward.relay", func(context.Context) {
 		defer close(done)
-		pipe(a, b, abort)
+		pipe(local.conn, stream, abort)
 	}) {
-		abort()
 		return
 	}
-	pipe(b, a, abort)
+	pipe(stream, local.conn, abort)
 	<-done
-	abort()
 }
 
-// pipe copies src to dst.
 func pipe(dst, src net.Conn, abort func()) {
-	if _, err := io.Copy(dst, src); err != nil {
-		abort()
-		return
-	}
-	cw, ok := dst.(interface{ CloseWrite() error })
-	if !ok || cw.CloseWrite() != nil {
+	clean := false
+	pe := life.Safe("quicforward.copy", func() {
+		if _, err := io.Copy(dst, src); err != nil {
+			return
+		}
+		cw, ok := dst.(interface{ CloseWrite() error })
+		clean = ok && cw.CloseWrite() == nil
+	})
+	if pe != nil || !clean {
 		abort()
 	}
 }

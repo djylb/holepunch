@@ -227,7 +227,7 @@ func writeRequest(ctx context.Context, conn net.Conn, msg proto.Message) error {
 	if err := ctx.Err(); err != nil {
 		return context.Cause(ctx)
 	}
-	restore := life.Interrupt(ctx, conn.SetWriteDeadline)
+	restore := life.InterruptWrite(ctx, conn)
 	err := proto.Write(conn, msg, 0)
 	err = errors.Join(err, restore())
 	if ctx.Err() != nil {

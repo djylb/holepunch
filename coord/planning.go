@@ -652,7 +652,7 @@ func (s *session) applyRound1Locked(d decision, nowT time.Time) effects {
 				Budget:         s.budget,
 				Round1:         st.rounds.cur.plans[r],
 				Mode:           st.plan.mode,
-				Advice:         st.plan.cls.Advice,
+				Advice:         st.currentAdvice(),
 				BackgroundOnly: st.plan.bgOnly,
 			},
 		}

@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/djylb/holepunch/holepunchtest"
@@ -378,6 +379,9 @@ func BenchmarkEncodeDecode(b *testing.B) {
 // the punching protocol, even if the connection omitted its write error.
 func TestWriteIncomplete(t *testing.T) {
 	c := incompleteWriter{}
+	if err := WriteJSON(c, "payload", MaxPayload); !errors.Is(err, io.ErrShortWrite) {
+		t.Fatalf("short JSON frame: %v", err)
+	}
 	if err := Write(c, &Heartbeat{}, 0); !errors.Is(err, io.ErrShortWrite) {
 		t.Fatalf("short frame: %v", err)
 	}
@@ -386,3 +390,117 @@ func TestWriteIncomplete(t *testing.T) {
 type incompleteWriter struct{ net.Conn }
 
 func (incompleteWriter) Write(p []byte) (int, error) { return len(p) - 1, nil }
+
+type restoreConn struct {
+	net.Conn
+	input                       *bytes.Reader
+	err                         error
+	cleared                     int
+	panics, closePanics, closed bool
+}
+
+func (c *restoreConn) Read(p []byte) (int, error) {
+	if c.closed {
+		return 0, net.ErrClosed
+	}
+	return c.input.Read(p)
+}
+
+func (c *restoreConn) SetReadDeadline(at time.Time) error {
+	if !at.IsZero() {
+		return nil
+	}
+	c.cleared++
+	if c.panics {
+		panic(c.err)
+	}
+	return c.err
+}
+
+func (c *restoreConn) Close() error {
+	c.closed = true
+	if c.closePanics {
+		panic("close failed after release")
+	}
+	return nil
+}
+
+func TestReadClosesAfterRestoreFailure(t *testing.T) {
+	frame, err := Encode(&Fail{Code: CodeBusy, Message: "retry"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{"error", "deadline panic", "close panic"} {
+		t.Run(mode, func(t *testing.T) {
+			c := &restoreConn{input: bytes.NewReader(frame), err: errors.New("restore"), panics: mode == "deadline panic", closePanics: mode == "close panic"}
+			m, readErr := Read(t.Context(), c)
+			if readErr != nil || m == nil || m.Type() != TypeFail {
+				t.Fatalf("lost complete response: %v, %v", m, readErr)
+			}
+			if c.cleared != 1 || !c.closed {
+				t.Fatalf("reset attempts = %d, closed = %v", c.cleared, c.closed)
+			}
+			if _, nextErr := Read(t.Context(), c); !errors.Is(nextErr, net.ErrClosed) {
+				t.Fatalf("next read: %v", nextErr)
+			}
+		})
+	}
+}
+
+type cancelReadConn struct {
+	net.Conn
+	closes int
+}
+
+func (*cancelReadConn) SetReadDeadline(time.Time) error { return errors.New("deadlines unavailable") }
+
+func (c *cancelReadConn) Close() error { c.closes++; return c.Conn.Close() }
+
+func TestReadCancellationWithoutDeadlines(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a, b := net.Pipe()
+		defer func() { _ = a.Close(); _ = b.Close() }()
+		c := &cancelReadConn{Conn: a}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { _, err := Read(ctx, c); done <- err }()
+		synctest.Wait()
+		cancel()
+		synctest.Wait()
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) || c.closes != 1 {
+				t.Fatalf("err=%v closes=%d", err, c.closes)
+			}
+		default:
+			_ = a.Close()
+			t.Fatalf("read stayed blocked after cancellation, returned %v only after close", <-done)
+		}
+	})
+}
+
+func BenchmarkReadComplete(b *testing.B) {
+	frame, err := Encode(&Heartbeat{})
+	if err != nil {
+		b.Fatal(err)
+	}
+	c := &restoreConn{input: bytes.NewReader(nil)}
+	b.ReportAllocs()
+	for b.Loop() {
+		c.input.Reset(frame)
+		if _, err := Read(context.Background(), c); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkWriteJSON(b *testing.B) {
+	m := &Heartbeat{}
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := WriteJSON(io.Discard, m, MaxPayload); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

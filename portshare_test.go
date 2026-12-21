@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"net"
 	"net/netip"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -851,5 +853,123 @@ func TestSharedHopLimitAfterWriteDeadline(t *testing.T) {
 	}
 	if _, err := a.WriteToUDPAddrPort([]byte("x"), netip.MustParseAddrPort("198.51.100.2:9")); !errors.Is(err, os.ErrDeadlineExceeded) {
 		t.Fatalf("write err = %v", err)
+	}
+}
+
+type immediateReplyConn struct {
+	net.PacketConn
+	reply func(netip.AddrPort)
+	err   error
+	short bool
+}
+
+func (*immediateReplyConn) SetWriteDeadline(time.Time) error { return nil }
+
+func (c *immediateReplyConn) WriteToUDPAddrPort(p []byte, dst netip.AddrPort) (int, error) {
+	if c.err != nil {
+		return 0, c.err
+	}
+	if c.short {
+		return len(p) - 1, nil
+	}
+	if c.reply != nil {
+		c.reply(dst)
+	}
+	return len(p), nil
+}
+
+func TestSharedReplyDuringWrite(t *testing.T) {
+	pc := new(immediateReplyConn)
+	sh := &portShare{sp: new(SharedPorts), conn: pc, turn: make(chan struct{}, 1)}
+	a, b := sh.add(nil, false), sh.add(nil, false)
+	from := netip.AddrPortFrom(netip.IPv6Loopback(), 1)
+	id := stun.NewTransactionID()
+	req := stun.AppendBindingRequest(nil, id)
+	pc.reply = func(dst netip.AddrPort) {
+		sh.route(stun.AppendBindingResponse(nil, id, dst), dst)
+	}
+	if _, err := a.WriteToUDPAddrPort(req, from); err != nil {
+		t.Fatal(err)
+	}
+	if len(a.q) != 1 || len(b.q) != 0 {
+		t.Fatalf("reply queues = %d, %d, want 1, 0", len(a.q), len(b.q))
+	}
+	if d := <-a.q; d.err != nil || d.from != from || !bytes.Equal(d.buf, stun.AppendBindingResponse(nil, id, from)) {
+		t.Fatalf("unexpected reply: %+v", d)
+	}
+}
+
+func BenchmarkSharedClaimedWrite(b *testing.B) {
+	sh := &portShare{sp: new(SharedPorts), conn: new(immediateReplyConn), turn: make(chan struct{}, 1), owners: make(map[netip.AddrPort]*sharedConn)}
+	c := sh.add(nil, false)
+	to := netip.AddrPortFrom(netip.IPv6Loopback(), 1)
+	if !c.claim([]netip.AddrPort{to}) {
+		b.Fatal("claim")
+	}
+	data := make([]byte, 1200)
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := c.WriteToUDPAddrPort(data, to); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func TestSharedFailedWriteRouting(t *testing.T) {
+	for _, mode := range []string{"error", "short", "panic"} {
+		for _, existing := range []bool{false, true} {
+			pc := new(immediateReplyConn)
+			sh := &portShare{sp: new(SharedPorts), conn: pc, turn: make(chan struct{}, 1)}
+			writer, other := sh.add(nil, false), sh.add(nil, false)
+			remote := netip.AddrPortFrom(netip.IPv6Loopback(), 1)
+			other.noteWrote(remote)
+			if existing {
+				writer.noteWrote(remote)
+			}
+			want := net.ErrClosed
+			switch mode {
+			case "error":
+				pc.err = want
+			case "short":
+				pc.short = true
+				want = io.ErrShortWrite
+			case "panic":
+				pc.reply = func(netip.AddrPort) { panic(want) }
+			}
+			var err error
+			var panicked any
+			func() {
+				defer func() { panicked = recover() }()
+				_, err = writer.WriteToUDPAddrPort([]byte("request"), remote)
+			}()
+			panicErr, _ := panicked.(error)
+			if mode == "panic" && !errors.Is(panicErr, want) || mode != "panic" && (panicked != nil || !errors.Is(err, want)) {
+				t.Errorf("%s: err=%v panic=%v", mode, err, panicked)
+			}
+			_, remembered := writer.wrote[remote]
+			writers := sh.writers[remote]
+			if remembered != existing || slices.Contains(writers, writer) != existing || !slices.Contains(writers, other) || len(writers) != 1+len(writer.wrote) {
+				t.Fatalf("%s: previous registration=%v, remembered=%v, writers=%d", mode, existing, remembered, len(writers))
+			}
+		}
+	}
+}
+
+type fallbackWriter struct{ net.PacketConn }
+
+func (fallbackWriter) SetWriteDeadline(time.Time) error          { return nil }
+func (fallbackWriter) WriteTo(p []byte, _ net.Addr) (int, error) { return len(p), nil }
+
+func BenchmarkSharedWriteRouting(b *testing.B) {
+	sh := &portShare{sp: new(SharedPorts), conn: fallbackWriter{}, turn: make(chan struct{}, 1)}
+	c := sh.add(nil, false)
+	to := netip.AddrPortFrom(netip.IPv6Loopback(), 1)
+	payload := []byte("request")
+	c.noteWrote(to)
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := c.WriteToUDPAddrPort(payload, to); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

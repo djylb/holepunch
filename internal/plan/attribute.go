@@ -30,24 +30,16 @@ func AttributeDetail(ev api.Evidence) (protocol.Reason, protocol.Detail) {
 		return protocol.ReasonUDPBlocked, ""
 	}
 
-	// A direction works when the receiving side got a packet, or the server
-	// relayed a peer_seen proving it. PeerSeenUs[0] means a peer_seen about the
-	// initiator arrived (the responder saw the initiator -> initiator->responder
-	// works); PeerSeenUs[1] is the reverse. Reading PeerSeenUs lets the client
-	// reach the one-way conclusion from its own evidence alone.
-	seenI := ev.Hit[0] || len(ev.SeenFrom[0]) > 0 // initiator received (responder->initiator works)
-	seenR := ev.Hit[1] || len(ev.SeenFrom[1]) > 0 // responder received (initiator->responder works)
-	toInit := seenI || ev.PeerSeenUs[1]           // responder->initiator path works
-	toResp := seenR || ev.PeerSeenUs[0]           // initiator->responder path works
+	toInit, toResp := directions(ev)
 
 	switch {
 	case toInit && !toResp:
-		if seenI {
+		if received(ev, 0) {
 			return protocol.ReasonOneWayUDPOnly, "initiator_hears_responder"
 		}
 		return protocol.ReasonOneWayUDPOnly, "we_hear_peer"
 	case toResp && !toInit:
-		if seenR {
+		if received(ev, 1) {
 			return protocol.ReasonOneWayUDPOnly, "responder_hears_initiator"
 		}
 		return protocol.ReasonOneWayUDPOnly, "peer_hears_us"
@@ -73,12 +65,27 @@ func AttributeDetail(ev api.Evidence) (protocol.Reason, protocol.Detail) {
 	return protocol.ReasonCandidateTimeout, ""
 }
 
-// TerminalReason is the stop reason once a ladder is exhausted: Attribute
-// from the evidence, except that the plain
-// candidate_timeout becomes hard_symmetric_random only when both sides are RND.
+func received(ev api.Evidence, role int) bool {
+	return ev.Hit[role] || len(ev.SeenFrom[role]) != 0
+}
+
+// PeerSeenUs is indexed by sender, while Hit and SeenFrom name the receiver.
+func directions(ev api.Evidence) (toInit, toResp bool) {
+	return received(ev, 0) || ev.PeerSeenUs[1], received(ev, 1) || ev.PeerSeenUs[0]
+}
+
+// BidirectionalContact reports traffic in both directions, even if
+// confirmation did not complete.
+func BidirectionalContact(ev api.Evidence) bool {
+	toInit, toResp := directions(ev)
+	return toInit && toResp
+}
+
+// TerminalReason refines a plain timeout for a hard NAT pair only when
+// the observed traffic has not already disproved the no-contact verdict.
 func TerminalReason(ev api.Evidence, bothRND bool) protocol.Reason {
 	r, detail := AttributeDetail(ev)
-	if r == protocol.ReasonCandidateTimeout && detail == "" && bothRND {
+	if r == protocol.ReasonCandidateTimeout && detail == "" && bothRND && !BidirectionalContact(ev) {
 		return protocol.ReasonHardSymmetricRandom
 	}
 	return r

@@ -132,25 +132,34 @@ func (n *nominator) run(ctx context.Context, cfg candidate.Config) {
 	t := timeshim.NewTimer(n.clk, time.Hour)
 	t.Stop()
 	defer t.Stop()
-	for {
+	for ctx.Err() == nil {
 		select {
 		case <-ctx.Done():
 			return
 		case ev := <-n.events:
 			n.handle(ctx, ev)
-		drain:
-			for {
-				select {
-				case ev := <-n.events:
-					n.handle(ctx, ev)
-				default:
-					break drain
+			// Only this worker consumes events. Drain one snapshot, so
+			// concurrent arrivals cannot starve timers or cancellation.
+			for range min(len(n.events), nominationEvents-1) {
+				if ctx.Err() != nil {
+					return
 				}
+				n.handle(ctx, <-n.events)
 			}
 		case <-t.C:
-			n.perform(ctx, n.mgr.Tick(n.clk.Now()))
 		}
-		if at, ok := n.mgr.NextDeadline(); ok {
+		if ctx.Err() != nil {
+			return
+		}
+		at, ok := n.mgr.NextDeadline()
+		if ok {
+			// Run expired work before selecting another packet batch.
+			if now := n.clk.Now(); !at.After(now) {
+				n.perform(ctx, n.mgr.Tick(now))
+				at, ok = n.mgr.NextDeadline()
+			}
+		}
+		if ok {
 			t.ResetAt(at)
 		} else {
 			t.Stop()

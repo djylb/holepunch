@@ -182,22 +182,21 @@ func serveStream(ctx context.Context, g *life.Group, d *quicpath.Direct, ch *cli
 		refuse(st, refusedUnreachable)
 		return
 	}
-	if !g.Own("quicforward.target", tc) {
+	local := &relayEnd{conn: tc}
+	if !g.Own("quicforward.target", local) {
 		resetStream(st)
 		return
 	}
-	defer g.Disown(tc)
+	defer local.release(g)
 	if err := answer(d, st); err != nil {
 		resetStream(st)
-		_ = tc.Close()
 		return
 	}
 	if d.Confirm() {
 		reportTransport(cfg.Endpoint.Env.Logger, ch, proto.TransportConfirmed, "quic")
 	}
 	sc := newStreamConn(st, d.QUIC())
-	defer func() { _ = sc.Close() }() // relay closes both; Close is idempotent
-	relay(g, sc, tc)
+	relay(g, local, sc)
 }
 
 // answer completes stream setup. The first exchanges include a fresh

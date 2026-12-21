@@ -259,7 +259,7 @@ func (s *session) noticesLocked(t terminal, prev sessionStage) []notice {
 				m.Reason, m.Detail = t.peerCode, t.peerDetail
 			}
 		}
-		retry := classifiedRetry(m.Reason, m.Detail, 0, st.plan.cls.Advice)
+		retry := classifiedRetry(m.Reason, m.Detail, 0, st.currentAdvice())
 		m.Advice = retry.Advice
 		if retry.Retryable && retry.After > 0 {
 			m.RetryAfterMs = uint32(retry.After / time.Millisecond)
@@ -375,7 +375,7 @@ func (s *session) resultLocked(t terminal, now time.Time) sessionResult {
 		}
 	}
 	streak := s.c.limiter.noteOutcome(s.keys[0], t.code == protocol.ReasonCandidateTimeout)
-	res.Retry = classifiedRetry(t.code, t.detail, streak, st.plan.cls.Advice)
+	res.Retry = classifiedRetry(t.code, t.detail, streak, st.currentAdvice())
 	res.Retry.BackgroundOnly = st.plan.bgOnly
 	if len(res.Warn) > protocol.MaxWarn {
 		res.Warn = res.Warn[:protocol.MaxWarn]

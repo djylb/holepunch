@@ -472,3 +472,25 @@ func TestConcurrentWaitersBorrowSameGeneration(t *testing.T) {
 		}
 	}
 }
+
+// A replacement that already parked for a network change must not be
+// rescheduled by a late transport loss on the previous network.
+func TestLossWhileReplacementParked(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newSuperviseFixture(t, true)
+		old := f.up(1, 0)
+		f.path.networkChanged()
+		f.call(2, 0).reply <- superviseOutcome[*superviseFixtureHandle]{err: &hp.Error{Reason: protocol.ReasonUDPBlocked}}
+		f.event(superviseParked, 2)
+		old.finish(ErrPeerClosed, false)
+		f.event(superviseDown, 1)
+		synctest.Wait()
+		f.clock.Advance(48 * time.Hour)
+		synctest.Wait()
+		if len(f.calls) != 0 || len(f.path.eventsChannel()) != 0 {
+			t.Fatal("old transport loss woke parked replacement")
+		}
+		f.path.networkChanged()
+		f.up(3, 0)
+	})
+}

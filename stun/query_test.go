@@ -3,6 +3,7 @@ package stun
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"net/netip"
 	"testing"
@@ -225,5 +226,45 @@ func TestQueryRestoreFailure(t *testing.T) {
 	}
 	if got != (netip.AddrPort{}) {
 		t.Fatalf("mapped %v, err %v", got, err)
+	}
+}
+
+type queryIO struct {
+	net.PacketConn
+	afterRead func()
+	from      net.Addr
+	id        TransactionID
+	short     bool
+}
+
+func (c *queryIO) WriteTo(p []byte, dst net.Addr) (int, error) {
+	c.id, _ = ParseBindingRequest(p)
+	c.from = dst
+	if c.short {
+		return len(p) - 1, nil
+	}
+	return len(p), nil
+}
+
+func (c *queryIO) ReadFrom(b []byte) (int, net.Addr, error) {
+	if c.afterRead != nil {
+		c.afterRead()
+	}
+	return len(AppendBindingResponse(b[:0], c.id, c.from.(*net.UDPAddr).AddrPort())), c.from, nil
+}
+
+func TestQueryIO(t *testing.T) {
+	server := netip.AddrPortFrom(netip.IPv6Loopback(), 1)
+	c := &queryIO{PacketConn: client(t), short: true}
+	if got, err := Query(t.Context(), c, server); !errors.Is(err, io.ErrShortWrite) || got.IsValid() {
+		t.Errorf("short write: %v, %v", got, err)
+	}
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+	cause := errors.New("network changed")
+	c.short = false
+	c.afterRead = func() { cancel(cause) }
+	if got, err := Query(ctx, c, server); !errors.Is(err, cause) || got.IsValid() {
+		t.Errorf("canceled read: %v, %v", got, err)
 	}
 }

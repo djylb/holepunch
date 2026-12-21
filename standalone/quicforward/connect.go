@@ -162,13 +162,11 @@ func (s *streamsInUse) accept(g *life.Group, ln net.Listener, target string, log
 			return err
 		}
 		if !g.Go("quicforward.forward", func(ctx context.Context) {
-			if !g.Own("quicforward.local", lc) {
+			local := &relayEnd{conn: lc}
+			if !g.Own("quicforward.local", local) {
 				return
 			}
-			defer func() {
-				g.Disown(lc)
-				_ = lc.Close()
-			}()
+			defer local.release(g)
 			d, err := s.acquire(ctx)
 			if err != nil {
 				return
@@ -182,7 +180,7 @@ func (s *streamsInUse) accept(g *life.Group, ln net.Listener, target string, log
 				}
 				return
 			}
-			relay(g, lc, sc)
+			relay(g, local, sc)
 		}) {
 			_ = lc.Close()
 			return context.Cause(g.Context())

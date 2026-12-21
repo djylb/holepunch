@@ -78,14 +78,18 @@ func Query(ctx context.Context, conn net.PacketConn, server netip.AddrPort) (map
 		if !time.Now().Before(end) {
 			return netip.AddrPort{}, deadlineError(ctx, ErrNoResponse)
 		}
-		if _, err := conn.WriteTo(req, to); err != nil {
+		written, writeErr := conn.WriteTo(req, to)
+		if writeErr == nil && written != len(req) {
+			writeErr = io.ErrShortWrite
+		}
+		if writeErr != nil {
 			if ctx.Err() != nil {
 				return netip.AddrPort{}, context.Cause(ctx)
 			}
 			if !time.Now().Before(end) {
 				return netip.AddrPort{}, deadlineError(ctx, ErrNoResponse)
 			}
-			return netip.AddrPort{}, err
+			return netip.AddrPort{}, writeErr
 		}
 		wait := rto
 		if i == requests-1 {
@@ -103,11 +107,12 @@ func Query(ctx context.Context, conn net.PacketConn, server netip.AddrPort) (map
 		}
 		for {
 			n, src, err := conn.ReadFrom(buf)
+			if ctx.Err() != nil {
+				return netip.AddrPort{}, context.Cause(ctx)
+			}
 			if err != nil {
 				var ne net.Error
 				switch {
-				case ctx.Err() != nil:
-					return netip.AddrPort{}, context.Cause(ctx)
 				case errors.As(err, &ne) && ne.Timeout():
 					if !time.Now().Before(end) {
 						return netip.AddrPort{}, deadlineError(ctx, ErrNoResponse)

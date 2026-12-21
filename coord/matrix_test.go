@@ -183,21 +183,17 @@ func TestServerFaultMatrix(t *testing.T) {
 	}
 }
 
-// pingNow makes the server write to the initiator's link: the next ping is
-// due right away.
+// pingNow exercises the real link writer directly. A concurrent timer
+// update can defer arming until after the fake clock's last Advance.
 func pingNow(r *rig, p *pair) {
-	r.clk.Advance(time.Millisecond) // session time 0 would read as "no ping due"
+	r.t.Helper()
 	p.s.mu.Lock()
-	l := p.s.st.links[0]
-	if l != nil && !l.dead {
-		now := p.s.since(r.clk.Now())
-		l.ping.inPhase = [2]uint8{}
-		l.ping.due = now
-		p.s.rearmLocked(now)
+	var fx effects
+	if l := p.s.st.links[0]; l != nil && !l.dead {
+		fx = p.s.sendPingLocked(0)
 	}
 	p.s.mu.Unlock()
-	p.s.flushTimer()
-	r.clk.Advance(0)
+	p.s.apply(fx)
 }
 
 // TestStalledPeerBounded: a client that stops reading loses its link to the

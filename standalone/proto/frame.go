@@ -186,7 +186,14 @@ func WriteJSON(w io.Writer, v any, limit int) error {
 	if err != nil {
 		return err
 	}
-	_, err = w.Write(b)
+	return writeFullFrame(w, b)
+}
+
+func writeFullFrame(w io.Writer, b []byte) error {
+	n, err := w.Write(b)
+	if err == nil && n != len(b) {
+		return io.ErrShortWrite
+	}
 	return err
 }
 
@@ -264,10 +271,7 @@ func Write(conn net.Conn, m Message, timeout time.Duration) error {
 			return err
 		}
 	}
-	n, werr := conn.Write(frame)
-	if werr == nil && n != len(frame) {
-		werr = io.ErrShortWrite
-	}
+	werr := writeFullFrame(conn, frame)
 	if timeout > 0 {
 		if err := conn.SetWriteDeadline(time.Time{}); err != nil && werr == nil {
 			werr = err

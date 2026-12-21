@@ -151,3 +151,55 @@ func TestFitRoundSocketLimits(t *testing.T) {
 		t.Fatalf("sockets %v, reasons %v", rp.Sides, why)
 	}
 }
+
+// Simulate stopRead setting its interrupt between the timeout check and
+// the connection applying the read loop's zero deadline.
+type handoffDeadlineConn struct {
+	resetErr error
+	net.PacketConn
+	stop  func()
+	reads int
+}
+
+func (c *handoffDeadlineConn) SetReadDeadline(d time.Time) error {
+	if d.IsZero() {
+		c.stop()
+		return c.resetErr
+	}
+	return nil
+}
+
+func (c *handoffDeadlineConn) ReadFrom([]byte) (int, net.Addr, error) {
+	c.reads++
+	if c.reads == 1 {
+		return 0, nil, context.DeadlineExceeded
+	}
+	return 0, nil, net.ErrClosed
+}
+
+func TestStopDuringReadDeadlineReset(t *testing.T) {
+	c := new(handoffDeadlineConn)
+	s := &udpSock{conn: c, readDone: make(chan struct{})}
+	c.stop = s.stopRead
+	s.readLoop(nil, nil)
+	if c.reads != 1 {
+		t.Fatalf("started another read after stopRead, reads=%d", c.reads)
+	}
+}
+
+// An expired deadline remains effective if the connection refuses to
+// reset it. A second read would just time out again.
+func TestFailedReadDeadlineReset(t *testing.T) {
+	rt, s := readFailureRuntime(t)
+	c := &handoffDeadlineConn{stop: func() {}, resetErr: net.ErrClosed}
+	s.conn = c
+	s.readLoop(rt, new(famCounters))
+	if c.reads != 1 || len(rt.nom.events) != 1 {
+		t.Errorf("dedicated socket: reads=%d, reported failures=%d", c.reads, len(rt.nom.events))
+	}
+	c.reads = 0
+	sh := &portShare{conn: c}
+	if err := sh.readDatagrams(); err == nil || c.reads != 1 {
+		t.Errorf("shared socket: reads=%d, err=%v", c.reads, err)
+	}
+}

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"os"
@@ -272,14 +273,19 @@ func (sh *portShare) leavePunching(c *sharedConn) {
 		sh.envelopes = slices.Delete(slices.Clone(sh.envelopes), i, i+1)
 	}
 	for ap := range c.wrote {
-		old := sh.writers[ap]
-		if len(old) == 1 {
-			delete(sh.writers, ap)
-			continue
-		}
-		sh.writers[ap] = slices.DeleteFunc(slices.Clone(old), func(x *sharedConn) bool { return x == c })
+		sh.removeWriter(c, ap)
 	}
 	c.wrote = nil
+}
+
+// removeWriter drops a destination under sh.mu without changing a reader's snapshot.
+func (sh *portShare) removeWriter(c *sharedConn, ap netip.AddrPort) {
+	old := sh.writers[ap]
+	if len(old) <= 1 {
+		delete(sh.writers, ap)
+		return
+	}
+	sh.writers[ap] = slices.DeleteFunc(slices.Clone(old), func(x *sharedConn) bool { return x == c })
 }
 
 // remove takes c out of the members; the last one retires the socket.
@@ -360,7 +366,9 @@ func (sh *portShare) readDatagrams() error {
 			var ne net.Error
 			switch {
 			case errors.As(err, &ne) && ne.Timeout() || errors.Is(err, os.ErrDeadlineExceeded):
-				_ = sh.conn.SetReadDeadline(time.Time{})
+				if resetErr := sh.conn.SetReadDeadline(time.Time{}); resetErr != nil {
+					return resetErr
+				}
 				continue
 			case udpsock.IsICMPReport(err):
 				sh.report(err)
@@ -502,7 +510,7 @@ func (sh *portShare) acquire(c *sharedConn) error {
 }
 
 // write writes out to `to` with c's hop limit, under the write turn.
-func (sh *portShare) write(c *sharedConn, out []byte, to netip.AddrPort) (int, error) {
+func (sh *portShare) write(c *sharedConn, out []byte, to netip.AddrPort) (n int, err error) {
 	if err := sh.acquire(c); err != nil {
 		return 0, err
 	}
@@ -521,10 +529,31 @@ func (sh *portShare) write(c *sharedConn, out []byte, to netip.AddrPort) (int, e
 		return 0, err
 	}
 	defer c.endWrite()
-	if w, ok := sh.conn.(addrPortWriter); ok {
-		return w.WriteToUDPAddrPort(out, to)
+	// A reply can reach the reader before the physical write returns.
+	// Roll back a new registration on failure while still holding the turn.
+	committed := false
+	if c.noteWrote(to) {
+		defer func() {
+			if !committed {
+				sh.mu.Lock()
+				if _, ok := c.wrote[to]; ok {
+					delete(c.wrote, to)
+					sh.removeWriter(c, to)
+				}
+				sh.mu.Unlock()
+			}
+		}()
 	}
-	return sh.conn.WriteTo(out, netaddr.UDPAddr(to))
+	if w, ok := sh.conn.(addrPortWriter); ok {
+		n, err = w.WriteToUDPAddrPort(out, to)
+	} else {
+		n, err = sh.conn.WriteTo(out, netaddr.UDPAddr(to))
+	}
+	if err == nil && n != len(out) {
+		err = io.ErrShortWrite
+	}
+	committed = err == nil
+	return n, err
 }
 
 // setHop applies hops at once, under the write turn, so that an unsupported
@@ -702,9 +731,6 @@ func (c *sharedConn) WriteToUDPAddrPort(p []byte, to netip.AddrPort) (int, error
 	}
 	to = netaddr.Canon(to)
 	n, err := c.sh.write(c, p, to)
-	if err == nil {
-		c.noteWrote(to)
-	}
 	if deadline.ChannelClosed(c.closed) && err != nil {
 		return n, net.ErrClosed
 	}
@@ -720,17 +746,19 @@ func (c *sharedConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	return c.WriteToUDPAddrPort(p, to)
 }
 
-// noteWrote remembers that c wrote to `to`, within shareMaxWrites, while it
-// is punching: route rule 3.
-func (c *sharedConn) noteWrote(to netip.AddrPort) {
+// noteWrote reports whether this write added a destination for route rule 3.
+func (c *sharedConn) noteWrote(to netip.AddrPort) bool {
+	if c.claims.Load() != nil {
+		return false
+	}
 	sh := c.sh
 	sh.mu.Lock()
 	defer sh.mu.Unlock()
 	if deadline.ChannelClosed(c.closed) || c.claims.Load() != nil || len(c.wrote) >= shareMaxWrites {
-		return
+		return false
 	}
 	if _, ok := c.wrote[to]; ok {
-		return
+		return false
 	}
 	if c.wrote == nil {
 		c.wrote = map[netip.AddrPort]struct{}{}
@@ -740,6 +768,7 @@ func (c *sharedConn) noteWrote(to netip.AddrPort) {
 		sh.writers = make(map[netip.AddrPort][]*sharedConn)
 	}
 	sh.writers[to] = append(slices.Clip(sh.writers[to]), c)
+	return true
 }
 
 // Close leaves the shared socket; the last member closes it.
@@ -774,7 +803,7 @@ func (c *sharedConn) SetDeadline(t time.Time) error {
 // SetReadDeadline sets c's own read deadline; a past one wakes a blocked
 // read at once.
 func (c *sharedConn) SetReadDeadline(t time.Time) error {
-	if deadline.ChannelClosed(c.closed) {
+	if deadline.ChannelClosed(c.closed) || deadline.ChannelClosed(c.sh.dead) {
 		return net.ErrClosed
 	}
 	c.rd.Set(timeshim.Real, t)

@@ -148,7 +148,16 @@ func (rt *runtime) undecoded(s *udpSock, from netip.AddrPort, at time.Time, d ud
 // silence is no longer handover evidence.
 func (rt *runtime) readFailed(s *udpSock) {
 	if rt.punch.isActive() {
-		rt.nom.post(candEvent{kind: evReadFailed, local: s.local, fam: s.fam, at: rt.clk.Now()})
+		// A read failure is never retransmitted. Wait for queue space
+		// only while the nomination worker can still consume events.
+		stop := rt.g.Context().Done()
+		if rt.pg != nil {
+			stop = rt.pg.Context().Done()
+		}
+		select {
+		case rt.nom.events <- candEvent{kind: evReadFailed, local: s.local, fam: s.fam, at: rt.clk.Now()}:
+		case <-stop:
+		}
 	}
 }
 

@@ -212,7 +212,7 @@ func (s *session) startRoundLocked(now time.Duration) effects {
 			RTTMs:     uint16(min(a.rtt[r], 65535*time.Millisecond) / time.Millisecond),
 		}
 		if cur.n > 1 {
-			g.Retry = &protocol.RetryHint{Advice: st.plan.cls.Advice}
+			g.Retry = &protocol.RetryHint{Advice: st.currentAdvice()}
 			if isName(st.plan.cls.PairClass) {
 				g.Retry.PairClass = st.plan.cls.PairClass
 			}

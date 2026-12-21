@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -318,6 +319,36 @@ func TestStreamReceipt(t *testing.T) {
 		}
 		if _, ok := host.Confirmation(); ok != (i != 0) {
 			t.Fatalf("unexpected confirmation after stream %d", i)
+		}
+	}
+}
+
+type relayFailureConn struct {
+	net.Conn
+	closes       atomic.Int32
+	panicOnClose bool
+}
+
+func (*relayFailureConn) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
+func (c *relayFailureConn) Close() error {
+	c.closes.Add(1)
+	if c.panicOnClose {
+		panic("close")
+	}
+	return nil
+}
+
+func TestRelayCleanup(t *testing.T) {
+	for _, panics := range []bool{false, true} {
+		g := life.New(t.Context())
+		a, b := &relayFailureConn{panicOnClose: panics}, new(relayFailureConn)
+		local := &relayEnd{conn: a}
+		g.Own("local", local)
+		pe := life.Safe("relay", func() { relay(g, local, b) })
+		local.release(g)
+		_ = g.Close(time.Second)
+		if pe != nil || a.closes.Load() != 1 || b.closes.Load() != 1 || g.Leaked() != 0 {
+			t.Errorf("panic on close=%v: recovered %v, closes %d/%d, leaked %d", panics, pe, a.closes.Load(), b.closes.Load(), g.Leaked())
 		}
 	}
 }

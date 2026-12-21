@@ -411,41 +411,59 @@ func summarize(r any) (s string) {
 	return s
 }
 
-// InterruptRead arranges for a blocked read on c to be interrupted when ctx
-// ends, by moving c's read deadline into the past. The returned restore
-// function waits for an interrupt that has started, then clears the read
-// deadline; it is idempotent, and returns the error (or recovered panic)
-// from clearing the deadline.
-func InterruptRead(ctx context.Context, c interface{ SetReadDeadline(t time.Time) error }) (restore func() error) {
-	return Interrupt(ctx, c.SetReadDeadline)
+// InterruptRead interrupts reads when ctx ends and restores the deadline
+// after joining the interrupt. A failed deadline operation closes c.
+func InterruptRead(ctx context.Context, c interface {
+	io.Closer
+	SetReadDeadline(time.Time) error
+}) func() error {
+	return interrupt(ctx, c.SetReadDeadline, c)
 }
 
-// Interrupt runs setDeadline with a past time when ctx ends. Its restore
-// waits for that call before clearing the same deadline.
-// The standalone module owns the callback and cannot share library internals.
-//
-//goland:noinspection DuplicatedCode
-func Interrupt(ctx context.Context, setDeadline func(time.Time) error) (restore func() error) {
-	done := make(chan struct{})
-	stop := context.AfterFunc(ctx, func() {
-		defer close(done)
-		// time.Unix(1, 0) is in the past whatever the wall clock says.
-		_ = Safe("interrupt-read", func() { _ = setDeadline(time.Unix(1, 0)) })
-	})
-	var (
-		once sync.Once
-		err  error
-	)
-	return func() error {
-		once.Do(func() {
-			// stop reports false only when the callback has started.
-			if !stop() {
-				<-done
-			}
-			if perr := Safe("restore-read", func() { err = setDeadline(time.Time{}) }); perr != nil {
-				err = perr
-			}
-		})
+// InterruptWrite is InterruptRead for the write side.
+func InterruptWrite(ctx context.Context, c interface {
+	io.Closer
+	SetWriteDeadline(time.Time) error
+}) func() error {
+	return interrupt(ctx, c.SetWriteDeadline, c)
+}
+
+// Interrupt runs setDeadline with a past time when ctx ends and returns
+// an idempotent function that joins the callback and clears the deadline.
+func Interrupt(ctx context.Context, setDeadline func(time.Time) error) func() error {
+	return interrupt(ctx, setDeadline, nil)
+}
+
+func interrupt(ctx context.Context, set func(time.Time) error, fallback io.Closer) func() error {
+	// The restore joins the interrupt, so only one caller can take
+	// the fallback even when both deadline operations fail.
+	apply := func(at time.Time) error {
+		var err error
+		if pe := Safe("interrupt-deadline", func() { err = set(at) }); pe != nil {
+			err = pe
+		}
+		if err != nil && fallback != nil {
+			c := fallback
+			fallback = nil
+			var cleanup error
+			pe := Safe("interrupt-close", func() { cleanup = c.Close() })
+			return errors.Join(err, cleanup, pe)
+		}
 		return err
 	}
+	var stop func() bool
+	var done chan struct{}
+	if ctx.Done() != nil {
+		done = make(chan struct{})
+		stop = context.AfterFunc(ctx, func() {
+			defer close(done)
+			_ = apply(time.Unix(1, 0))
+		})
+	}
+	return sync.OnceValue(func() error {
+		if stop != nil && !stop() {
+			<-done
+		}
+		return apply(time.Time{})
+	})
 }

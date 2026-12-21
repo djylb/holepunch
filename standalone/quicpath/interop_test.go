@@ -45,7 +45,7 @@ func TestReleaseInterop(t *testing.T) {
 	if err := os.CopyFS(filepath.Join(src, "fixture"), os.DirFS(filepath.Join("..", "e2e", "interopfixture"))); err != nil {
 		t.Fatal(err)
 	}
-	build := exec.CommandContext(buildCtx, "go", "build", "-mod=readonly", "-o", client, ".")
+	build := exec.CommandContext(buildCtx, "go", "build", "-mod=readonly", "-buildvcs=false", "-o", client, ".")
 	build.Dir = src
 	build.Env = append(os.Environ(), "GOWORK=off", "GOFLAGS=")
 	if out, err := build.CombinedOutput(); err != nil {

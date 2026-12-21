@@ -5,6 +5,7 @@ import (
 	"slices"
 	"time"
 
+	engine "github.com/djylb/holepunch/internal/plan"
 	"github.com/djylb/holepunch/plan"
 	"github.com/djylb/holepunch/protocol"
 )
@@ -262,6 +263,16 @@ const (
 	retryStreakMax    = 2 * time.Minute
 	retryStreakTrials = 3
 )
+
+// Actual contact supersedes an initial relay-only classification. A
+// missing confirmation still gets the normal bounded retry policy.
+func (st *sessionState) currentAdvice() protocol.Advice {
+	advice := st.plan.cls.Advice
+	if advice == protocol.AdviceRelayOnly && engine.BidirectionalContact(st.rounds.ev) {
+		return ""
+	}
+	return advice
+}
 
 // classifiedRetry makes the wire delay and public retry result agree with
 // the pair's measured advice. Relay-only holds until the network changes.
