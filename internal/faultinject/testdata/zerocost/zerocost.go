@@ -1,4 +1,4 @@
-// Package zerocost is compiled with -gcflags=-S by TestPointCompilesAway to
+// Package zerocost is compiled with go tool compile -S by TestPointCompilesAway to
 // show that an injection point, written the way the package documentation
 // recommends, costs nothing in the default build.
 package zerocost
@@ -23,3 +23,6 @@ func Hot(c io.Closer) error {
 	}
 	return nil
 }
+
+// Baseline is the same hot path with no injection point.
+func Baseline(_ io.Closer) error { return nil }

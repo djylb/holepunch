@@ -3,84 +3,134 @@ package faultinject_test
 import (
 	"bufio"
 	"bytes"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 )
 
-// callInstr matches a CALL instruction line of -gcflags=-S output and captures
-// the callee, e.g. "(zerocost.go:9)\tCALL\tgithub.com/.../faultinject.Point(SB)".
-var callInstr = regexp.MustCompile(`\)\s+CALL\s+(\S+)`)
+const zeroCostPackage = "./testdata/zerocost"
 
-// TestPointCompilesAway compiles testdata/zerocost with -gcflags=-S in both
-// build modes. Without the tag the hot function must contain no call at all:
-// Point was inlined and the guarded branch, errors.Is included, eliminated.
-// With the tag it must call Point, which proves that the assertion looks at
-// the right code.
+// TestPointCompilesAway compares Hot's generated code with a function that
+// just returns nil. The tagged build must still call Point, so the test also
+// verifies that the fixture exercises the real injection point.
 func TestPointCompilesAway(t *testing.T) {
-	gobin, err := exec.LookPath("go")
-	if err != nil {
-		t.Fatalf("go command not found: %v", err)
-	}
-	for _, tc := range []struct {
-		name     string
-		tags     []string
-		wantCall bool
-	}{
-		{name: "default", tags: []string{"-tags="}, wantCall: false},
-		{name: "tagged", tags: []string{"-tags=holepunch_faultinject"}, wantCall: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			// Flags on the command line override GOFLAGS from the environment,
-			// which could otherwise add the tag or the race detector's
-			// instrumentation calls to the default build.
-			args := append([]string{"build", "-race=false", "-gcflags=-S"}, tc.tags...)
-			args = append(args, "./testdata/zerocost")
-			out, err := exec.CommandContext(t.Context(), gobin, args...).CombinedOutput()
-			if err != nil {
-				t.Fatalf("go %s: %v\n%s", strings.Join(args, " "), err, out)
+	t.Run("default", func(t *testing.T) {
+		asm := compileZeroCost(t, "")
+		hot, baseline := functionCode(t, asm, "Hot"), functionCode(t, asm, "Baseline")
+		if !slices.Equal(hot.code, baseline.code) || !slices.Equal(hot.relocs, baseline.relocs) {
+			t.Fatalf("Hot differs from Baseline:\nHot: %+v\nBaseline: %+v\n%s", hot, baseline, asm)
+		}
+	})
+	t.Run("tagged", func(t *testing.T) {
+		asm := compileZeroCost(t, "holepunch_faultinject")
+		hot := functionCode(t, asm, "Hot")
+		for _, reloc := range hot.relocs {
+			// Go prints the symbol followed by an architecture-specific addend.
+			symbol, _, _ := strings.Cut(reloc.target, "+")
+			if symbol != "github.com/djylb/holepunch/internal/faultinject.Point" {
+				continue
 			}
-			calls := callsIn(t, out, "zerocost.Hot")
-			hasPoint := false
-			for _, c := range calls {
-				hasPoint = hasPoint || strings.Contains(c, "faultinject.Point")
+			// These are the Go toolchain's direct call relocations.
+			switch reloc.kind {
+			case "R_CALL", "R_CALLARM", "R_CALLARM64", "R_CALLLOONG64", "R_CALLMIPS",
+				"R_CALLPOWER", "R_RISCV_CALL", "R_RISCV_JAL", "R_RISCV_JAL_TRAMP":
+				return
 			}
-			if hasPoint != tc.wantCall {
-				t.Fatalf("call to faultinject.Point present = %v, want %v; calls: %v", hasPoint, tc.wantCall, calls)
-			}
-			if !tc.wantCall && len(calls) > 0 {
-				t.Fatalf("the guarded branch was not eliminated; calls: %v", calls)
-			}
-		})
-	}
+		}
+		t.Fatalf("Hot has no call to faultinject.Point:\n%s", asm)
+	})
 }
 
-// callsIn returns the callees of the CALL instructions in the assembly of the
-// function whose symbol ends in fn.
-func callsIn(t *testing.T, asm []byte, fn string) []string {
+func compileZeroCost(t *testing.T, tags string) []byte {
 	t.Helper()
-	var calls []string
-	in, found := false, false
-	sc := bufio.NewScanner(bytes.NewReader(asm))
-	sc.Buffer(nil, 1<<20)
-	for sc.Scan() {
-		line := sc.Text()
-		if line != "" && line[0] != '\t' && line[0] != ' ' {
-			// A symbol header starts a new function.
-			fields := strings.Fields(line)
-			in = len(fields) > 1 && strings.HasSuffix(fields[0], fn) && fields[1] == "STEXT"
-			found = found || in
+	// Use go list to resolve the tagged imports, then invoke the compiler
+	// directly. go build caches archives and compiler output separately and
+	// can succeed on a cache hit even if the cached assembly is missing.
+	list := exec.CommandContext(t.Context(), "go", "list", "-deps", "-export", "-race=false",
+		"-tags="+tags, "-f", "{{if .Export}}packagefile {{.ImportPath}}={{.Export}}{{end}}", zeroCostPackage)
+	var stderr bytes.Buffer
+	list.Stderr = &stderr
+	imports, err := list.Output()
+	if err != nil {
+		t.Fatalf("go list: %v\n%s\n%s", err, imports, &stderr)
+	}
+
+	dir := t.TempDir()
+	importcfg := filepath.Join(dir, "importcfg")
+	if err := os.WriteFile(importcfg, imports, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	compile := exec.CommandContext(t.Context(), "go", "tool", "compile", "-S", "-p", "zerocost",
+		"-importcfg", importcfg, "-o", filepath.Join(dir, "zerocost.o"), zeroCostPackage+"/zerocost.go")
+	asm, err := compile.CombinedOutput()
+	if err != nil {
+		t.Fatalf("go tool compile: %v\n%s", err, asm)
+	}
+	return asm
+}
+
+// The hex dump follows the instruction listing and is separated from its
+// printable rendering by at least two spaces.
+var hexDump = regexp.MustCompile(`^\s+0x[0-9a-f]+ ((?:[0-9a-f]{2} )*[0-9a-f]{2})  `)
+
+var relocationLine = regexp.MustCompile(`^\s+rel (\S+) t=(\S+) (.+)$`)
+
+type relocation struct {
+	location string
+	kind     string
+	target   string
+}
+
+type compiledCode struct {
+	code   []string
+	relocs []relocation
+}
+
+func functionCode(t *testing.T, asm []byte, name string) compiledCode {
+	t.Helper()
+	var fn compiledCode
+	inFunction := false
+	scanner := bufio.NewScanner(bytes.NewReader(asm))
+	for scanner.Scan() {
+		line := scanner.Text()
+		if line == "" {
 			continue
 		}
-		if in {
-			if m := callInstr.FindStringSubmatch(line); m != nil {
-				calls = append(calls, m[1])
+		if line[0] != '\t' && line[0] != ' ' {
+			if inFunction {
+				break
+			}
+			fields := strings.Fields(line)
+			inFunction = len(fields) >= 2 && fields[0] == "zerocost."+name && fields[1] == "STEXT"
+			continue
+		}
+		if !inFunction {
+			continue
+		}
+		if match := hexDump.FindStringSubmatch(line); match != nil {
+			fn.code = append(fn.code, match[1])
+		}
+		// R_USEIFACEMETHOD is linker reachability metadata. It survives
+		// dead-code elimination but does not change the machine code.
+		if strings.HasPrefix(strings.TrimSpace(line), "rel ") {
+			match := relocationLine.FindStringSubmatch(line)
+			if match == nil {
+				t.Fatalf("unexpected relocation in zerocost.%s: %s", name, line)
+			}
+			if match[2] != "R_USEIFACEMETHOD" {
+				fn.relocs = append(fn.relocs, relocation{location: match[1], kind: match[2], target: match[3]})
 			}
 		}
 	}
-	if !found {
-		t.Fatalf("no assembly for %s in compiler output:\n%s", fn, asm)
+	if err := scanner.Err(); err != nil {
+		t.Fatal(err)
 	}
-	return calls
+	if len(fn.code) == 0 {
+		t.Fatalf("no machine code for zerocost.%s:\n%s", name, asm)
+	}
+	return fn
 }
