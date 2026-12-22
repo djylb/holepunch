@@ -9,7 +9,11 @@
 //
 // Query and Serve use UDP. Serve limits replies per socket and per source.
 // DefaultServers lists public servers for Query.
-// QueryTCP and ServeTCPConn use an established TCP connection.
+//
+// QueryTCP asks over an established TCP connection, as often as the caller
+// likes. ServerConfig.ServeTCP is the bounded server for a listener,
+// ServeTCPConn the answering side of one connection. DefaultTCPServers lists
+// public servers for QueryTCP.
 package stun
 
 import (

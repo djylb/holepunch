@@ -59,6 +59,12 @@ func QueryTCP(ctx context.Context, conn net.Conn) (netip.AddrPort, error) {
 // Use ctx to limit the connection lifetime. The caller controls admission
 // and rate limits.
 func ServeTCPConn(ctx context.Context, conn net.Conn) error {
+	return serveTCP(ctx, conn, func(netip.Addr) error { return nil }, func() error { return nil })
+}
+
+// serveTCP is ServeTCPConn with a check of every request and a step before
+// each wait for one.
+func serveTCP(ctx context.Context, conn net.Conn, admit func(netip.Addr) error, wait func() error) error {
 	return withTCPDeadline(ctx, conn, func() error {
 		peer, ok := addrPort(conn.RemoteAddr())
 		if !ok || peer.Port() == 0 || peer.Addr().Unmap().IsUnspecified() {
@@ -67,6 +73,9 @@ func ServeTCPConn(ctx context.Context, conn net.Conn) error {
 		var buf [maxMessage]byte
 		for {
 			if err := context.Cause(ctx); err != nil {
+				return err
+			}
+			if err := wait(); err != nil {
 				return err
 			}
 			frame, err := readFrame(conn, buf[:])
@@ -79,6 +88,9 @@ func ServeTCPConn(ctx context.Context, conn net.Conn) error {
 			id, ok := ParseBindingRequest(frame)
 			if !ok {
 				return errors.New("stun: invalid Binding request")
+			}
+			if err := admit(peer.Addr()); err != nil {
+				return err
 			}
 			if err := writeFrame(conn, AppendBindingResponse(buf[:0], id, peer)); err != nil {
 				return err

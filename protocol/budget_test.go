@@ -384,7 +384,8 @@ func TestTraitsPredicates(t *testing.T) {
 // internal/controlwire → std + internal/wiretype + internal/life +
 // internal/faultinject + timeshim; internal/life → std + internal/trunc;
 // internal/wiretype, internal/trunc, internal/netaddr, internal/ratelimit
-// and udpsock → std; hostaddr → std + internal/life + netmon; stun → std + internal/life + internal/ratelimit.
+// and udpsock → std; hostaddr → std + internal/life + netmon; stun → std + internal/life +
+// internal/ratelimit + internal/tcpserve; internal/tcpserve → std + internal/life + internal/netaddr.
 func TestDependencyRules(t *testing.T) {
 	const module = "github.com/djylb/holepunch"
 	allowed := map[string][]string{
@@ -394,7 +395,8 @@ func TestDependencyRules(t *testing.T) {
 		"internal/life":        {module + "/internal/trunc"},
 		"internal/trunc":       nil,
 		"internal/netaddr":     nil,
-		"stun":                 {module + "/internal/ratelimit", module + "/internal/life"},
+		"stun":                 {module + "/internal/ratelimit", module + "/internal/life", module + "/internal/tcpserve"},
+		"internal/tcpserve":    {module + "/internal/life", module + "/internal/netaddr"},
 		"internal/ratelimit":   nil,
 		"udpsock":              nil,
 		"hostaddr":             {module + "/internal/life", "github.com/djylb/netmon"},

@@ -62,3 +62,21 @@ func InterruptDeadline(ctx context.Context, set func(time.Time) error) func() er
 		return err
 	}
 }
+
+// OnDone runs fn, behind a recover boundary, when ctx ends. The returned
+// function prevents that, or waits for fn when it has started, and reports
+// whether fn did not run. It is idempotent. fn must not call it.
+func OnDone(ctx context.Context, fn func()) (stop func() bool) {
+	done := make(chan struct{})
+	cancel := context.AfterFunc(ctx, func() {
+		defer close(done)
+		_ = Safe("on-done", fn)
+	})
+	return sync.OnceValue(func() bool {
+		if cancel() {
+			return true
+		}
+		<-done
+		return false
+	})
+}

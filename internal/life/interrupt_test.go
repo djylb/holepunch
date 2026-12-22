@@ -220,3 +220,28 @@ func TestInterruptRegisteredOnDoneContext(t *testing.T) {
 		t.Fatalf("order = %v, want [interrupt clear]", d.order)
 	}
 }
+
+func TestOnDone(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	entered, resume, ran := make(chan struct{}), make(chan struct{}), false
+	stop := OnDone(ctx, func() {
+		close(entered)
+		<-resume
+		ran = true // read below without a lock: stop waited for it
+		panic("recovered")
+	})
+	unused := OnDone(ctx, func() { t.Error("ran although stopped") })
+	for range 2 {
+		if !unused() {
+			t.Error("a stop in time reported a run")
+		}
+	}
+	cancel()
+	<-entered
+	close(resume)
+	for range 2 {
+		if stop() || !ran {
+			t.Fatal("stop did not wait for the callback")
+		}
+	}
+}
