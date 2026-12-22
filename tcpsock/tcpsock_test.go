@@ -279,12 +279,12 @@ func TestInvalidAddresses(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer d.Close()
+	defer func() { _ = d.Close() }()
 	if d.LocalAddr().Port() == 0 {
 		t.Fatal("missing assigned port")
 	}
 	if ln, err := net.ListenTCP("tcp4", net.TCPAddrFromAddrPort(d.LocalAddr())); err == nil {
-		ln.Close()
+		_ = ln.Close()
 		t.Fatal("port not held")
 	}
 	for _, addr := range []netip.AddrPort{

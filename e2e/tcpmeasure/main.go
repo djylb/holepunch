@@ -10,6 +10,7 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -19,6 +20,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"time"
@@ -46,19 +48,44 @@ type trial struct {
 	Idle   time.Duration
 	ID     [16]byte
 }
-type outcome struct {
-	OS, Network, UDP, TCP string
-	Rounds                []tcppath.Round
-	UDPRounds             int
+
+// Keep the report schema local to this tool. Conversions from the library
+// structs require an explicit review when the set of fields changes.
+type roundReport struct {
+	Failure     tcppath.Reason `json:"Failure"`
+	PeerFailure tcppath.Reason `json:"PeerFailure"`
+	DispatchLag time.Duration  `json:"DispatchLag"`
+	Redials     int            `json:"Redials"`
+	Mode        tcppath.Mode   `json:"Mode"`
+	Accepted    bool           `json:"Accepted"`
 }
+
+type timingReport struct {
+	Samples   [2][]time.Duration `json:"Samples"`
+	Delay     [2]time.Duration   `json:"Delay"`
+	Lag       [2]time.Duration   `json:"Lag"`
+	Failure   [2]tcppath.Reason  `json:"Failure"`
+	Modes     [2]tcppath.Mode    `json:"Modes"`
+	Committed bool               `json:"Committed"`
+}
+
+type outcome struct {
+	OS        string        `json:"OS"`
+	Network   string        `json:"Network"`
+	UDP       string        `json:"UDP"`
+	TCP       string        `json:"TCP"`
+	Rounds    []roundReport `json:"Rounds"`
+	UDPRounds int           `json:"UDPRounds"`
+}
+
 type record struct {
-	Method      string
-	Peers       [2]outcome
-	Timing      []coord.TCPRound
-	StablePorts [][2]bool
-	Idle        time.Duration
-	Family      int
-	Pair        [8]byte
+	Method      string         `json:"Method"`
+	Peers       [2]outcome     `json:"Peers"`
+	Timing      []timingReport `json:"Timing"`
+	StablePorts [][2]bool      `json:"StablePorts"`
+	Idle        time.Duration  `json:"Idle"`
+	Family      int            `json:"Family"`
+	Pair        [8]byte        `json:"Pair"`
 }
 
 func (r record) failed() bool {
@@ -70,7 +97,9 @@ func (r record) failed() bool {
 	return false
 }
 
-func main() {
+func main() { os.Exit(run()) }
+
+func run() int {
 	var c config
 	flag.StringVar(&c.role, "role", "", "coord, a or b")
 	flag.StringVar(&c.network, "network", "", "cloud, home, lan or mobile")
@@ -84,7 +113,7 @@ func main() {
 	flag.Parse()
 	if *limit <= 0 || *count < 1 || *count > 30 || lowerPriority() != nil {
 		fmt.Fprintln(os.Stderr, "invalid limits or unable to lower priority")
-		os.Exit(2)
+		return 2
 	}
 	timer := time.AfterFunc(*limit, func() { os.Exit(124) })
 	defer timer.Stop()
@@ -92,8 +121,9 @@ func main() {
 	defer cancel()
 	if err := c.run(ctx, *file, *addr, *local, *suite, *count); err != nil {
 		fmt.Fprintln(os.Stderr, "measurement stopped:", category(err))
-		os.Exit(1)
+		return 1
 	}
+	return 0
 }
 
 func category(err error) string {
@@ -116,13 +146,15 @@ func category(err error) string {
 }
 
 func (c *config) run(ctx context.Context, file, addr, local, suite string, count int) error {
-	f, err := os.Open(file)
+	f, err := os.OpenInRoot(filepath.Dir(file), filepath.Base(file))
 	if err != nil {
 		return err
 	}
 	data, err := io.ReadAll(io.LimitReader(f, 33))
-	f.Close()
-	if err != nil || len(data) != 32 {
+	if err := errors.Join(err, f.Close()); err != nil {
+		return err
+	}
+	if len(data) != len(c.key) {
 		return errors.New("invalid key")
 	}
 	copy(c.key[:], data)
@@ -189,24 +221,53 @@ func schedule(suite string, count int) ([]trial, error) {
 	return list, nil
 }
 
-func (c config) private(role string) ed25519.PrivateKey {
+func (c *config) private(role string) ed25519.PrivateKey {
 	h := hmac.New(sha256.New, c.key[:])
 	h.Write([]byte(role))
 	return ed25519.NewKeyFromSeed(h.Sum(nil))
 }
 
-// Authenticate fresh role keys in both directions. No CA or host names.
-func (c config) secure(ctx context.Context, raw net.Conn, server bool, peer string) (*tls.Conn, string, error) {
-	key := c.private(c.role)
-	tpl := &x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour)}
-	der, err := x509.CreateCertificate(rand.Reader, tpl, tpl, key.Public(), key)
+// Both sides derive the same issuer from the run key. Trust only that
+// issuer, then check the specific role key in VerifyConnection.
+func (c *config) credentials() (tls.Certificate, *x509.CertPool, error) {
+	now := time.Now()
+	issuer := c.private("issuer")
+	ca := &x509.Certificate{
+		Subject:   pkix.Name{CommonName: "measurement"},
+		NotBefore: now.Add(-time.Hour), NotAfter: now.Add(24 * time.Hour),
+		BasicConstraintsValid: true, IsCA: true, KeyUsage: x509.KeyUsageCertSign,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, ca, ca, issuer.Public(), issuer)
 	if err != nil {
-		raw.Close()
+		return tls.Certificate{}, nil, err
+	}
+	root, err := x509.ParseCertificate(der)
+	if err != nil {
+		return tls.Certificate{}, nil, err
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(root)
+	key := c.private(c.role)
+	leaf := &x509.Certificate{
+		DNSNames: []string{c.role}, NotBefore: ca.NotBefore, NotAfter: ca.NotAfter,
+		KeyUsage: x509.KeyUsageDigitalSignature,
+	}
+	der, err = x509.CreateCertificate(rand.Reader, leaf, root, key.Public(), issuer)
+	if err != nil {
+		return tls.Certificate{}, nil, err
+	}
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}, roots, nil
+}
+
+func (c *config) secure(ctx context.Context, raw net.Conn, server bool, peer string) (*tls.Conn, string, error) {
+	cert, roots, err := c.credentials()
+	if err != nil {
+		_ = raw.Close()
 		return nil, "", err
 	}
 	var id string
-	cfg := &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}, SessionTicketsDisabled: true,
-		InsecureSkipVerify: true, // VerifyConnection pins the exact per-run public key.
+	cfg := &tls.Config{
+		MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}, SessionTicketsDisabled: true,
 		VerifyConnection: func(s tls.ConnectionState) error {
 			if len(s.PeerCertificates) == 1 {
 				for _, role := range []string{"a", "b", "coord"} {
@@ -220,26 +281,29 @@ func (c config) secure(ctx context.Context, raw net.Conn, server bool, peer stri
 		}}
 	var conn *tls.Conn
 	if server {
-		cfg.ClientAuth = tls.RequireAnyClientCert
+		cfg.ClientAuth = tls.RequireAndVerifyClientCert
+		cfg.ClientCAs = roots
 		conn = tls.Server(raw, cfg)
 	} else {
+		cfg.RootCAs = roots
+		cfg.ServerName = peer
 		conn = tls.Client(raw, cfg)
 	}
 	handshake, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 	if err = conn.HandshakeContext(handshake); err != nil {
-		raw.Close()
+		_ = raw.Close()
 		return nil, "", err
 	}
 	end, _ := ctx.Deadline()
 	if err = conn.SetDeadline(end); err != nil {
-		raw.Close()
+		_ = raw.Close()
 		return nil, "", err
 	}
 	return conn, id, nil
 }
 
-func (c config) dial(ctx context.Context) (net.Conn, error) {
+func (c *config) dial(ctx context.Context) (net.Conn, error) {
 	raw, err := tcpsock.DialContext(ctx, netip.AddrPortFrom(c.local, 0), c.server)
 	if err != nil {
 		return nil, err
@@ -247,7 +311,7 @@ func (c config) dial(ctx context.Context) (net.Conn, error) {
 	conn, _, err := c.secure(ctx, raw, false, "coord")
 	return conn, err
 }
-func (c config) accept(ctx context.Context, ln *net.TCPListener) (net.Conn, string, error) {
+func (c *config) accept(ctx context.Context, ln *net.TCPListener) (net.Conn, string, error) {
 	end, _ := ctx.Deadline()
 	if err := ln.SetDeadline(end); err != nil {
 		return nil, "", err
@@ -270,11 +334,11 @@ type pair [2]net.Conn
 func (p pair) close() {
 	for _, conn := range p {
 		if conn != nil {
-			conn.Close()
+			_ = conn.Close()
 		}
 	}
 }
-func (c config) pair(ctx context.Context, ln *net.TCPListener) (p pair, err error) {
+func (c *config) pair(ctx context.Context, ln *net.TCPListener) (p pair, err error) {
 	for p[0] == nil || p[1] == nil {
 		conn, id, err := c.accept(ctx, ln)
 		if err != nil {
@@ -283,21 +347,27 @@ func (c config) pair(ctx context.Context, ln *net.TCPListener) (p pair, err erro
 		}
 		i := int(id[0] - 'a')
 		if p[i] != nil {
-			conn.Close()
+			_ = conn.Close()
 			continue
 		}
 		p[i] = conn
 	}
 	return p, nil
 }
-func (c config) serve(ctx context.Context, list []trial) error {
+func (c *config) serve(ctx context.Context, list []trial) error {
 	var ln [3]*net.TCPListener
+	defer func() {
+		for _, l := range ln {
+			if l != nil {
+				_ = l.Close()
+			}
+		}
+	}()
 	for i := range ln {
 		l, err := net.ListenTCP("tcp", net.TCPAddrFromAddrPort(netip.AddrPortFrom(c.local, c.server.Port()+uint16(i))))
 		if err != nil {
 			return err
 		}
-		defer l.Close()
 		ln[i] = l
 	}
 	h, err := coord.NewHost(ctx, coord.HostConfig{
@@ -313,7 +383,7 @@ func (c config) serve(ctx context.Context, list []trial) error {
 	if err != nil {
 		return err
 	}
-	defer h.Close()
+	defer func() { _ = h.Close() }()
 	control, err := c.pair(ctx, ln[0])
 	if err != nil {
 		return err
@@ -357,12 +427,12 @@ func (c config) serve(ctx context.Context, list []trial) error {
 	return nil
 }
 
-func (c config) endpoint(ctx context.Context) error {
+func (c *config) endpoint(ctx context.Context) error {
 	conn, err := c.dial(ctx)
 	if err != nil {
 		return err
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 	var observed netip.Addr
 	if err := tcpsignal.Read(conn, &observed); err != nil {
 		return err

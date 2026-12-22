@@ -51,6 +51,7 @@ func (l Limits) Defaults() (Limits, error) {
 // Kind identifies an application signaling message.
 type Kind uint8
 
+// Signaling steps in a coordinated TCP attempt.
 const (
 	KindProposal     Kind = iota + 1 // endpoint announces inbound evidence
 	KindStart                        // coordinator assigns a mode
@@ -90,7 +91,7 @@ type Signal struct {
 
 // Write calls Send under a panic boundary.
 func (s Signal) Write(ctx context.Context, m Message) (err error) {
-	if err = life.Cause(ctx); err != nil {
+	if err := life.Cause(ctx); err != nil {
 		return err
 	}
 	if pe := life.Safe("tcp.send", func() { err = s.Send(ctx, m) }); pe != nil {
@@ -101,7 +102,7 @@ func (s Signal) Write(ctx context.Context, m Message) (err error) {
 
 // Read requires the next expected message and round.
 func (s Signal) Read(ctx context.Context, kind Kind, round uint16) (m Message, err error) {
-	if err = life.Cause(ctx); err != nil {
+	if err := life.Cause(ctx); err != nil {
 		return m, err
 	}
 	if pe := life.Safe("tcp.receive", func() { m, err = s.Receive(ctx) }); pe != nil {
@@ -189,7 +190,7 @@ func attempt(ctx context.Context, o AttemptOptions, bind func(Options) binder) (
 	o.Limits = l
 	o.Policy.Clock = timeshim.Or(o.Policy.Clock)
 	s := o.Signal
-	if err = s.Write(ctx, Message{Kind: KindProposal, Reachable: o.Reachable}); err != nil {
+	if err := s.Write(ctx, Message{Kind: KindProposal, Reachable: o.Reachable}); err != nil {
 		return nil, nil, err
 	}
 	var rounds []Round
@@ -232,14 +233,14 @@ func (o AttemptOptions) round(ctx context.Context, start Message, used map[uint1
 	setup, end := deadline.WithBudget(ctx, clock, o.Limits.Budget, 1)
 	defer end()
 	probes := life.New(setup)
-	defer probes.Close(-1)
+	defer func() { _ = probes.Close(-1) }()
 	done := make(chan error, 1)
 	probes.Go("tcp.echo", func(ctx context.Context) { done <- o.echo(ctx, start) })
 	var target time.Time
 	var proof [32]byte
 	var signalErr error
 	socket := life.New(ctx)
-	defer socket.Close(-1)
+	defer func() { _ = socket.Close(-1) }()
 	var activeDone chan error
 	var activeFailure Reason
 	ready := false

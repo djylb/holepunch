@@ -189,7 +189,7 @@ func (cfg Config) Listen(ctx context.Context, local netip.AddrPort) (*Endpoint, 
 	return b.endpoint(ln), nil
 }
 
-func (b binding) endpoint(ln net.Listener) *Endpoint {
+func (b *binding) endpoint(ln net.Listener) *Endpoint {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Endpoint{
 		listener: ln, local: b.local, dial: b.dial, release: b.release,
@@ -288,7 +288,7 @@ func (cfg Config) DialContext(ctx context.Context, local, remote netip.AddrPort)
 }
 
 //holepunch:netimpl
-func (b binding) dial(ctx context.Context, remote netip.AddrPort) (net.Conn, error) {
+func (b *binding) dial(ctx context.Context, remote netip.AddrPort) (net.Conn, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -327,7 +327,7 @@ func networkFor(local netip.AddrPort) string {
 	return "tcp6"
 }
 
-func (b binding) check(ctx context.Context, addr net.Addr) (netip.AddrPort, error) {
+func (b *binding) check(ctx context.Context, addr net.Addr) (netip.AddrPort, error) {
 	got := netaddr.Unmap(netaddr.AddrPortOf(addr))
 	if got.Addr() != b.local.Addr() || got.Port() == 0 || (b.local.Port() != 0 && got.Port() != b.local.Port()) {
 		return netip.AddrPort{}, fmt.Errorf("tcpsock: requested %v, bound %v", b.local, got)

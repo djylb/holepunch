@@ -96,7 +96,7 @@ func TestActiveWithoutObservation(t *testing.T) {
 		Authenticate: func(_ context.Context, c net.Conn) (net.Conn, error) {
 			return c, c.SetWriteDeadline(time.Unix(1, 0))
 		},
-		Exchange: func(ctx context.Context, local netip.AddrPort, dial tcppath.DialFunc) (netip.AddrPort, func() error, error) {
+		Exchange: func(_ context.Context, local netip.AddrPort, _ tcppath.DialFunc) (netip.AddrPort, func() error, error) {
 			remote := address(ln.Addr())
 			if local.Port() == 0 {
 				t.Error("did not reserve a port")

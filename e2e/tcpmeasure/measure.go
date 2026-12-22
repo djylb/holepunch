@@ -62,12 +62,12 @@ type observation struct {
 	index int
 }
 
-func (c config) observations(g *life.Group, ln *net.TCPListener) <-chan observation {
+func (c *config) observations(g *life.Group, ln *net.TCPListener) <-chan observation {
 	ch := make(chan observation, 4)
 	g.Go("observer", func(ctx context.Context) {
 		defer close(ch)
 		restore := life.InterruptDeadline(ctx, ln.SetDeadline)
-		defer restore()
+		defer func() { _ = restore() }()
 		for ctx.Err() == nil {
 			raw, err := ln.Accept()
 			if err != nil {
@@ -78,18 +78,20 @@ func (c config) observations(g *life.Group, ln *net.TCPListener) <-chan observat
 				continue
 			}
 			o := observation{conn: conn, index: int(id[0] - 'a')}
-			conn.SetReadDeadline(time.Now().Add(4 * time.Second))
+			if err := conn.SetReadDeadline(time.Now().Add(4 * time.Second)); err != nil {
+				_ = conn.Close()
+				continue
+			}
 			restore := life.InterruptRead(ctx, conn)
 			_, err = io.ReadFull(conn, o.tag[:])
-			restore()
-			if err != nil {
-				conn.Close()
+			if err = errors.Join(err, restore()); err != nil {
+				_ = conn.Close()
 				continue
 			}
 			select {
 			case ch <- o:
 			case <-ctx.Done():
-				conn.Close()
+				_ = conn.Close()
 				return
 			}
 		}
@@ -97,14 +99,14 @@ func (c config) observations(g *life.Group, ln *net.TCPListener) <-chan observat
 	return ch
 }
 
-func (c config) tcpHost(ctx context.Context, h *coord.Host, v trial, ln [3]*net.TCPListener, p pair, r *record) error {
+func (c *config) tcpHost(ctx context.Context, h *coord.Host, v trial, ln [3]*net.TCPListener, p pair, r *record) error {
 	g := life.New(ctx)
 	sources := [2]<-chan observation{c.observations(g, ln[1]), c.observations(g, ln[2])}
 	defer func() {
-		g.Close(-1)
+		_ = g.Close(-1)
 		for _, ch := range sources {
 			for o := range ch {
-				o.conn.Close()
+				_ = o.conn.Close()
 			}
 		}
 	}()
@@ -124,7 +126,7 @@ func (c config) tcpHost(ctx context.Context, h *coord.Host, v trial, ln [3]*net.
 								return remote, net.ErrClosed
 							}
 							if o.tag != v.tag(phase, n) || obs[j][o.index] != nil {
-								o.conn.Close()
+								_ = o.conn.Close()
 								continue
 							}
 							g.Own("observation", o.conn)
@@ -145,7 +147,9 @@ func (c config) tcpHost(ctx context.Context, h *coord.Host, v trial, ln [3]*net.
 			},
 		}
 		rounds, err := coord.CoordinateTCP(ctx, opt)
-		r.Timing = append(r.Timing, rounds...)
+		for _, round := range rounds {
+			r.Timing = append(r.Timing, timingReport(round))
+		}
 		if !errors.Is(err, tcppath.ErrExhausted) {
 			return err
 		}
@@ -153,7 +157,7 @@ func (c config) tcpHost(ctx context.Context, h *coord.Host, v trial, ln [3]*net.
 	return nil
 }
 
-func (c config) coordinate(ctx context.Context, v trial, h *coord.Host, ln [3]*net.TCPListener, control pair, r *record) error {
+func (c *config) coordinate(ctx context.Context, v trial, h *coord.Host, ln [3]*net.TCPListener, control pair, r *record) error {
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second+v.Idle)
 	defer cancel()
 	for _, conn := range control {
@@ -189,7 +193,7 @@ func (c config) coordinate(ctx context.Context, v trial, h *coord.Host, ln [3]*n
 			a, b := hp.StreamSignal(udp[0]), hp.StreamSignal(udp[1])
 			pending, err := h.Open(ctx, coord.Peer{ID: hp.PeerID("a"), Signal: a}, hp.PeerID("b"), coord.PairOptions{})
 			if err != nil {
-				b.Close()
+				_ = b.Close()
 				return
 			}
 			_, _ = pending.Join(b, coord.JoinOptions{})
@@ -231,7 +235,7 @@ func validStatus(s string) bool {
 		s == "ok" || s == "setup_or_io" || s == "probe_failed"
 }
 
-func (c config) measure(ctx context.Context, v trial, out *outcome) error {
+func (c *config) measure(ctx context.Context, v trial, out *outcome) error {
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second+v.Idle)
 	defer cancel()
 	var tcp, udp net.Conn
@@ -241,7 +245,7 @@ func (c config) measure(ctx context.Context, v trial, out *outcome) error {
 		if err != nil {
 			return err
 		}
-		defer tcp.Close()
+		defer func() { _ = tcp.Close() }()
 		var id [16]byte
 		if err := tcpsignal.Read(tcp, &id); err != nil {
 			return err
@@ -255,7 +259,7 @@ func (c config) measure(ctx context.Context, v trial, out *outcome) error {
 		if err != nil {
 			return err
 		}
-		defer udp.Close()
+		defer func() { _ = udp.Close() }()
 	}
 	var wg sync.WaitGroup
 	var sess *hp.Session
@@ -278,7 +282,7 @@ func (c config) measure(ctx context.Context, v trial, out *outcome) error {
 		conn, err := c.tcp(ctx, v, tcp, out)
 		out.TCP = category(err)
 		if conn != nil {
-			defer conn.Close()
+			defer func() { _ = conn.Close() }()
 			if !c.probeTCP(ctx, conn, v) {
 				out.TCP = "probe_failed"
 			}
@@ -286,12 +290,12 @@ func (c config) measure(ctx context.Context, v trial, out *outcome) error {
 	}
 	wg.Wait()
 	if sess != nil {
-		sess.Close()
+		_ = sess.Close()
 	}
 	return nil
 }
 
-func (c config) tcp(ctx context.Context, v trial, sig net.Conn, out *outcome) (net.Conn, error) {
+func (c *config) tcp(ctx context.Context, v trial, sig net.Conn, out *outcome) (net.Conn, error) {
 	var last error
 	for phase := range v.phases() {
 		reachable := c.reachable
@@ -303,20 +307,26 @@ func (c config) tcp(ctx context.Context, v trial, sig net.Conn, out *outcome) (n
 			Local: func(uint16) netip.AddrPort { return netip.AddrPortFrom(c.local, 0) },
 			Observe: func(ctx context.Context, n uint16, _ netip.AddrPort, dial tcppath.DialFunc) (func() error, error) {
 				tag := v.tag(phase, n)
+				var observers pair
+				release := func() error {
+					observers.close()
+					return nil
+				}
 				for i := uint16(1); i <= 2; i++ {
 					raw, err := dial(ctx, netip.AddrPortFrom(c.server.Addr(), c.server.Port()+i))
 					if err != nil {
-						return nil, err
+						return release, err
 					}
 					conn, _, err := c.secure(ctx, raw, false, "coord")
 					if err != nil {
-						return nil, err
+						return release, err
 					}
+					observers[i-1] = conn
 					if _, err = conn.Write(tag[:]); err != nil {
-						return nil, err
+						return release, err
 					}
 				}
-				return nil, nil
+				return release, nil
 			},
 			Authenticate: func(ctx context.Context, n uint16, raw net.Conn) (net.Conn, [32]byte, error) {
 				var proof [32]byte
@@ -336,7 +346,9 @@ func (c config) tcp(ctx context.Context, v trial, sig net.Conn, out *outcome) (n
 			},
 		}
 		conn, stats, err := tcppath.Attempt(ctx, opt)
-		out.Rounds = append(out.Rounds, stats...)
+		for _, round := range stats {
+			out.Rounds = append(out.Rounds, roundReport(round))
+		}
 		if !errors.Is(err, tcppath.ErrExhausted) {
 			return conn, err
 		}
@@ -345,11 +357,13 @@ func (c config) tcp(ctx context.Context, v trial, sig net.Conn, out *outcome) (n
 	return nil, last
 }
 
-func (c config) probeTCP(ctx context.Context, conn net.Conn, v trial) bool {
+func (c *config) probeTCP(ctx context.Context, conn net.Conn, v trial) bool {
 	if timeshim.Sleep(ctx, timeshim.Or(nil), v.Idle) != nil {
 		return false
 	}
-	conn.SetDeadline(time.Now().Add(5 * time.Second))
+	if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		return false
+	}
 	if _, err := conn.Write(v.ID[:]); err != nil {
 		return false
 	}
@@ -358,12 +372,14 @@ func (c config) probeTCP(ctx context.Context, conn net.Conn, v trial) bool {
 	return err == nil && b == v.ID
 }
 
-func (c config) probeUDP(ctx context.Context, s *hp.Session, v trial) bool {
+func (c *config) probeUDP(ctx context.Context, s *hp.Session, v trial) bool {
 	if timeshim.Sleep(ctx, timeshim.Or(nil), v.Idle) != nil {
 		return false
 	}
 	pc := s.FilterResidual(s.PacketConn())
-	pc.SetDeadline(time.Now().Add(5 * time.Second))
+	if err := pc.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		return false
+	}
 	dst := s.Result().Path.RemoteAddr
 	token := func(role byte) [32]byte { return sha256.Sum256(append(v.ID[:], role)) }
 	send, want := token(c.role[0]), token('a'+'b'-c.role[0])

@@ -107,13 +107,14 @@ func TestTCPSignalFailure(t *testing.T) {
 		t.Fatal("panic lost")
 	}
 	fail := errors.New("closed")
-	if err := bothTCP(t.Context(), func(ctx context.Context, i int) error {
+	err := bothTCP(t.Context(), func(ctx context.Context, i int) error {
 		if i == 0 {
 			return fail
 		}
 		<-ctx.Done()
 		return ctx.Err()
-	}); !errors.Is(err, fail) {
+	})
+	if !errors.Is(err, fail) {
 		t.Fatal(err)
 	}
 }

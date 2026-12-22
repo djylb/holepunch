@@ -440,7 +440,8 @@ channel for one client–host link. Use a separate pair for each side.
 `holepunchtest.AllowAll()` supplies an explicit test host policy.
 
 ```bash
-make ci                                       # fmt, vet, lint, race (default and fault-injection builds)
+make static                                   # pinned linters, field alignment and 32-bit checks
+make ci                                       # fmt, build, vet, lintcheck, static and race tests
 go test ./e2e/                                # end-to-end matrix on simulated NATs
 HOLEPUNCH_E2E_LEVEL=nightly go test ./e2e/    # full matrix, ablation and fault runs
 ```

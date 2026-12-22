@@ -2,12 +2,14 @@
 
 Run `./e2e/tcpnat/run.sh mapped` or `./e2e/tcpnat/run.sh simultaneous`
 from the repository root on a Linux test machine. The script needs Bash,
-coreutils, grep, awk, util-linux, iproute2, sysctl, nftables, Go with the
-module cache populated, TAP, bridge, veth and NAT support. The caller must
-already have network administration and namespace privileges.
+coreutils, grep, awk, util-linux, iproute2, sysctl, nftables, ethtool,
+Go with the module cache populated, bridge, veth, NAT and Linux packet
+socket support. The caller must already have network administration and
+namespace privileges, including permission to open packet sockets.
+The link uses `PACKET_IGNORE_OUTGOING` to prevent forwarding loops.
 
 Each trial has private mount, PID and network namespaces, fresh conntrack
-tables and an isolated switch with no uplink. A TAP link adds 5 ms each way
+tables and an isolated switch with no uplink. A veth link adds 5 ms each way
 between gateways. The coordinator is on the first gateway's side. The
 gateways and coordinator share a private subnet. Control delay is injected
 separately on the private signaling pipes. Echoes incur a round trip and
@@ -76,5 +78,5 @@ depend on whether the gateway still forwards the peer's SYN after reset.
 
 For a shared bottleneck experiment the internal link also accepts
 `-delay`, `-rate` (bits per second per direction) and `-loss` (drop every
-Nth frame). Run it only inside a private test network with TAP devices
+Nth frame). Run it only inside a private test network with veth interfaces
 named left and right. Use a separate traffic driver for each policy.

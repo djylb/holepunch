@@ -18,7 +18,7 @@ case $mode in
     reset|silent|stuck|jitter) (( $# == 2 )) || usage ;;
     *) usage ;;
 esac
-for tool in go timeout unshare mount nsenter ip nft sysctl mkfifo mktemp grep awk; do
+for tool in go timeout unshare mount nsenter ip nft ethtool sysctl mkfifo mktemp grep awk; do
     command -v "$tool" >/dev/null || { echo "tcpnat: missing $tool" >&2; exit 1; }
 done
 
@@ -56,12 +56,16 @@ ip link add switch type bridge
 ip link set switch up
 ip link add far type bridge
 ip link set far up
-for tap in left right; do
-    ip tuntap add dev "$tap" mode tap
+for end in left right; do
+    ip link add "$end" type veth peer name "br-$end"
     master=switch
-    if [[ $tap == right ]]; then master=far; fi
-    ip link set "$tap" master "$master"
-    ip link set "$tap" up
+    if [[ $end == right ]]; then master=far; fi
+    # The link copies complete Ethernet frames without offload metadata.
+    # Finish checksums and segmentation before delivering a frame to it.
+    ethtool -K "br-$end" tx off gso off tso off >/dev/null
+    ip link set "br-$end" master "$master"
+    ip link set "br-$end" up
+    ip link set "$end" up
 done
 "${testbin%/*}/link" >/run/link.log &
 link_pid=$!

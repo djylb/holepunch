@@ -1,8 +1,9 @@
-// Command link connects two private TAP devices with independent bounded
+// Command link connects two private veth interfaces with independent bounded
 // queues. Used only inside the isolated lab. No host routing changes.
 package main
 
 import (
+	"encoding/binary"
 	"flag"
 	"fmt"
 	"os"
@@ -10,22 +11,40 @@ import (
 	"sync"
 	"syscall"
 	"time"
-	"unsafe"
+
+	"github.com/djylb/netmon"
 )
 
-func tap(name string) *os.File {
-	fd, err := syscall.Open("/dev/net/tun", syscall.O_RDWR|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+// Each veth has a bridge port at its far end. Receive only frames from
+// that bridge, never the frames this process injects in the reverse direction.
+func linkEnd(name string) *os.File {
+	interfaces, err := netmon.Interfaces()
 	if err != nil {
 		panic(err)
 	}
-	req := struct {
-		Name  [16]byte
-		Flags uint16
-		Pad   [22]byte
-	}{Flags: syscall.IFF_TAP | syscall.IFF_NO_PI}
-	copy(req.Name[:], name)
-	if _, _, e := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), syscall.TUNSETIFF, uintptr(unsafe.Pointer(&req))); e != 0 {
-		panic(e)
+	var index int
+	for _, iface := range interfaces {
+		if iface.Name == name {
+			index = iface.Index
+			break
+		}
+	}
+	if index <= 0 {
+		panic("missing private link interface")
+	}
+	fd, err := syscall.Socket(syscall.AF_PACKET, syscall.SOCK_RAW|syscall.SOCK_NONBLOCK|syscall.SOCK_CLOEXEC, 0)
+	if err != nil {
+		panic(err)
+	}
+	const packetIgnoreOutgoing = 23 // PACKET_IGNORE_OUTGOING, linux/if_packet.h
+	if err := syscall.SetsockoptInt(fd, syscall.SOL_PACKET, packetIgnoreOutgoing, 1); err != nil {
+		_ = syscall.Close(fd)
+		panic(err)
+	}
+	all := binary.NativeEndian.Uint16([]byte{0, syscall.ETH_P_ALL})
+	if err := syscall.Bind(fd, &syscall.SockaddrLinklayer{Ifindex: index, Protocol: all}); err != nil {
+		_ = syscall.Close(fd)
+		panic(err)
 	}
 	return os.NewFile(uintptr(fd), name)
 }
@@ -79,7 +98,7 @@ func forward(in, out *os.File, delay time.Duration, rate, loss int, wg *sync.Wai
 	}
 	close(q)
 	<-done
-	fmt.Println("received", count)
+	_, _ = fmt.Fprintln(os.Stdout, "received", count)
 }
 
 func main() {
@@ -90,16 +109,18 @@ func main() {
 	if os.Getenv("TCPNAT_ISOLATED") != "1" {
 		panic("requires the private test network")
 	}
-	a, b := tap("left"), tap("right")
+	a, b := linkEnd("left"), linkEnd("right")
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGTERM)
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go forward(a, b, *delay, *rate, *loss, &wg)
 	go forward(b, a, *delay, *rate, *loss, &wg)
-	fmt.Println("ready")
+	if _, err := fmt.Fprintln(os.Stdout, "ready"); err != nil {
+		panic(err)
+	}
 	<-stop
-	a.Close()
-	b.Close()
+	_ = a.Close()
+	_ = b.Close()
 	wg.Wait()
 }

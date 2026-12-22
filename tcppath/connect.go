@@ -215,7 +215,7 @@ func (o Options) authenticate(ctx context.Context, raw net.Conn) (conn net.Conn,
 	pe := life.Safe("tcppath.authenticate", func() { conn, err = o.Authenticate(ctx, raw) })
 	err = errors.Join(err, pe, restore())
 	if err == nil && life.IsNil(conn) {
-		err = errors.New("Authenticate returned no connection")
+		err = errors.New("authentication returned no connection")
 	}
 	return conn, err
 }

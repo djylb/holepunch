@@ -143,14 +143,14 @@ func TestAttemptRounds(t *testing.T) {
 		},
 		Observe: func(_ context.Context, _ uint16, a netip.AddrPort, _ DialFunc) (func() error, error) {
 			observed = append(observed, a.Port())
-			return nil, nil
+			return func() error { return nil }, nil
 		},
 		Authenticate: func(_ context.Context, n uint16, c net.Conn) (net.Conn, [32]byte, error) {
 			return c, [32]byte{byte(n)}, nil
 		},
 	}
 	c, rounds, err := attempt(t.Context(), o, func(o Options) binder {
-		return func(ctx context.Context) (port, error) {
+		return func(context.Context) (port, error) {
 			if len(ports) > 0 && !ports[len(ports)-1].closed {
 				t.Error("previous port still open")
 			}
@@ -173,7 +173,7 @@ func TestAttemptRounds(t *testing.T) {
 	if err != nil || len(rounds) != 3 || rounds[0].Failure != ReasonReset || rounds[1].Failure != ReasonAuthentication || len(input) != 0 || len(sent) != 13 || len(observed) != 3 || observed[1] == observed[2] || c != streams[1] || !streams[0].closed || streams[1].closed || clock.Pending() != 0 {
 		t.Fatalf("rounds=%v observed=%v sent=%d err=%v", rounds, observed, len(sent), err)
 	}
-	c.Close()
+	_ = c.Close()
 }
 
 func TestLimitsAndDeadline(t *testing.T) {
@@ -197,6 +197,10 @@ func TestLimitsAndDeadline(t *testing.T) {
 	}
 }
 
+func stubObserve(context.Context, uint16, netip.AddrPort, DialFunc) (func() error, error) {
+	return func() error { return nil }, nil
+}
+
 func TestFailedVerdictClosesStream(t *testing.T) {
 	for _, msg := range []Message{{Kind: KindVerdict, Round: 1, Failure: ReasonAuthentication}, {Kind: KindVerdict, Round: 2, Commit: true}} {
 		c := &stubConn{from: testAddr(2)}
@@ -206,7 +210,7 @@ func TestFailedVerdictClosesStream(t *testing.T) {
 			Limits: Limits{Samples: -1, Rounds: 1}, Policy: Policy{Clock: timeshim.NewFake(time.Time{})},
 			Signal:       Signal{Send: func(context.Context, Message) error { return nil }, Receive: func(context.Context) (Message, error) { v := input[0]; input = input[1:]; return v, nil }},
 			Local:        testAddr,
-			Observe:      func(context.Context, uint16, netip.AddrPort, DialFunc) (func() error, error) { return nil, nil },
+			Observe:      stubObserve,
 			Authenticate: func(context.Context, uint16, net.Conn) (net.Conn, [32]byte, error) { return c, [32]byte{1}, nil },
 		}
 		conn, _, err := attempt(t.Context(), o, func(Options) binder { return func(context.Context) (port, error) { return p, nil } })
@@ -272,7 +276,7 @@ func TestPassiveRejectsFirstHandshake(t *testing.T) {
 	if r.err != nil || r.conn != second || second.closed || !p.closed {
 		t.Fatal(r)
 	}
-	second.Close()
+	_ = second.Close()
 }
 
 func TestObservationRefused(t *testing.T) {
@@ -306,7 +310,7 @@ func TestPassiveStopsOnActiveFailure(t *testing.T) {
 		}
 		o := AttemptOptions{
 			Limits: Limits{Budget: -1}, Local: testAddr, Reachable: true,
-			Observe:      func(context.Context, uint16, netip.AddrPort, DialFunc) (func() error, error) { return nil, nil },
+			Observe:      stubObserve,
 			Authenticate: func(context.Context, uint16, net.Conn) (net.Conn, [32]byte, error) { panic("unexpected") },
 			Signal: Signal{
 				Send: func(_ context.Context, m Message) error {

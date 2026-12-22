@@ -58,6 +58,7 @@ func port(a netip.AddrPort, n uint16) netip.AddrPort {
 }
 
 func pipe(t *testing.T, path string, flags int) *os.File {
+	t.Helper()
 	f, err := os.OpenFile("/run/"+path, flags, 0)
 	check(t, err)
 	t.Cleanup(func() { closeChecked(t, f) })
@@ -65,6 +66,7 @@ func pipe(t *testing.T, path string, flags int) *os.File {
 }
 
 func coordinate(t *testing.T, ctx context.Context) {
+	t.Helper()
 	host, err := coord.NewHost(ctx, coord.HostConfig{NoObserver: true, Policy: holepunch.PolicyFuncs{Pair: func(_ context.Context, a, b holepunch.PeerID) error {
 		if string(a) != "active" || string(b) != "passive" {
 			return holepunch.ErrDenied
@@ -131,7 +133,7 @@ func coordinate(t *testing.T, ctx context.Context) {
 				return targets, err
 			}
 			observations = append(observations, c)
-			if err = c.SetDeadline(deadline); err != nil {
+			if err := c.SetDeadline(deadline); err != nil {
 				return targets, err
 			}
 			i := 0
@@ -141,7 +143,7 @@ func coordinate(t *testing.T, ctx context.Context) {
 			if peers[i].Conn != nil || address(c.RemoteAddr()) != port(endpoint(strings.ToUpper(roles[i])+"_WAN"), n) {
 				return targets, errors.New("incorrect observation source")
 			}
-			if err = expect(c, tickets[i].Observation[:]); err != nil {
+			if err := expect(c, tickets[i].Observation[:]); err != nil {
 				return targets, err
 			}
 			peers[i] = coord.TCPPeer{ID: holepunch.PeerID(roles[i]), Conn: c}
@@ -171,6 +173,7 @@ func coordinate(t *testing.T, ctx context.Context) {
 }
 
 func connect(t *testing.T, ctx context.Context, role string, mode tcppath.Mode) *net.TCPConn {
+	t.Helper()
 	in := pipe(t, role, os.O_RDONLY)
 	out := pipe(t, role+"-up", os.O_WRONLY)
 	deadline, _ := ctx.Deadline()
@@ -207,7 +210,7 @@ func connect(t *testing.T, ctx context.Context, role string, mode tcppath.Mode) 
 				return nil, errors.New("wrong local port")
 			}
 			obs = c
-			if err = c.SetDeadline(deadline); err != nil {
+			if err := c.SetDeadline(deadline); err != nil {
 				return nil, err
 			}
 			_, err = c.Write(key.Observation[:])

@@ -21,12 +21,12 @@ func TestSocketConfig(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer ln.Close()
+		t.Cleanup(func() { _ = ln.Close() })
 		d, err := cfg.NewDialer(ctx, loopback())
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer d.Close()
+		t.Cleanup(func() { _ = d.Close() })
 		c, err := d.DialContext(ctx, netaddr.AddrPortOf(ln.Addr()))
 		out := keep(t, c, err)
 		c, err = ln.Accept()
@@ -36,12 +36,13 @@ func TestSocketConfig(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err = raw.Control(func(fd uintptr) {
+			err = raw.Control(func(fd uintptr) {
 				got, e := syscall.GetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_KEEPALIVE)
 				if e != nil || got != want {
 					t.Errorf("keepalive=%d want %d: %v", got, want, e)
 				}
-			}); err != nil {
+			})
+			if err != nil {
 				t.Fatal(err)
 			}
 		}

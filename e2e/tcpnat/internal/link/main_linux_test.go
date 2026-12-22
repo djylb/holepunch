@@ -17,17 +17,19 @@ func TestForward(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer in.Close()
+	defer func() { _ = in.Close() }()
 	dst, out, err := os.Pipe()
 	if err != nil {
-		src.Close()
+		_ = src.Close()
 		t.Fatal(err)
 	}
-	defer dst.Close()
-	defer out.Close()
+	defer func() { _ = dst.Close() }()
+	defer func() { _ = out.Close() }()
 	data := []byte("frame")
 	_, err = src.Write(data)
-	src.Close()
+	if closeErr := src.Close(); closeErr != nil {
+		t.Fatal(closeErr)
+	}
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -17,6 +17,7 @@ import (
 // Reason is the outcome of one TCP round. The zero value denotes success.
 type Reason string
 
+// Failure reasons reported by a local or remote endpoint.
 const (
 	ReasonObservation    Reason = "observation"
 	ReasonPeer           Reason = "peer_failed"
@@ -170,7 +171,7 @@ func (o Options) dial(ctx context.Context, p port, dst netip.AddrPort) opened {
 
 func accept(ctx context.Context, l listener, dst netip.AddrPort, exact bool) opened {
 	restore := life.InterruptDeadline(ctx, l.SetDeadline)
-	defer restore()
+	defer func() { _ = restore() }()
 	wrong := false
 	for {
 		c, err := l.Accept()
@@ -221,6 +222,7 @@ func (o Options) open(ctx context.Context, p port, dst netip.AddrPort) opened {
 			winner = r
 		}
 	}
+	var timer *timeshim.ChanTimer
 	var tail <-chan time.Time
 wait:
 	for pending := 2; pending > 0; pending-- {
@@ -235,8 +237,7 @@ wait:
 				if d == 0 {
 					d = 20 * time.Millisecond
 				}
-				timer := timeshim.NewTimer(timeshim.Or(o.Policy.Clock), d)
-				defer timer.Stop()
+				timer = timeshim.NewTimer(timeshim.Or(o.Policy.Clock), d)
 				tail = timer.C
 			}
 		case <-tail:
@@ -244,6 +245,9 @@ wait:
 		case <-g.Context().Done():
 			break wait
 		}
+	}
+	if timer != nil {
+		timer.Stop()
 	}
 	_ = g.Close(-1)
 	close(results)

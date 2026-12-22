@@ -27,7 +27,7 @@ func Frame(w io.Writer, v any) error {
 	if len(data) > 4096 {
 		return errors.New("oversize message")
 	}
-	if err = binary.Write(w, binary.BigEndian, uint16(len(data))); err != nil {
+	if err := binary.Write(w, binary.BigEndian, uint16(len(data))); err != nil {
 		return err
 	}
 	_, err = w.Write(data)
@@ -51,12 +51,14 @@ func Read(r io.Reader, v any) error {
 // New uses sequential reads and writes on one protected stream.
 func New(c Stream) tcppath.Signal {
 	return tcppath.Signal{
-		Send: func(ctx context.Context, m tcppath.Message) error {
-			defer life.InterruptDeadline(ctx, c.SetDeadline)()
+		Send: func(ctx context.Context, m tcppath.Message) (err error) {
+			restore := life.InterruptDeadline(ctx, c.SetDeadline)
+			defer func() { err = errors.Join(err, restore()) }()
 			return Frame(c, m)
 		},
 		Receive: func(ctx context.Context) (m tcppath.Message, err error) {
-			defer life.InterruptDeadline(ctx, c.SetDeadline)()
+			restore := life.InterruptDeadline(ctx, c.SetDeadline)
+			defer func() { err = errors.Join(err, restore()) }()
 			err = Read(c, &m)
 			return m, err
 		},

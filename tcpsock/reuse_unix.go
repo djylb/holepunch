@@ -65,10 +65,10 @@ func (b *binding) hold() error {
 	if err != nil {
 		return err
 	}
-	if err = b.control(networkFor(b.local), b.local.String(), raw); err != nil {
+	if err := b.control(networkFor(b.local), b.local.String(), raw); err != nil {
 		return err
 	}
-	if err = limitSharing(fd); err != nil {
+	if err := limitSharing(fd); err != nil {
 		return err
 	}
 	if err = syscall.Bind(fd, addr); err != nil {

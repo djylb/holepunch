@@ -1,8 +1,11 @@
 # Measure a single authorized pair
 
 Build with `go build ./e2e/tcpmeasure`. Use a fresh, privately distributed
-32-byte random binary key file for one run. All three processes trust one
-another and derive role keys from this file. Use a dedicated coordinator
+32-byte random binary key file for one run. Keep the key inside the
+directory specified by its path. All three processes trust one another
+and derive a private issuer and role keys from this file. TLS verifies
+the certificate chain and the expected role key. Use the same version
+of the tool for all three roles. Use a dedicated coordinator
 address and three consecutive unused ports for TCP and UDP, starting at
 the base port. TCP uses the base for signaling and the next two ports for
 observation. The coordinator must receive connections directly.

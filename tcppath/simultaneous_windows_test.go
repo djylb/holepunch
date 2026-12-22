@@ -22,7 +22,7 @@ func TestSimultaneous(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer peer.Close()
+	defer func() { _ = peer.Close() }()
 	released := 0
 	c, err := tcppath.Connect(ctx, tcppath.Options{
 		Local: loopback(), Mode: tcppath.Simultaneous, Policy: tcppath.Policy{Redials: -1},
@@ -30,7 +30,7 @@ func TestSimultaneous(t *testing.T) {
 			// Probe our own port before dialing. A listener would accept this.
 			probe, err := peer.DialContext(ctx, local)
 			if probe != nil {
-				probe.Close()
+				_ = probe.Close()
 			}
 			if !errors.Is(err, syscall.Errno(10061)) {
 				t.Errorf("inbound probe: %v", err)

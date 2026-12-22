@@ -111,9 +111,6 @@ jobs:
   static:
     name: static checks
     runs-on: ubuntu-latest
-    env:
-      GOLANGCI_LINT: github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
-      STATICCHECK: honnef.co/go/tools/cmd/staticcheck@v0.8.2
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -123,32 +120,8 @@ jobs:
             go.mod
             standalone/go.sum
             standalone/quicpath/testdata/legacyclient/go.sum.txt
-      - name: install tools
-        run: |
-          go install "$GOLANGCI_LINT"
-          go install "$STATICCHECK"
-      - name: golangci-lint
-        run: |
-          cfg="$PWD/.golangci.yml"
-          for m in . standalone; do
-            (cd "$m" && golangci-lint run --config "$cfg" ./...)
-          done
-          for m in . standalone; do
-            (cd "$m" && golangci-lint run --config "$cfg" --build-tags holepunch_faultinject ./...)
-          done
-      - name: staticcheck
-        run: |
-          for m in . standalone; do
-            (cd "$m" && staticcheck -checks all ./... && staticcheck -checks all -tags holepunch_faultinject ./...)
-          done
-      # Check struct size, including exported structs.
-      - name: fieldalignment
-        run: make fieldalignment
-      - name: 32-bit
-        run: |
-          for m in . standalone; do
-            (cd "$m" && GOOS=linux GOARCH=386 go vet ./... && GOOS=linux GOARCH=arm go build ./...)
-          done
+      - name: static checks
+        run: make static
 
   cross:
     name: cross (${{ matrix.goos }}/${{ matrix.goarch }})
