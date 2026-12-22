@@ -60,7 +60,7 @@ type Mapper struct {
 
 	mu     sync.Mutex
 	closed bool
-	leases map[*lease]struct{}
+	leases map[*Lease]struct{}
 
 	// Set by New; tests in this package replace them before the first Map.
 	discover      func(ctx context.Context, local netip.Addr) (netip.Addr, error)
@@ -70,14 +70,14 @@ type Mapper struct {
 }
 
 // New returns a Mapper. It starts no goroutine and opens no socket until
-// Map or MapTCP is called. Both require Config.Network.
+// Map or Open is called. Both require Config.Network.
 func New(cfg Config) *Mapper {
 	cfg = cfg.withDefaults()
 	m := &Mapper{
 		cfg:           cfg,
 		g:             life.New(context.Background()),
 		clk:           timeshim.Real,
-		leases:        make(map[*lease]struct{}),
+		leases:        make(map[*Lease]struct{}),
 		discover:      cfg.Gateway,
 		pcpPort:       pcpServerPort,
 		ssdpPort:      ssdpPort,
@@ -98,7 +98,7 @@ func New(cfg Config) *Mapper {
 //
 // policy selects the methods (a nil Enable* field means enabled) and the
 // lease to request (LeaseSeconds 0 means one hour; other values are clamped
-// to [60 s, 24 h]). Only IPv4 is supported, and a socket should be mapped at
+// to [60 s, 24 h]). Only IPv4 is supported (see [Mapper.Open] for the rest), and a socket should be mapped at
 // most once at a time. Map returns within Config.DiscoverTimeout plus twice
 // Config.AttemptTimeout, or earlier when ctx ends; when Close runs meanwhile,
 // it may take up to 2 s more to delete what it had created.
@@ -112,38 +112,64 @@ func New(cfg Config) *Mapper {
 // wraps a *holepunch.PanicError. After Close, Map returns an error wrapping
 // net.ErrClosed.
 func (m *Mapper) Map(ctx context.Context, conn net.PacketConn, policy protocol.PortMappingPolicy) (info protocol.PortMappingInfo, release func() error, err error) {
-	return m.mapPort(ctx, policy, udp, func() (netip.AddrPort, error) { return localAddr(conn) })
+	l, err := m.open(ctx, "portmapper.Map", policy, func() (target, error) {
+		ap, err := localAddr(conn)
+		to := target{addr: ap.Addr(), port: mappedPort{proto: udp, number: ap.Port()}}
+		if err == nil && !to.addr.Unmap().Is4() && !to.addr.IsUnspecified() {
+			err = fmt.Errorf("%w: conn is bound to IPv6 address %s", ErrUnsupported, to.addr)
+		}
+		return to, err
+	})
+	if err != nil {
+		return protocol.PortMappingInfo{}, nil, err
+	}
+	return l.granted, l.Close, nil
 }
 
-// MapTCP asks the gateway to forward a TCP port to local. Pass the bound
-// address of a TCP listener with a nonzero port. An unspecified address
-// selects the host's outbound IPv4 address. The caller owns the listener
-// and should call release before closing it.
-//
-// MapTCP shares [Mapper.Map]'s policy, time bounds, errors and idempotent
-// release semantics. The context bounds setup only. After success the
-// mapping is renewed until release or [Mapper.Close]. TCP and UDP mappings
-// may share a port number. Map each transport only once per local endpoint.
-//
-// The returned info describes the initial grant. Internal is the resolved
-// local endpoint, External is the gateway's assignment and Lease is zero
-// for a permanent UPnP mapping. Method identifies the gateway protocol.
-// Neither info nor its Report records the transport. Keep that association
-// with the listener.
-func (m *Mapper) MapTCP(ctx context.Context, local netip.AddrPort, policy protocol.PortMappingPolicy) (info protocol.PortMappingInfo, release func() error, err error) {
-	return m.mapPort(ctx, policy, tcp, func() (netip.AddrPort, error) { return local, nil })
+// Request describes an opening in the gateway.
+type Request struct {
+	// Network is the transport: "tcp" or "udp".
+	Network string
+	// Internal is the address and port to open. An IPv4 address asks for a
+	// port mapping and an IPv6 address for an opening in the gateway's
+	// firewall. An unspecified address stands for this host's outbound IPv4
+	// address.
+	Internal netip.AddrPort
+	// ExternalPort is the external port to suggest. Zero suggests the
+	// internal port. The gateway may choose another one.
+	ExternalPort uint16
+	// OtherDevice says that Internal belongs to another device behind the
+	// same gateway: the request is sent from this host's own address on that
+	// device's behalf. PCP does so with its THIRD_PARTY option and UPnP by
+	// naming the device. Many gateways refuse either.
+	OtherDevice bool
+	// Policy selects the methods and the lease, as for [Mapper.Map]. NAT-PMP
+	// cannot open IPv6 addresses or other devices and is left out for them.
+	Policy protocol.PortMappingPolicy
 }
 
-func (m *Mapper) mapPort(ctx context.Context, policy protocol.PortMappingPolicy, proto transport, local func() (netip.AddrPort, error)) (protocol.PortMappingInfo, func() error, error) {
+// Open asks the gateway for the opening req describes and keeps it renewed
+// until the Lease or the Mapper is closed. ctx bounds the setup only. Open
+// has the time bounds and errors of [Mapper.Map]. The caller owns the socket
+// behind req.Internal and should close the Lease before it. TCP and UDP may
+// share a port number. Open each transport only once per internal endpoint.
+func (m *Mapper) Open(ctx context.Context, req Request) (*Lease, error) {
+	to := target{addr: req.Internal.Addr(), port: mappedPort{number: req.Internal.Port()}, external: req.ExternalPort, device: req.OtherDevice}
+	switch req.Network {
+	case "tcp":
+		to.port.proto = tcp
+	case "udp":
+		to.port.proto = udp
+	default:
+		return nil, fmt.Errorf("portmapper: unknown network %q", req.Network)
+	}
+	return m.open(ctx, "portmapper.Open", req.Policy, func() (target, error) { return to, nil })
+}
+
+func (m *Mapper) open(ctx context.Context, where string, policy protocol.PortMappingPolicy, resolve func() (target, error)) (l *Lease, err error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	where := "portmapper.Map"
-	if proto == tcp {
-		where = "portmapper.MapTCP"
-	}
-	var l *lease
-	var err error
 	perr := life.Safe(where, func() {
 		if m.isClosed() {
 			err = errMapperClosed
@@ -153,22 +179,22 @@ func (m *Mapper) mapPort(ctx context.Context, policy protocol.PortMappingPolicy,
 			err = errNoNetwork
 			return
 		}
-		var ap netip.AddrPort
-		if ap, err = local(); err == nil {
-			l, err = m.acquire(ctx, policy, proto, ap)
+		var to target
+		if to, err = resolve(); err == nil {
+			if to.external == 0 {
+				to.external = to.port.number
+			}
+			l, err = m.acquire(ctx, policy, to)
 		}
 	})
 	if perr != nil {
-		return protocol.PortMappingInfo{}, nil, perr
+		return nil, perr
 	}
-	if err != nil {
-		return protocol.PortMappingInfo{}, nil, err
-	}
-	return l.info, l.release, nil
+	return l, err
 }
 
 // Close deletes every mapping the Mapper still holds, makes in-flight calls
-// to Map and MapTCP return net.ErrClosed (each deletes what it created) and joins
+// to Map and Open return net.ErrClosed (each deletes what it created) and joins
 // the Mapper's goroutines. It is idempotent and safe for concurrent use,
 // returns within about 2 s, and every call returns the first error.
 func (m *Mapper) Close() error {
@@ -185,7 +211,7 @@ func (m *Mapper) shutdown() error {
 	cleanupBy := deadline.Add(-joinReserve)
 	m.mu.Lock()
 	m.closed = true
-	leases := make([]*lease, 0, len(m.leases))
+	leases := make([]*Lease, 0, len(m.leases))
 	for l := range m.leases {
 		leases = append(leases, l)
 	}
@@ -244,7 +270,7 @@ func (m *Mapper) discard(r remover, timeout time.Duration) {
 
 // register hands a created mapping to a new lease, or deletes it when Close
 // has started meanwhile.
-func (m *Mapper) register(live liveMapping, info protocol.PortMappingInfo) (*lease, error) {
+func (m *Mapper) register(live liveMapping, info protocol.PortMappingInfo) (*Lease, error) {
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
@@ -260,7 +286,7 @@ func (m *Mapper) register(live liveMapping, info protocol.PortMappingInfo) (*lea
 	return l, nil
 }
 
-func (m *Mapper) forget(l *lease) {
+func (m *Mapper) forget(l *Lease) {
 	m.mu.Lock()
 	delete(m.leases, l)
 	m.mu.Unlock()

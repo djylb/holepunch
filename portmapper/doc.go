@@ -1,6 +1,6 @@
-// Package portmapper asks the local NAT gateway to forward a UDP or TCP
-// port with PCP (RFC 6887), NAT-PMP (RFC 6886) or UPnP IGD and keeps the
-// mapping alive until it is released.
+// Package portmapper asks the local gateway to forward a UDP or TCP port, or
+// to open one in its IPv6 firewall, with PCP (RFC 6887), NAT-PMP (RFC 6886)
+// or UPnP IGD, and keeps the opening alive until it is released.
 //
 // Stability: beta. The API may change in a minor release.
 //
@@ -14,13 +14,19 @@
 // owns the release function; the winning socket's release moves to
 // Session.Close. Mapper.Close is the backstop that deletes whatever is left.
 //
-// For TCP, pass the listener's bound address to [Mapper.MapTCP]. TCP and
-// UDP can use the same port number. Keep each release function with its
-// listener or socket and call it before closing that listener or socket.
+// Everything else goes through [Mapper.Open]: a TCP listener, an IPv6 address
+// (PCP MAP on the IPv6 gateway or UPnP WANIPv6FirewallControl:1; NAT-PMP is
+// IPv4 only) and, with Request.OtherDevice, the port of another device behind
+// the same gateway. The [Lease] it returns also tells when a renewal brought
+// another external address and when the opening ran out. TCP and UDP can use
+// the same port number. Close each Lease before the socket it opens.
+//
+// An opening says what the gateway agreed to, not that a stranger gets in:
+// another NAT or firewall may stand above it.
 //
 // # How a mapping is made
 //
-// Map and MapTCP wait at most Config.DiscoverTimeout for the IPv4 default
+// Map and Open wait at most Config.DiscoverTimeout for the default
 // gateway. Each then runs three operations in parallel, each bounded by
 // Config.AttemptTimeout:
 // a PCP MAP request, a NAT-PMP external-address request and a UPnP discovery
@@ -65,7 +71,7 @@
 // # Resource ownership
 //
 // Every UDP socket the Mapper opens comes from Config.Network with purpose
-// "portmap" and network "udp4", has the Windows ICMP reports switched off,
+// "portmap" and network "udp4" or "udp6", has the Windows ICMP reports switched off,
 // belongs to a single request (one create, renewal or delete, or
 // one SSDP search) and is closed when the request ends. The end of the
 // request's context closes it at once; that is how a blocked read is
@@ -76,7 +82,7 @@
 //
 // # Bounds
 //
-// Map and MapTCP return within Config.DiscoverTimeout plus twice
+// Map and Open return within Config.DiscoverTimeout plus twice
 // Config.AttemptTimeout, or earlier when the context ends. A concurrent
 // Close can add up to 2 s for cleanup. Release and Close return within 2 s.
 // An unconfirmed delete returns an error. A finite lease then expires on

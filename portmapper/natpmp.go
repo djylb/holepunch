@@ -105,12 +105,20 @@ type natpmpProbe struct {
 }
 
 func natpmpDiscover(ctx context.Context, open opener, server netip.AddrPort, client netip.Addr) (*natpmpProbe, error) {
-	c, err := open(ctx, client)
+	ext, err := natpmpExternal(ctx, open, server, client)
 	if err != nil {
 		return nil, fmt.Errorf("nat-pmp: %w", err)
 	}
+	return &natpmpProbe{open: open, server: server, client: client, external: ext}, nil
+}
+
+// natpmpExternal asks the gateway for its external address.
+func natpmpExternal(ctx context.Context, open opener, server netip.AddrPort, client netip.Addr) (ext netip.Addr, err error) {
+	c, err := open(ctx, client)
+	if err != nil {
+		return ext, err
+	}
 	defer c.Close()
-	var ext netip.Addr
 	_, err = c.exchange(ctx, server, buildNATPMPExternal(), func(b []byte) (bool, error) {
 		a, ok, err := parseNATPMPExternal(b)
 		if ok {
@@ -118,13 +126,10 @@ func natpmpDiscover(ctx context.Context, open opener, server netip.AddrPort, cli
 		}
 		return ok, err
 	})
-	if err != nil {
-		return nil, fmt.Errorf("nat-pmp: %w", err)
+	if err == nil && ext.IsUnspecified() {
+		err = errors.New("gateway has no external address")
 	}
-	if ext.IsUnspecified() {
-		return nil, errors.New("nat-pmp: gateway has no external address")
-	}
-	return &natpmpProbe{open: open, server: server, client: client, external: ext}, nil
+	return ext, err
 }
 
 // natpmpMapping is one live NAT-PMP mapping, owned by its lease.
@@ -139,12 +144,12 @@ type natpmpMapping struct {
 
 // create is the probe's creator: it requests a mapping of the probe's client
 // address and port.
-func (p *natpmpProbe) create(ctx context.Context, port mappedPort, lease time.Duration) (live liveMapping, info protocol.PortMappingInfo, orphan remover, err error) {
+func (p *natpmpProbe) create(ctx context.Context, to target, lease time.Duration) (live liveMapping, info protocol.PortMappingInfo, orphan remover, err error) {
 	if err := faultinject.Point(pointMap); err != nil {
 		return nil, info, nil, err
 	}
-	nm := &natpmpMapping{open: p.open, server: p.server, client: p.client, port: port, lifetime: uint32(lease / time.Second)}
-	extPort, lifetime, out, err := nm.request(ctx, port.number, nm.lifetime)
+	nm := &natpmpMapping{open: p.open, server: p.server, client: p.client, port: to.port, lifetime: uint32(lease / time.Second)}
+	extPort, lifetime, out, err := nm.request(ctx, to.external, nm.lifetime)
 	if err != nil {
 		if out == unanswered {
 			orphan = nm
@@ -152,13 +157,13 @@ func (p *natpmpProbe) create(ctx context.Context, port mappedPort, lease time.Du
 		return nil, info, orphan, fmt.Errorf("nat-pmp: %w", err)
 	}
 	nm.external = netip.AddrPortFrom(p.external, extPort)
-	if err := validMapping(nm.external, lifetime); err != nil {
+	if err := validMapping(nm.client, nm.external, lifetime); err != nil {
 		return nil, info, nm, fmt.Errorf("nat-pmp: %w", err)
 	}
 	info = protocol.PortMappingInfo{
 		Method:   protocol.PortMapNATPMP,
 		External: nm.external,
-		Internal: netip.AddrPortFrom(p.client, port.number),
+		Internal: to.internal(),
 		Lease:    time.Duration(lifetime) * time.Second,
 	}
 	return nm, info, nil, nil
@@ -180,16 +185,22 @@ func (nm *natpmpMapping) request(ctx context.Context, suggested uint16, lifetime
 	return extPort, granted, out, err
 }
 
-func (nm *natpmpMapping) renew(ctx context.Context) (time.Duration, error) {
+func (nm *natpmpMapping) renew(ctx context.Context) (netip.AddrPort, time.Duration, error) {
 	extPort, lifetime, _, err := nm.request(ctx, nm.external.Port(), nm.lifetime)
+	var ext netip.Addr
 	if err == nil {
-		err = validMapping(netip.AddrPortFrom(nm.external.Addr(), extPort), lifetime)
+		// The map answer has the port only, and the address may have changed.
+		ext, err = natpmpExternal(ctx, nm.open, nm.server, nm.client)
+	}
+	external := netip.AddrPortFrom(ext, extPort)
+	if err == nil {
+		err = validMapping(nm.client, external, lifetime)
 	}
 	if err != nil {
-		return 0, fmt.Errorf("nat-pmp renew: %w", err)
+		return netip.AddrPort{}, 0, fmt.Errorf("nat-pmp renew: %w", err)
 	}
-	nm.external = netip.AddrPortFrom(nm.external.Addr(), extPort)
-	return time.Duration(lifetime) * time.Second, nil
+	nm.external = external
+	return external, time.Duration(lifetime) * time.Second, nil
 }
 
 // remove deletes the mapping: a map request with lifetime 0 and suggested

@@ -38,7 +38,7 @@ func (m *Mapper) openRequest(ctx context.Context, local netip.Addr) (*reqConn, e
 	var pc net.PacketConn
 	var err error
 	perr := life.Safe("Network.ListenPacket", func() {
-		pc, err = m.cfg.Network.ListenPacket(ctx, "udp4", netip.AddrPortFrom(local, 0), purposePortmap)
+		pc, err = m.cfg.Network.ListenPacket(ctx, udpNetwork(local.Is6()), netip.AddrPortFrom(local, 0), purposePortmap)
 	})
 	if perr != nil {
 		return nil, perr
@@ -70,19 +70,27 @@ func (c *reqConn) Close() {
 	c.closeOnce()
 }
 
-// outbound returns the local IPv4 address that routes out of the host.
-func (m *Mapper) outbound(ctx context.Context) (netip.Addr, error) {
+func udpNetwork(ipv6 bool) string {
+	if ipv6 {
+		return "udp6"
+	}
+	return "udp4"
+}
+
+// outbound returns the local address of the family that routes out of the
+// host.
+func (m *Mapper) outbound(ctx context.Context, ipv6 bool) (netip.Addr, error) {
 	var a netip.Addr
 	var err error
-	if perr := life.Safe("Network.OutboundAddr", func() { a, err = m.cfg.Network.OutboundAddr(ctx, "udp4") }); perr != nil {
+	if perr := life.Safe("Network.OutboundAddr", func() { a, err = m.cfg.Network.OutboundAddr(ctx, udpNetwork(ipv6)) }); perr != nil {
 		return netip.Addr{}, perr
 	}
 	if err != nil {
 		// No route out means no default gateway either.
 		return netip.Addr{}, fmt.Errorf("%w: outbound address: %w", ErrNoGateway, err)
 	}
-	if a = a.Unmap(); !a.Is4() || a.IsUnspecified() {
-		return netip.Addr{}, fmt.Errorf("%w: no IPv4 outbound address (%s)", ErrUnsupported, a)
+	if a = a.Unmap(); !a.IsValid() || a.Is6() != ipv6 || a.IsUnspecified() {
+		return netip.Addr{}, fmt.Errorf("%w: no %s outbound address (%s)", ErrUnsupported, udpNetwork(ipv6), a)
 	}
 	return a, nil
 }

@@ -37,6 +37,7 @@ type fakeGW struct {
 	port      uint16
 	lastRenew mappedPort // guarded by mu
 	ext       netip.Addr
+	internal  netip.Addr // of the last PCP request; guarded by mu
 	done      chan struct{}
 
 	mu            sync.Mutex
@@ -62,7 +63,12 @@ type fakeGW struct {
 
 func newFakeGW(t testing.TB) *fakeGW {
 	t.Helper()
-	c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	return newFakeGWAt(t, loopback)
+}
+
+func newFakeGWAt(t testing.TB, addr netip.Addr) *fakeGW {
+	t.Helper()
+	c, err := net.ListenUDP("udp", net.UDPAddrFromAddrPort(netip.AddrPortFrom(addr, 0)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -201,12 +207,21 @@ func (f *fakeGW) handlePCP(b []byte) []byte {
 	internal := mappedPort{transport(op[12]), binary.BigEndian.Uint16(op[16:18])}
 	suggested := binary.BigEndian.Uint16(op[18:20])
 
+	f.internal = netip.AddrFrom16([16]byte(b[8:24])).Unmap()
+	if opt := b[pcpMapMsgLen:]; len(opt) == 4+pcpThirdPartyLen && opt[0] == pcpOptThirdParty && opt[3] == pcpThirdPartyLen {
+		f.internal = netip.AddrFrom16([16]byte(opt[4:])).Unmap()
+	}
+
 	resp := make([]byte, pcpMapMsgLen)
 	resp[0] = pcpVersion
 	resp[1] = pcpOpMap | pcpOpReply
 	binary.BigEndian.PutUint32(resp[8:12], 1234)
 	copy(resp[pcpHeaderLen:], op[:20])
-	ext16 := f.ext.As16()
+	ext := f.ext
+	if f.internal.Is6() {
+		ext = f.internal // a firewall translates nothing
+	}
+	ext16 := ext.As16()
 	copy(resp[pcpHeaderLen+20:], ext16[:])
 
 	e, exists := f.pcpActive[internal]

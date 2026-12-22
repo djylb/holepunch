@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
@@ -34,6 +35,8 @@ type fakeIGD struct {
 	external      string
 	services      []string // svcIGD2, svcIGD1, svcPPP1, in description order
 	lastRenew     mappedPort
+	pinholes      map[string]string // InternalClient/Port/Protocol by UniqueID
+	firewall      string            // FirewallEnabled
 	adds          int
 	renews        int
 	deletes       int
@@ -54,12 +57,25 @@ const (
 
 func newFakeIGD(t testing.TB, services ...string) *fakeIGD {
 	t.Helper()
-	f := &fakeIGD{services: services, external: "198.51.100.9", active: map[mappedPort]upnpEntry{}, done: make(chan struct{}), hangCh: make(chan struct{})}
-	f.srv = httptest.NewServer(http.HandlerFunc(f.serveHTTP))
-	c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	return newFakeIGDAt(t, loopback, services...)
+}
+
+func newFakeIGDAt(t testing.TB, addr netip.Addr, services ...string) *fakeIGD {
+	t.Helper()
+	f := &fakeIGD{services: services, external: "198.51.100.9", active: map[mappedPort]upnpEntry{}, pinholes: map[string]string{}, firewall: "1", done: make(chan struct{}), hangCh: make(chan struct{})}
+	ln, err := net.ListenTCP("tcp", net.TCPAddrFromAddrPort(netip.AddrPortFrom(addr, 0)))
 	if err != nil {
 		t.Fatal(err)
 	}
+	c, err := net.ListenUDP("udp", net.UDPAddrFromAddrPort(netip.AddrPortFrom(addr, 0)))
+	if err != nil {
+		_ = ln.Close()
+		t.Fatal(err)
+	}
+	f.srv = httptest.NewUnstartedServer(http.HandlerFunc(f.serveHTTP))
+	_ = f.srv.Listener.Close()
+	f.srv.Listener = ln
+	f.srv.Start()
 	f.ssdp = c
 	f.ssdpPort = uint16(c.LocalAddr().(*net.UDPAddr).Port)
 	go f.serveSSDP()
@@ -235,6 +251,10 @@ func (f *fakeIGD) serveSOAP(w http.ResponseWriter, r *http.Request) {
 		soapFault(w, 401, "Invalid Action")
 		return
 	}
+	if service == urnFirewall6 {
+		f.serveFirewall(w, action, args)
+		return
+	}
 	extPort64, _ := strconv.ParseUint(args["NewExternalPort"], 10, 16)
 	extPort := mappedPort{number: uint16(extPort64)}
 	if action != "GetExternalIPAddress" {
@@ -298,4 +318,41 @@ func (f *fakeIGD) serveSOAP(w http.ResponseWriter, r *http.Request) {
 	default:
 		soapFault(w, 401, "Invalid Action")
 	}
+}
+
+// serveFirewall answers WANIPv6FirewallControl actions; f.mu is held.
+func (f *fakeIGD) serveFirewall(w http.ResponseWriter, action string, args map[string]string) {
+	id := args["UniqueID"]
+	switch action {
+	case "GetFirewallStatus":
+		soapResponse(w, urnFirewall6, action, "<FirewallEnabled>"+f.firewall+"</FirewallEnabled><InboundPinholeAllowed>1</InboundPinholeAllowed>")
+		return
+	case "AddPinhole":
+		to := args["InternalClient"] + "/" + args["InternalPort"] + "/" + args["Protocol"]
+		for known, at := range f.pinholes {
+			if at == to {
+				id = known
+			}
+		}
+		if id == "" {
+			f.adds++
+			id = strconv.Itoa(f.adds)
+			f.pinholes[id] = to
+		} else {
+			f.renews++
+		}
+		soapResponse(w, urnFirewall6, action, "<UniqueID>"+id+"</UniqueID>")
+		return
+	}
+	if _, ok := f.pinholes[id]; !ok {
+		soapFault(w, 704, "NoSuchEntry")
+		return
+	}
+	if action != "DeletePinhole" {
+		soapFault(w, 401, "Invalid Action")
+		return
+	}
+	f.deletes++
+	delete(f.pinholes, id)
+	soapResponse(w, urnFirewall6, action, "")
 }

@@ -120,7 +120,7 @@ func TestWANServices(t *testing.T) {
 		}}},
 	}
 	loc, _ := url.Parse("http://192.168.1.1:5000/rootDesc.xml")
-	svcs, err := wanServices(desc, loc, newHTTPClient(nil))
+	svcs, err := wanServices(desc, loc, newHTTPClient(nil), urnWANIP2, urnWANIP1, urnWANPPP1)
 	if err != nil {
 		t.Fatal(err)
 	}

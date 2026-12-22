@@ -79,8 +79,8 @@ func (m *Mapper) runLookup(ctx context.Context, local netip.Addr, call *gatewayC
 		err = perr
 	}
 	addr = addr.Unmap()
-	if err == nil && !addr.Is4() {
-		err = fmt.Errorf("%w: %s", errNotIPv4Gateway, addr)
+	if err == nil && (!addr.IsValid() || addr.BitLen() != local.BitLen()) {
+		err = fmt.Errorf("%w: %s", errGatewayFamily, addr)
 	}
 	if err != nil {
 		addr, err = netip.Addr{}, fmt.Errorf("%w: %w", ErrNoGateway, err)

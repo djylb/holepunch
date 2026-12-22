@@ -9,12 +9,12 @@ import (
 
 var (
 	// ErrNoGateway reports that no gateway was found: the default gateway
-	// lookup failed or timed out, or the host has no IPv4 route out, and no
+	// lookup failed or timed out, or the host has no route out, and no
 	// UPnP gateway answered either.
 	ErrNoGateway = errors.New("portmapper: no gateway found")
 	// ErrUnsupported reports that no method the policy allows produced a
-	// mapping: nothing answered, the gateway refused, or the socket is not
-	// IPv4. The error also wraps each method's failure.
+	// mapping: nothing answered or the gateway refused, or no method can
+	// open such an address. The error also wraps each method's failure.
 	ErrUnsupported = errors.New("portmapper: port mapping unavailable")
 )
 
@@ -31,8 +31,8 @@ var (
 	// gateway may have acted on it.
 	errNoResponse = errors.New("no response from gateway")
 
-	errNotIPv4Gateway    = errors.New("default gateway is not IPv4")
-	errNoDefaultRoute    = errors.New("no IPv4 default route")
+	errGatewayFamily     = errors.New("default gateway is not of the source's address family")
+	errNoDefaultRoute    = errors.New("no default route")
 	errGatewayInterface  = errors.New("no default gateway for the source's interface")
 	errPCPUnsupported    = errors.New("pcp: gateway does not support PCP version 2")
 	errNATPMPUnsupported = errors.New("nat-pmp: gateway does not support NAT-PMP")

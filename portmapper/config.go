@@ -41,7 +41,8 @@ type Config struct {
 	// The default is 16. A new source at capacity gets ErrNoGateway.
 	MaxGatewayLookups int
 
-	// Gateway returns the IPv4 default gateway for the local source address.
+	// Gateway returns the default gateway for the local source address, of the
+	// same address family.
 	// A nil function selects the operating system's routing table. Concurrent
 	// lookups for a source share a single call. The Mapper caches its result
 	// for one minute on success or five seconds on failure. A Map stops

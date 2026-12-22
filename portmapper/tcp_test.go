@@ -14,6 +14,16 @@ import (
 	"github.com/djylb/timeshim"
 )
 
+// openTCP opens local for TCP and returns the lease in the form Map does.
+func openTCP(ctx context.Context, m *testMapper, local netip.AddrPort, p protocol.PortMappingPolicy) (protocol.PortMappingInfo, func() error, error) {
+	l, err := m.Open(ctx, Request{Network: "tcp", Internal: local, Policy: p})
+	if err != nil {
+		return protocol.PortMappingInfo{}, nil, err
+	}
+	info, _ := l.Info()
+	return info, l.Close, nil
+}
+
 // portState reports the two independent gateway entries for a port number
 // and the last port renewed. The fakes preserve the suggested port here.
 func (env testEnv) portState(number uint16) (hasTCP, hasUDP bool, renewed mappedPort) {
@@ -35,7 +45,7 @@ func (env testEnv) portState(number uint16) (hasTCP, hasUDP bool, renewed mapped
 	return pt || nt, pu || nu, f.lastRenew
 }
 
-func TestMapTCPSamePortAsUDP(t *testing.T) {
+func TestOpenTCPSamePortAsUDP(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		method  protocol.PortMapMethod
@@ -66,16 +76,16 @@ func TestMapTCPSamePortAsUDP(t *testing.T) {
 			wg.Go(func() {
 				udpInfo, releaseUDP, udpErr = m.Map(ctx, pc, policy(0, tc.method))
 			})
-			info, release, err := m.MapTCP(ctx, local, policy(120, tc.method))
+			info, release, err := openTCP(ctx, m, local, policy(120, tc.method))
 			wg.Wait()
 			cancel() // ending the setup context must leave both leases alive
 			if err != nil || udpErr != nil {
-				t.Fatalf("MapTCP = %v, Map = %v", err, udpErr)
+				t.Fatalf("Open = %v, Map = %v", err, udpErr)
 			}
 			want := udpInfo
 			want.Lease = 2 * time.Minute
 			if info != want || info.Internal != local || info.Method != tc.method || info.Report().LeaseSeconds != 120 {
-				t.Fatalf("MapTCP = %+v, UDP = %+v", info, udpInfo)
+				t.Fatalf("Open = %+v, UDP = %+v", info, udpInfo)
 			}
 			if hasTCP, hasUDP, _ := env.portState(local.Port()); !hasTCP || !hasUDP {
 				t.Fatalf("after create: TCP=%v UDP=%v", hasTCP, hasUDP)
@@ -112,14 +122,14 @@ func TestMapTCPSamePortAsUDP(t *testing.T) {
 			if hasTCP, hasUDP, _ := env.portState(local.Port()); hasTCP || hasUDP || fc.Pending() != 0 {
 				t.Fatalf("after Close: TCP=%v UDP=%v timers=%d", hasTCP, hasUDP, fc.Pending())
 			}
-			if _, _, err := m.MapTCP(t.Context(), local, policy(0)); !errors.Is(err, net.ErrClosed) {
-				t.Fatalf("MapTCP after Close = %v", err)
+			if _, _, err := openTCP(t.Context(), m, local, policy(0)); !errors.Is(err, net.ErrClosed) {
+				t.Fatalf("Open after Close = %v", err)
 			}
 		})
 	}
 }
 
-func TestMapTCPCancelAfterCreate(t *testing.T) {
+func TestOpenTCPCancelAfterCreate(t *testing.T) {
 	for _, method := range []protocol.PortMapMethod{protocol.PortMapPCP, protocol.PortMapNATPMP} {
 		t.Run(string(method), func(t *testing.T) {
 			gw := newFakeGW(t)
@@ -136,14 +146,14 @@ func TestMapTCPCancelAfterCreate(t *testing.T) {
 			var wg sync.WaitGroup
 			var got protocol.PortMappingInfo
 			var undo func() error
-			wg.Go(func() { got, undo, err = m.MapTCP(ctx, info.Internal, p) })
+			wg.Go(func() { got, undo, err = openTCP(ctx, m, info.Internal, p) })
 			defer wg.Wait()
 			defer cancel()
 			testkit.WaitFor(t, "TCP create with lost reply", func() bool { return gw.active() == 2 })
 			cancel()
 			wg.Wait()
 			if !errors.Is(err, context.Canceled) || got != (protocol.PortMappingInfo{}) || undo != nil {
-				t.Fatalf("MapTCP = %+v, %v, want cancellation without a lease", got, err)
+				t.Fatalf("Open = %+v, %v, want cancellation without a lease", got, err)
 			}
 			testkit.WaitFor(t, "TCP compensating delete", func() bool { return gw.active() == 1 })
 			if hasTCP, hasUDP, _ := env.portState(info.Internal.Port()); hasTCP || !hasUDP {
@@ -156,7 +166,7 @@ func TestMapTCPCancelAfterCreate(t *testing.T) {
 	}
 }
 
-func TestMapTCPWildcardAndFallback(t *testing.T) {
+func TestOpenTCPWildcardAndFallback(t *testing.T) {
 	gw := newFakeGW(t)
 	gw.set(func(f *fakeGW) { f.grant = 0 }) // unusable PCP and NAT-PMP grants
 	igd := newFakeIGD(t, svcIGD2, svcPPP1)
@@ -166,13 +176,13 @@ func TestMapTCPWildcardAndFallback(t *testing.T) {
 		f.active[mappedPort{tcp, 1234}] = upnpEntry{internal: "occupied"}
 	})
 	m := newTestMapper(t, Config{AttemptTimeout: testkit.WaitBound(t)}, testEnv{gw: gw, igd: igd})
-	info, release, err := m.MapTCP(t.Context(), netip.AddrPortFrom(netip.IPv4Unspecified(), 1234), policy(0))
+	info, release, err := openTCP(t.Context(), m, netip.AddrPortFrom(netip.IPv4Unspecified(), 1234), policy(0))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if info.Method != protocol.PortMapUPnP || info.Internal != netip.AddrPortFrom(loopback, 1234) ||
 		info.External.Port() == 1234 || info.Lease != 0 || info.Report().LeaseSeconds != 0 {
-		t.Fatalf("MapTCP = %+v", info)
+		t.Fatalf("Open = %+v", info)
 	}
 	if err := m.Close(); err != nil {
 		t.Fatal(err)
@@ -188,14 +198,14 @@ func TestMapTCPWildcardAndFallback(t *testing.T) {
 	}
 }
 
-func TestMapTCPInvalidInput(t *testing.T) {
+func TestOpenTCPInvalidInput(t *testing.T) {
 	gw := newFakeGW(t)
 	m := newTestMapper(t, Config{}, testEnv{gw: gw})
 	for _, local := range []netip.AddrPort{
-		{}, netip.AddrPortFrom(netip.Addr{}, 1), netip.AddrPortFrom(loopback, 0), netip.AddrPortFrom(netip.IPv6Loopback(), 1),
+		{}, netip.AddrPortFrom(netip.Addr{}, 1), netip.AddrPortFrom(loopback, 0),
 	} {
-		if _, _, err := m.MapTCP(t.Context(), local, policy(0)); err == nil || local.Addr().Is6() && !errors.Is(err, ErrUnsupported) {
-			t.Errorf("MapTCP(%v) = %v", local, err)
+		if _, _, err := openTCP(t.Context(), m, local, policy(0)); err == nil {
+			t.Errorf("Open(%v) = %v", local, err)
 		}
 	}
 	if n := gw.counts().received; n != 0 {

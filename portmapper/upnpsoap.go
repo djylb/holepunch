@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strconv"
@@ -78,13 +80,13 @@ func newXMLDecoder(r io.Reader) *xml.Decoder {
 	return dec
 }
 
-// wanServices returns the WAN connection services of desc, described at
-// loc, in preference order (IGD2 IP, IGD1 IP, PPP), each once. A control URL
+// wanServices returns the services of desc, described at loc, that have one
+// of the types urns, in the order of urns, each once. A control URL
 // resolves against URLBase, else loc. A service whose control URL is not
 // plain http on the description's host is left out: a device must not
 // direct the SOAP requests elsewhere, and a gateway has no certificate the
 // client could verify.
-func wanServices(desc *upnpDescription, loc *url.URL, hc *http.Client) ([]*soapService, error) {
+func wanServices(desc *upnpDescription, loc *url.URL, hc *http.Client, urns ...string) ([]*soapService, error) {
 	base := loc
 	if s := strings.TrimSpace(desc.URLBase); s != "" {
 		var err error
@@ -102,7 +104,7 @@ func wanServices(desc *upnpDescription, loc *url.URL, hc *http.Client) ([]*soapS
 		found = append(found, d.Services...)
 	}
 	var out []*soapService
-	for _, urn := range []string{urnWANIP2, urnWANIP1, urnWANPPP1} {
+	for _, urn := range urns {
 		for _, sd := range found {
 			if strings.TrimSpace(sd.ServiceType) != urn {
 				continue
@@ -112,7 +114,7 @@ func wanServices(desc *upnpDescription, loc *url.URL, hc *http.Client) ([]*soapS
 				continue
 			}
 			u := base.ResolveReference(ref)
-			if u.Scheme != "http" || u.Hostname() != loc.Hostname() || slices.ContainsFunc(out, func(x *soapService) bool {
+			if u.Scheme != "http" || !onHost(u, loc) || slices.ContainsFunc(out, func(x *soapService) bool {
 				return x.urn == urn && x.control.String() == u.String()
 			}) {
 				continue
@@ -123,7 +125,28 @@ func wanServices(desc *upnpDescription, loc *url.URL, hc *http.Client) ([]*soapS
 	return out, nil
 }
 
-// soapService is one WAN connection service of a gateway.
+// onHost reports whether u is on the host of loc. A link-local host does not
+// know the zone this side needs, so u gets it from loc.
+func onHost(u, loc *url.URL) bool {
+	if u.Hostname() == loc.Hostname() {
+		return true
+	}
+	ip, err := netip.ParseAddr(loc.Hostname())
+	if err != nil || ip.Zone() == "" {
+		return false
+	}
+	if other, err := netip.ParseAddr(u.Hostname()); err != nil || other != ip.WithZone("") {
+		return false
+	}
+	port := u.Port()
+	if port == "" {
+		port = "80"
+	}
+	u.Host = net.JoinHostPort(ip.String(), port)
+	return true
+}
+
+// soapService is one control service of a gateway.
 type soapService struct {
 	hc      *http.Client
 	control *url.URL

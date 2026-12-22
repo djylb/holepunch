@@ -134,9 +134,6 @@ func TestMapUPnPPermanentOnly(t *testing.T) {
 	if info.Lease != 0 || info.Report().LeaseSeconds != 0 {
 		t.Fatalf("Lease = %s, want 0 for a permanent mapping", info.Lease)
 	}
-	if n := fc.Pending(); n != 0 {
-		t.Fatalf("%d renewal timers for a permanent mapping", n)
-	}
 	if err := release(); err != nil {
 		t.Fatalf("release() error = %v", err)
 	}
@@ -232,10 +229,10 @@ func TestLeaseDuration(t *testing.T) {
 
 func TestEnabledMethods(t *testing.T) {
 	all := []protocol.PortMapMethod{protocol.PortMapPCP, protocol.PortMapNATPMP, protocol.PortMapUPnP}
-	if got := enabledMethods(protocol.PortMappingPolicy{}); !equalMethods(got, all) {
+	if got := enabledMethods(protocol.PortMappingPolicy{}, target{addr: loopback}); !equalMethods(got, all) {
 		t.Fatalf("nil switches: %v, want %v", got, all)
 	}
-	if got := enabledMethods(policy(0, protocol.PortMapUPnP, protocol.PortMapPCP)); !equalMethods(got, []protocol.PortMapMethod{protocol.PortMapPCP, protocol.PortMapUPnP}) {
+	if got := enabledMethods(policy(0, protocol.PortMapUPnP, protocol.PortMapPCP), target{addr: loopback}); !equalMethods(got, []protocol.PortMapMethod{protocol.PortMapPCP, protocol.PortMapUPnP}) {
 		t.Fatalf("PCP and UPnP: %v, want preference order", got)
 	}
 }

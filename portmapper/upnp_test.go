@@ -72,7 +72,7 @@ func TestUPnPServicesStayOnDeviceHost(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		services, err := wanServices(d, loc, hc)
+		services, err := wanServices(d, loc, hc, urnWANIP2, urnWANIP1, urnWANPPP1)
 		if err != nil {
 			t.Fatal(err)
 		}

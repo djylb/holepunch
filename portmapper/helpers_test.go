@@ -28,10 +28,11 @@ type loopNetwork struct {
 	mu          sync.Mutex
 	purposes    map[string]int
 	listenErr   error
-	listenPanic bool
-	outPanic    bool
 	outErr      error
 	outbound    netip.Addr
+	listenPanic bool
+	outPanic    bool
+	perFamily   bool // outbound is the loopback address of the family asked for
 }
 
 func (n *loopNetwork) ListenPacket(_ context.Context, network string, laddr netip.AddrPort, purpose string) (net.PacketConn, error) {
@@ -56,7 +57,7 @@ func (n *loopNetwork) InterfaceAddrs() ([]net.Interface, [][]netip.Prefix, error
 	return []net.Interface{lo}, [][]netip.Prefix{{netip.MustParsePrefix("127.0.0.1/8")}}, nil
 }
 
-func (n *loopNetwork) OutboundAddr(_ context.Context, _ string) (netip.Addr, error) {
+func (n *loopNetwork) OutboundAddr(_ context.Context, network string) (netip.Addr, error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if n.outPanic {
@@ -64,6 +65,9 @@ func (n *loopNetwork) OutboundAddr(_ context.Context, _ string) (netip.Addr, err
 	}
 	if n.outErr != nil {
 		return netip.Addr{}, n.outErr
+	}
+	if n.perFamily && network == "udp4" {
+		return loopback, nil
 	}
 	if n.outbound.IsValid() {
 		return n.outbound, nil

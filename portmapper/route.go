@@ -6,16 +6,18 @@ import (
 	"github.com/djylb/netmon"
 )
 
-// SystemGateway returns the IPv4 default gateway of the host's routing
-// table for the interface of local; an invalid or unspecified local selects
-// the preferred IPv4 default route.
+// SystemGateway returns the default gateway of the host's routing table for
+// the interface and the address family of local; an invalid or unspecified
+// local selects the preferred IPv4 default route. A link-local IPv6 gateway
+// has the interface as its zone.
 func SystemGateway(local netip.Addr) (netip.Addr, error) {
 	routes, err := netmon.DefaultRoutes()
 	if err != nil {
 		return netip.Addr{}, err
 	}
-	index := 0
+	index, ipv6 := 0, false
 	if local = local.Unmap(); local.IsValid() && !local.IsUnspecified() {
+		ipv6 = local.Is6()
 		addrs, err := netmon.Addresses(nil)
 		if err != nil {
 			return netip.Addr{}, err
@@ -30,17 +32,17 @@ func SystemGateway(local netip.Addr) (netip.Addr, error) {
 			return netip.Addr{}, errGatewayInterface
 		}
 	}
-	return pickGateway(routes, index)
+	return pickGateway(routes, index, ipv6)
 }
 
-// pickGateway returns the gateway of the first IPv4 default route through
+// pickGateway returns the gateway of the first default route of a family through
 // a gateway in routes (netmon.DefaultRoutes order: by preference), on
 // interface index unless index is 0.
-func pickGateway(routes []netmon.DefaultRoute, index int) (netip.Addr, error) {
+func pickGateway(routes []netmon.DefaultRoute, index int, ipv6 bool) (netip.Addr, error) {
 	other := false
 	for _, r := range routes {
 		gw := r.Gateway.Unmap()
-		if r.IPv6 || !gw.Is4() || gw.IsUnspecified() {
+		if r.IPv6 != ipv6 || !gw.IsValid() || gw.Is6() != ipv6 || gw.IsUnspecified() {
 			continue
 		}
 		if index != 0 && r.InterfaceIndex != index {

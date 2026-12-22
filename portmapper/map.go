@@ -20,6 +20,27 @@ const (
 	maxLease = 24 * time.Hour
 )
 
+// target is what a mapping opens: a transport port at an internal address,
+// that of this host or of another device behind the gateway.
+type target struct {
+	addr     netip.Addr // invalid until locate resolves a wildcard address
+	port     mappedPort
+	external uint16 // suggested external port
+	device   bool   // addr belongs to another device
+}
+
+// ipv6 reports whether the target asks for an opening in an IPv6 firewall.
+// A wildcard address stands for this host's IPv4 address.
+func (t target) ipv6() bool { return t.addr.Is6() && !t.addr.IsUnspecified() }
+
+func (t target) internal() netip.AddrPort { return netip.AddrPortFrom(t.addr, t.port.number) }
+
+// route is a way to a gateway: the address requests are sent from and the
+// gateway it leads to, invalid when none is known.
+type route struct {
+	local, gw netip.Addr
+}
+
 // A mappedPort keeps the IP protocol number with the internal port for
 // the entire lifetime of a mapping, including compensating deletes.
 type mappedPort struct {
@@ -57,10 +78,10 @@ type attemptResult struct {
 	err    error
 }
 
-// creator requests a mapping of the local port after a successful probe. Like
+// creator requests a mapping of the target after a successful probe. Like
 // pcpCreate, it returns as orphan a mapping the gateway may hold although the
 // request failed.
-type creator func(ctx context.Context, port mappedPort, lease time.Duration) (live liveMapping, info protocol.PortMappingInfo, orphan remover, err error)
+type creator func(ctx context.Context, to target, lease time.Duration) (live liveMapping, info protocol.PortMappingInfo, orphan remover, err error)
 
 // attempt is the parallel phase of one method. Its goroutine hands the result
 // to Map, or disposes of it when Map has stopped waiting.
@@ -78,24 +99,23 @@ func newAttempt(method protocol.PortMapMethod) *attempt {
 	return &attempt{method: method, ready: make(chan struct{})}
 }
 
-// acquire is shared by Map and MapTCP. It finds the gateway, runs the
+// acquire is shared by Map and Open. It finds the gateway, runs the
 // parallel phase of every enabled method and lets the most preferred method
 // that succeeded provide the mapping.
-func (m *Mapper) acquire(ctx context.Context, policy protocol.PortMappingPolicy, proto transport, ap netip.AddrPort) (*lease, error) {
-	if !ap.IsValid() {
-		return nil, errors.New("portmapper: invalid local address")
+func (m *Mapper) acquire(ctx context.Context, policy protocol.PortMappingPolicy, to target) (*Lease, error) {
+	if !to.addr.IsValid() {
+		return nil, errors.New("portmapper: invalid internal address")
 	}
-	if ap.Port() == 0 {
-		return nil, fmt.Errorf("portmapper: conn local address %s has no port", ap)
+	if to.port.number == 0 {
+		return nil, fmt.Errorf("portmapper: internal address %s has no port", to.internal())
 	}
-	bind := ap.Addr().Unmap()
-	if !bind.Is4() && !bind.IsUnspecified() {
-		return nil, fmt.Errorf("%w: conn is bound to IPv6 address %s", ErrUnsupported, bind)
+	to.addr = to.addr.Unmap().WithZone("")
+	if to.device && to.addr.IsUnspecified() {
+		return nil, errors.New("portmapper: another device needs a concrete address")
 	}
-	port := mappedPort{proto: proto, number: ap.Port()}
-	methods := enabledMethods(policy)
+	methods := enabledMethods(policy, to)
 	if len(methods) == 0 {
-		return nil, fmt.Errorf("%w: every method is disabled by the policy", ErrUnsupported)
+		return nil, fmt.Errorf("%w: every usable method is disabled by the policy", ErrUnsupported)
 	}
 	leaseFor := leaseDuration(policy)
 
@@ -104,7 +124,7 @@ func (m *Mapper) acquire(ctx context.Context, policy protocol.PortMappingPolicy,
 	stop := context.AfterFunc(m.g.Context(), cancel)
 	defer stop()
 
-	local, gw, gwErr, err := m.locate(ctx, bind)
+	way, gwErr, err := m.locate(ctx, &to)
 	if err != nil {
 		return nil, err
 	}
@@ -130,7 +150,7 @@ func (m *Mapper) acquire(ctx context.Context, policy protocol.PortMappingPolicy,
 			m.deliver(a, attemptResult{err: fmt.Errorf("%s: %w", method, gwErr)})
 			continue
 		}
-		if !m.g.Go("portmap.attempt", func(context.Context) { m.runAttempt(pctx, a, gw, local, port, leaseFor) }) {
+		if !m.g.Go("portmap.attempt", func(context.Context) { m.runAttempt(pctx, a, way, to, leaseFor) }) {
 			m.deliver(a, attemptResult{err: errMapperClosed})
 			return nil, errMapperClosed
 		}
@@ -144,7 +164,7 @@ func (m *Mapper) acquire(ctx context.Context, policy protocol.PortMappingPolicy,
 		case <-ctx.Done():
 			return nil, m.ctxErr(ctx)
 		}
-		live, info, err := m.create(pctx, a.method, a.res, port, leaseFor)
+		live, info, err := m.create(pctx, a.method, a.res, to, leaseFor)
 		if err != nil {
 			errs = append(errs, err)
 			continue
@@ -156,7 +176,7 @@ func (m *Mapper) acquire(ctx context.Context, policy protocol.PortMappingPolicy,
 		return nil, m.ctxErr(ctx)
 	}
 	if gwErr == nil {
-		m.invalidateGateway(local, gw) // nothing answered: look the gateway up again next time
+		m.invalidateGateway(way.local, way.gw) // nothing answered: look the gateway up again next time
 	}
 	upnpOff := !policy.Enabled(protocol.PortMapUPnP)
 	if gwErr != nil && (upnpOff || errors.Is(errs, errNoIGD)) {
@@ -166,53 +186,58 @@ func (m *Mapper) acquire(ctx context.Context, policy protocol.PortMappingPolicy,
 }
 
 // locate finds, within DiscoverTimeout, the local address the gateway sees
-// and the gateway. err ends the Map; gwErr only rules out PCP and NAT-PMP,
-// since UPnP can still find a gateway by multicast.
-func (m *Mapper) locate(ctx context.Context, bind netip.Addr) (local, gw netip.Addr, gwErr, err error) {
+// and the gateway, and resolves a wildcard target to that local address. err
+// ends the Map; gwErr only rules out PCP and NAT-PMP, since UPnP can still
+// find a gateway by multicast.
+func (m *Mapper) locate(ctx context.Context, to *target) (way route, gwErr, err error) {
 	dctx, cancel := context.WithTimeoutCause(ctx, m.cfg.DiscoverTimeout, errDiscoverTimeout)
 	defer cancel()
-	// The address the gateway sees: the socket's own, or the one that routes
-	// out when it is bound to a wildcard address. Request sockets are bound to
-	// it so that PCP's client address matches the packets' source.
-	local = bind
-	if local.IsUnspecified() {
-		if local, err = m.outbound(dctx); err != nil {
+	// The address the gateway sees: the target's own, or the one that routes
+	// out when the target is a wildcard address or another device. Request
+	// sockets are bound to it so that PCP's client address matches the
+	// packets' source.
+	way.local = to.addr
+	if to.device || to.addr.IsUnspecified() {
+		if way.local, err = m.outbound(dctx, to.ipv6()); err != nil {
 			if ctx.Err() != nil {
 				err = m.ctxErr(ctx)
 			}
-			return netip.Addr{}, netip.Addr{}, nil, err
+			return route{}, nil, err
+		}
+		if !to.device {
+			to.addr = way.local
 		}
 	}
-	gw, gwErr = m.lookupGateway(dctx, local)
+	way.gw, gwErr = m.lookupGateway(dctx, way.local)
 	switch {
 	case ctx.Err() != nil:
 		err = m.ctxErr(ctx)
 	case errors.Is(gwErr, errMapperClosed):
 		err = errMapperClosed
 	}
-	return local, gw, gwErr, err
+	return way, gwErr, err
 }
 
 // runAttempt is the parallel phase of one method. It runs in a goroutine of
 // the group and always delivers exactly one result, also when the attempt
 // panics.
-func (m *Mapper) runAttempt(ctx context.Context, a *attempt, gw, local netip.Addr, port mappedPort, lease time.Duration) {
+func (m *Mapper) runAttempt(ctx context.Context, a *attempt, way route, to target, lease time.Duration) {
 	var r attemptResult
 	perr := life.Safe("portmap.attempt", func() {
 		actx, cancel := context.WithTimeout(ctx, m.cfg.AttemptTimeout)
 		defer cancel()
-		server := netip.AddrPortFrom(gw, m.pcpPort)
+		server := netip.AddrPortFrom(way.gw, m.pcpPort)
 		switch a.method {
 		case protocol.PortMapPCP:
-			r.live, r.info, r.orphan, r.err = pcpCreate(actx, m.openRequest, server, local, port, lease)
+			r.live, r.info, r.orphan, r.err = pcpCreate(actx, m.openRequest, server, way.local, to, lease)
 		case protocol.PortMapNATPMP:
 			var p *natpmpProbe
-			if p, r.err = natpmpDiscover(actx, m.openRequest, server, local); r.err == nil {
+			if p, r.err = natpmpDiscover(actx, m.openRequest, server, way.local); r.err == nil {
 				r.create = p.create
 			}
 		case protocol.PortMapUPnP:
 			var p *upnpProbe
-			if p, r.err = upnpDiscover(actx, m.openRequest, m.upnpClient(local), local, gw, m.ssdpPort, m.ssdpMulticast); r.err == nil {
+			if p, r.err = m.upnpProbe(actx, way, to); r.err == nil {
 				r.create = p.create
 			}
 		}
@@ -272,7 +297,7 @@ func removeWithin(parent context.Context, r remover, timeout time.Duration) {
 // create turns the result of a method's parallel phase into a mapping: PCP's
 // was created in that phase, NAT-PMP and UPnP create theirs now. A panic
 // fails this method only, so the next one is still tried.
-func (m *Mapper) create(ctx context.Context, method protocol.PortMapMethod, r attemptResult, port mappedPort, lease time.Duration) (live liveMapping, info protocol.PortMappingInfo, err error) {
+func (m *Mapper) create(ctx context.Context, method protocol.PortMapMethod, r attemptResult, to target, lease time.Duration) (live liveMapping, info protocol.PortMappingInfo, err error) {
 	if r.orphan != nil {
 		m.discard(r.orphan, compensateTimeout)
 	}
@@ -283,7 +308,7 @@ func (m *Mapper) create(ctx context.Context, method protocol.PortMapMethod, r at
 	defer cancel()
 	perr := life.Safe("portmap.create", func() {
 		var orphan remover
-		if live, info, orphan, err = r.create(cctx, port, lease); orphan != nil {
+		if live, info, orphan, err = r.create(cctx, to, lease); orphan != nil {
 			m.discard(orphan, compensateTimeout)
 		}
 	})
@@ -293,10 +318,14 @@ func (m *Mapper) create(ctx context.Context, method protocol.PortMapMethod, r at
 	return live, info, err
 }
 
-// enabledMethods lists the methods policy allows, in preference order.
-func enabledMethods(p protocol.PortMappingPolicy) []protocol.PortMapMethod {
+// enabledMethods lists the methods policy allows that can open to, in
+// preference order. NAT-PMP knows neither IPv6 nor other devices.
+func enabledMethods(p protocol.PortMappingPolicy, to target) []protocol.PortMapMethod {
 	out := make([]protocol.PortMapMethod, 0, len(preference))
 	for _, method := range preference {
+		if method == protocol.PortMapNATPMP && (to.device || to.ipv6()) {
+			continue
+		}
 		if p.Enabled(method) {
 			out = append(out, method)
 		}

@@ -17,7 +17,19 @@ import (
 // first answer, is bounded by the attempt's context and uses a socket from
 // Config.Network.
 
-var ssdpMulticastAddr = netip.AddrPortFrom(netip.AddrFrom4([4]byte{239, 255, 255, 250}), ssdpPort)
+var (
+	ssdpGroup4 = netip.AddrFrom4([4]byte{239, 255, 255, 250})
+	ssdpGroup6 = netip.AddrFrom16([16]byte{0: 0xff, 1: 0x02, 15: 0x0c}) // ff02::c, link-local
+)
+
+// ssdpGroup is the multicast group to search from way's family. The IPv6
+// one needs the interface, which a link-local gateway names.
+func (w route) ssdpGroup() (netip.Addr, bool) {
+	if w.local.Is4() {
+		return ssdpGroup4, true
+	}
+	return ssdpGroup6.WithZone(w.gw.Zone()), w.gw.Zone() != ""
+}
 
 var ssdpSearchTargets = [...]string{
 	"urn:schemas-upnp-org:device:InternetGatewayDevice:1",
@@ -27,21 +39,24 @@ var ssdpSearchTargets = [...]string{
 // ssdpSearch sends M-SEARCH requests for an InternetGatewayDevice from local
 // to the gateway (unicast, when gw is known) and to the SSDP multicast group
 // (when multicast is set), and returns the description URL of the first
-// usable answer. When the gateway is known only its answers count. The URL
-// must name the address that answered, so a host on the LAN cannot point the
+// usable answer. When the gateway is known only its answers count, except
+// that a gateway known by its link-local address may answer from another one
+// of its addresses, which cannot be told from another host's. The URL must
+// name the address that answered, so a host on the LAN cannot point the
 // client elsewhere.
-func ssdpSearch(ctx context.Context, open opener, local, gw netip.Addr, gwPort uint16, multicast bool) (*url.URL, error) {
+func ssdpSearch(ctx context.Context, open opener, way route, gwPort uint16, multicast bool) (*url.URL, error) {
 	var targets []*net.UDPAddr
-	if gw.IsValid() {
-		targets = append(targets, net.UDPAddrFromAddrPort(netip.AddrPortFrom(gw, gwPort)))
+	if way.gw.IsValid() {
+		targets = append(targets, net.UDPAddrFromAddrPort(netip.AddrPortFrom(way.gw, gwPort)))
 	}
-	if multicast {
-		targets = append(targets, net.UDPAddrFromAddrPort(ssdpMulticastAddr))
+	group, ok := way.ssdpGroup()
+	if multicast && ok {
+		targets = append(targets, net.UDPAddrFromAddrPort(netip.AddrPortFrom(group, ssdpPort)))
 	}
 	if len(targets) == 0 {
 		return nil, errNoIGD
 	}
-	c, err := open(ctx, local)
+	c, err := open(ctx, way.local)
 	if err != nil {
 		return nil, fmt.Errorf("upnp: %w", err)
 	}
@@ -49,7 +64,7 @@ func ssdpSearch(ctx context.Context, open opener, local, gw netip.Addr, gwPort u
 
 	reqs := make([][]byte, 0, len(ssdpSearchTargets))
 	for _, st := range ssdpSearchTargets {
-		reqs = append(reqs, []byte("M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nST: "+st+
+		reqs = append(reqs, []byte("M-SEARCH * HTTP/1.1\r\nHOST: "+netip.AddrPortFrom(group.WithZone(""), ssdpPort).String()+"\r\nST: "+st+
 			"\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\n\r\n"))
 	}
 	buf := make([]byte, readBufSize)
@@ -76,7 +91,7 @@ func ssdpSearch(ctx context.Context, open opener, local, gw netip.Addr, gwPort u
 		}
 		var loc *url.URL
 		err := c.readRound(ctx, time.Now().Add(interval), buf, func(b []byte, from netip.AddrPort) (bool, error) {
-			if gw.IsValid() && from.Addr() != gw {
+			if way.gw.IsValid() && from.Addr() != way.gw && (!way.gw.Is6() || !way.gw.IsLinkLocalUnicast()) {
 				return false, nil
 			}
 			u, ok := parseSSDPResponse(b, from.Addr())
@@ -108,8 +123,15 @@ func parseSSDPResponse(b []byte, from netip.Addr) (*url.URL, bool) {
 		return nil, false
 	}
 	host, err := netip.ParseAddr(loc.Hostname())
-	if err != nil || host.Unmap() != from {
+	if err != nil || host.Unmap() != from.WithZone("") {
 		return nil, false
+	}
+	if from.Zone() != "" { // the device cannot know this host's name for the link
+		port := loc.Port()
+		if port == "" {
+			port = "80"
+		}
+		loc.Host = net.JoinHostPort(from.String(), port)
 	}
 	return loc, true
 }

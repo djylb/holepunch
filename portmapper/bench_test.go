@@ -33,7 +33,7 @@ func BenchmarkPCPCodec(b *testing.B) {
 	resp := pcpReply(pcpSuccess, testNonce, 1000, 54321, "198.51.100.25", 3600)
 	b.ReportAllocs()
 	for b.Loop() {
-		_ = buildPCPMap(client, testNonce, mappedPort{udp, 1000}, netip.AddrPort{}, 3600)
+		_ = buildPCPMap(client, client, testNonce, mappedPort{udp, 1000}, netip.AddrPort{}, 3600)
 		if _, ok, err := parsePCPMap(resp, testNonce, mappedPort{udp, 1000}); !ok || err != nil {
 			b.Fatal(ok, err)
 		}

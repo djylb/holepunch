@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"time"
 
 	"github.com/djylb/holepunch/internal/faultinject"
@@ -21,6 +22,9 @@ const (
 	pcpHeaderLen = 24
 	pcpMapLen    = 36
 	pcpMapMsgLen = pcpHeaderLen + pcpMapLen
+
+	pcpOptThirdParty = 1 // the option's data is the internal address
+	pcpThirdPartyLen = 16
 )
 
 type pcpResultCode uint8
@@ -54,10 +58,11 @@ type pcpMapResponse struct {
 
 // buildPCPMap encodes a MAP request for the given client and transport port.
 // suggested is the external address hint; an invalid suggested address means
-// "no preference" for an IPv4 external address, ::ffff:0.0.0.0 (RFC 6887,
-// section 11.1). One mapping uses the same nonce for its create, every
+// "no preference": ::ffff:0.0.0.0 for an IPv4 internal address and :: for an
+// IPv6 one (RFC 6887, section 11.1). An internal address other than the
+// client's goes into a THIRD_PARTY option (RFC 6887, section 13.1). One mapping uses the same nonce for its create, every
 // renewal and its delete (RFC 6887, section 11.2).
-func buildPCPMap(client netip.Addr, nonce [12]byte, port mappedPort, suggested netip.AddrPort, lifetime uint32) []byte {
+func buildPCPMap(client, internal netip.Addr, nonce [12]byte, port mappedPort, suggested netip.AddrPort, lifetime uint32) []byte {
 	pkt := make([]byte, pcpMapMsgLen)
 	pkt[0] = pcpVersion
 	pkt[1] = pcpOpMap
@@ -71,11 +76,18 @@ func buildPCPMap(client netip.Addr, nonce [12]byte, port mappedPort, suggested n
 	binary.BigEndian.PutUint16(op[16:18], port.number)
 	binary.BigEndian.PutUint16(op[18:20], suggested.Port())
 	extIP := netip.IPv4Unspecified()
+	if internal.Is6() {
+		extIP = netip.IPv6Unspecified()
+	}
 	if suggested.Addr().IsValid() {
 		extIP = suggested.Addr()
 	}
 	ext16 := extIP.As16()
 	copy(op[20:36], ext16[:])
+	if internal != client {
+		in16 := internal.As16()
+		return slices.Concat(pkt, []byte{pcpOptThirdParty, 0, 0, pcpThirdPartyLen}, in16[:])
+	}
 	return pkt
 }
 
@@ -125,24 +137,22 @@ type pcpMapping struct {
 	server   netip.AddrPort // gateway:5351
 	client   netip.Addr     // PCP client address; requests are sent from it
 	nonce    [12]byte
-	port     mappedPort     // internal port
+	lifetime uint32 // requested lifetime, seconds
+	to       target
 	external netip.AddrPort // last assigned external address
-	lifetime uint32         // requested lifetime, seconds
 }
 
-// pcpCreate requests a new mapping of client:port. When the gateway may hold
+// pcpCreate requests a new mapping of to for client. When the gateway may hold
 // a mapping although the request failed — the request was sent but not
 // answered, or the answer is unusable — it is returned as orphan, for the
 // caller to delete.
-func pcpCreate(ctx context.Context, open opener, server netip.AddrPort, client netip.Addr, port mappedPort, lease time.Duration) (live liveMapping, info protocol.PortMappingInfo, orphan remover, err error) {
+func pcpCreate(ctx context.Context, open opener, server netip.AddrPort, client netip.Addr, to target, lease time.Duration) (live liveMapping, info protocol.PortMappingInfo, orphan remover, err error) {
 	if err := faultinject.Point(pointMap); err != nil {
 		return nil, info, nil, err
 	}
-	p := &pcpMapping{open: open, server: server, client: client, port: port, lifetime: uint32(lease / time.Second)}
+	p := &pcpMapping{open: open, server: server, client: client, to: to, lifetime: uint32(lease / time.Second)}
 	_, _ = rand.Read(p.nonce[:]) // never fails since Go 1.24
-	// Suggest the internal port as the external one: a gateway that keeps the
-	// port number gives peers a predictable target.
-	resp, out, err := p.request(ctx, netip.AddrPortFrom(netip.Addr{}, port.number), p.lifetime)
+	resp, out, err := p.request(ctx, netip.AddrPortFrom(netip.Addr{}, to.external), p.lifetime)
 	if err != nil {
 		if out == unanswered {
 			orphan = p
@@ -150,13 +160,13 @@ func pcpCreate(ctx context.Context, open opener, server netip.AddrPort, client n
 		return nil, info, orphan, fmt.Errorf("pcp: %w", err)
 	}
 	p.external = resp.external
-	if err := validMapping(resp.external, resp.lifetime); err != nil {
+	if err := validMapping(p.to.addr, resp.external, resp.lifetime); err != nil {
 		return nil, info, p, fmt.Errorf("pcp: %w", err)
 	}
 	info = protocol.PortMappingInfo{
 		Method:   protocol.PortMapPCP,
 		External: resp.external,
-		Internal: netip.AddrPortFrom(client, port.number),
+		Internal: to.internal(),
 		Lease:    time.Duration(resp.lifetime) * time.Second,
 	}
 	return p, info, nil, nil
@@ -169,8 +179,8 @@ func (p *pcpMapping) request(ctx context.Context, suggested netip.AddrPort, life
 	}
 	defer c.Close()
 	var resp pcpMapResponse
-	out, err := c.exchange(ctx, p.server, buildPCPMap(p.client, p.nonce, p.port, suggested, lifetime), func(b []byte) (bool, error) {
-		r, ok, err := parsePCPMap(b, p.nonce, p.port)
+	out, err := c.exchange(ctx, p.server, buildPCPMap(p.client, p.to.addr, p.nonce, p.to.port, suggested, lifetime), func(b []byte) (bool, error) {
+		r, ok, err := parsePCPMap(b, p.nonce, p.to.port)
 		if ok {
 			resp = r
 		}
@@ -179,16 +189,16 @@ func (p *pcpMapping) request(ctx context.Context, suggested netip.AddrPort, life
 	return resp, out, err
 }
 
-func (p *pcpMapping) renew(ctx context.Context) (time.Duration, error) {
+func (p *pcpMapping) renew(ctx context.Context) (netip.AddrPort, time.Duration, error) {
 	resp, _, err := p.request(ctx, p.external, p.lifetime)
 	if err == nil {
-		err = validMapping(resp.external, resp.lifetime)
+		err = validMapping(p.to.addr, resp.external, resp.lifetime)
 	}
 	if err != nil {
-		return 0, fmt.Errorf("pcp renew: %w", err)
+		return netip.AddrPort{}, 0, fmt.Errorf("pcp renew: %w", err)
 	}
 	p.external = resp.external
-	return time.Duration(resp.lifetime) * time.Second, nil
+	return p.external, time.Duration(resp.lifetime) * time.Second, nil
 }
 
 // remove deletes the mapping: a MAP request with lifetime 0 and the
@@ -200,9 +210,10 @@ func (p *pcpMapping) remove(ctx context.Context) error {
 	return nil
 }
 
-// validMapping rejects answers that cannot be a peer's target.
-func validMapping(external netip.AddrPort, lifetime uint32) error {
-	if !external.Addr().Is4() || external.Addr().IsUnspecified() || external.Port() == 0 {
+// validMapping rejects answers that cannot be a peer's target or are not of
+// the internal address's family.
+func validMapping(internal netip.Addr, external netip.AddrPort, lifetime uint32) error {
+	if external.Addr().BitLen() != internal.BitLen() || external.Addr().IsUnspecified() || external.Port() == 0 {
 		return fmt.Errorf("gateway assigned an unusable external address %s", external)
 	}
 	if lifetime == 0 {

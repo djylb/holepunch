@@ -23,16 +23,42 @@ const (
 	upnpErrPermanent       = 725 // OnlyPermanentLeasesSupported
 )
 
-// upnpProbe is a discovered IGD with at least one WAN service that reports a
-// usable external address. Probing has no effect on the gateway.
+// upnpProbe is a discovered IGD with at least one service that can open the
+// target. Probing has no effect on the gateway.
 type upnpProbe struct {
 	services []*soapService // preference order, starting with the probed one
-	external netip.Addr     // external address reported by services[0]
-	client   netip.Addr     // internal client address to map to
+	external netip.Addr     // external address reported by services[0]; IPv4 only
 }
 
-func upnpDiscover(ctx context.Context, open opener, hc *http.Client, local, gw netip.Addr, gwSSDPPort uint16, multicast bool) (*upnpProbe, error) {
-	loc, err := ssdpSearch(ctx, open, local, gw, gwSSDPPort, multicast)
+// upnpProbe discovers the gateway's IGD for to. An IPv6 opening is asked for
+// over IPv6 first, because gateways compare the client's address with the
+// one to open, and over IPv4 when no IGD answers there.
+func (m *Mapper) upnpProbe(ctx context.Context, way route, to target) (*upnpProbe, error) {
+	discover := func(ctx context.Context, way route) (*upnpProbe, error) {
+		return upnpDiscover(ctx, m.openRequest, m.upnpClient(way.local), way, m.ssdpPort, m.ssdpMulticast, to.ipv6())
+	}
+	if !to.ipv6() {
+		return discover(ctx, way)
+	}
+	half, cancel := context.WithTimeout(ctx, m.cfg.AttemptTimeout/2)
+	p, err := discover(half, way)
+	cancel()
+	if err == nil {
+		return p, nil
+	}
+	errs := append(make(multiError, 0, 2), err)
+	var way4 route
+	if way4.local, err = m.outbound(ctx, false); err == nil {
+		way4.gw, _ = m.lookupGateway(ctx, way4.local) // multicast may still find it
+		if p, err = discover(ctx, way4); err == nil {
+			return p, nil
+		}
+	}
+	return nil, append(errs, err)
+}
+
+func upnpDiscover(ctx context.Context, open opener, hc *http.Client, way route, gwSSDPPort uint16, multicast, ipv6 bool) (*upnpProbe, error) {
+	loc, err := ssdpSearch(ctx, open, way, gwSSDPPort, multicast)
 	if err != nil {
 		return nil, err
 	}
@@ -40,12 +66,22 @@ func upnpDiscover(ctx context.Context, open opener, hc *http.Client, local, gw n
 	if err != nil {
 		return nil, err
 	}
-	services, err := wanServices(desc, loc, hc)
+	wanted := []string{urnWANIP2, urnWANIP1, urnWANPPP1}
+	if ipv6 {
+		wanted = []string{urnFirewall6}
+	}
+	services, err := wanServices(desc, loc, hc, wanted...)
 	if err != nil {
 		return nil, err
 	}
 	if len(services) == 0 {
-		return nil, fmt.Errorf("upnp: %s has no WAN connection service", loc)
+		return nil, fmt.Errorf("upnp: %s has none of the services %s", loc, strings.Join(wanted, ", "))
+	}
+	if ipv6 {
+		if err := services[0].pinholesAllowed(ctx); err != nil {
+			return nil, err
+		}
+		return &upnpProbe{services: services[:1]}, nil
 	}
 	var errs multiError
 	for i, svc := range services {
@@ -57,7 +93,7 @@ func upnpDiscover(ctx context.Context, open opener, hc *http.Client, local, gw n
 			}
 			continue
 		}
-		return &upnpProbe{services: services[i:], external: ext, client: local}, nil
+		return &upnpProbe{services: services[i:], external: ext}, nil
 	}
 	return nil, fmt.Errorf("upnp: no service reports an external address: %w", errs)
 }
@@ -84,17 +120,20 @@ type upnpMapping struct {
 	lease    uint32 // seconds; 0 is a permanent mapping
 }
 
-// create is the probe's creator: it adds a mapping for port. It tries the
-// services in order. On each it asks for the internal port number as the
-// external port (IGD2 lets the gateway pick another free one), falls back to
+// create is the probe's creator: it adds a mapping for to. It tries the
+// services in order. On each it asks for the suggested external
+// port (IGD2 lets the gateway pick another free one), falls back to
 // a permanent mapping when the gateway only supports those, and after a port
 // conflict retries once with a random external port. It never returns an
 // orphan: without knowing whether the gateway created a mapping whose answer
 // was lost, a delete could remove another host's mapping on that port, so
 // the lease bounds what is left.
-func (p *upnpProbe) create(ctx context.Context, port mappedPort, lease time.Duration) (liveMapping, protocol.PortMappingInfo, remover, error) {
+func (p *upnpProbe) create(ctx context.Context, to target, lease time.Duration) (liveMapping, protocol.PortMappingInfo, remover, error) {
 	if err := faultinject.Point(pointMap); err != nil {
 		return nil, protocol.PortMappingInfo{}, nil, err
+	}
+	if to.ipv6() {
+		return createPinhole(ctx, p.services[0], to, lease)
 	}
 	var errs multiError
 	for i, svc := range p.services {
@@ -106,8 +145,8 @@ func (p *upnpProbe) create(ctx context.Context, port mappedPort, lease time.Dura
 				continue
 			}
 		}
-		um := &upnpMapping{svc: svc, client: p.client, port: port, lease: uint32(lease / time.Second)}
-		err := um.add(ctx, port.number)
+		um := &upnpMapping{svc: svc, client: to.addr, port: to.port, lease: uint32(lease / time.Second)}
+		err := um.add(ctx, to.external)
 		if upnpCode(err) == upnpErrConflict {
 			err = um.add(ctx, randomPort())
 		}
@@ -121,7 +160,7 @@ func (p *upnpProbe) create(ctx context.Context, port mappedPort, lease time.Dura
 		info := protocol.PortMappingInfo{
 			Method:   protocol.PortMapUPnP,
 			External: netip.AddrPortFrom(ext, um.external),
-			Internal: netip.AddrPortFrom(p.client, port.number),
+			Internal: to.internal(),
 			Lease:    time.Duration(um.lease) * time.Second,
 		}
 		return um, info, nil, nil
@@ -154,12 +193,16 @@ func (um *upnpMapping) add(ctx context.Context, ext uint16) error {
 	}
 }
 
-func (um *upnpMapping) renew(ctx context.Context) (time.Duration, error) {
+func (um *upnpMapping) renew(ctx context.Context) (netip.AddrPort, time.Duration, error) {
 	err := um.svc.addPortMapping(ctx, um.external, um.port, um.client.String(), um.lease)
-	if err != nil {
-		return 0, fmt.Errorf("upnp renew: %w", err)
+	var ext netip.Addr
+	if err == nil {
+		ext, err = upnpExternal(ctx, um.svc) // it may have changed
 	}
-	return time.Duration(um.lease) * time.Second, nil
+	if err != nil {
+		return netip.AddrPort{}, 0, fmt.Errorf("upnp renew: %w", err)
+	}
+	return netip.AddrPortFrom(ext, um.external), time.Duration(um.lease) * time.Second, nil
 }
 
 func (um *upnpMapping) remove(ctx context.Context) error {
