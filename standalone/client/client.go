@@ -165,7 +165,7 @@ func (c *Client) logEvent(level slog.Level, message string, fields ...any) {
 }
 
 // dial opens a TLS stream to the server.
-func (c *Client) dial(ctx context.Context) (net.Conn, error) {
+func (c *Client) dial(ctx context.Context, request proto.Message) (net.Conn, error) {
 	var (
 		raw net.Conn
 		err error
@@ -186,6 +186,9 @@ func (c *Client) dial(ctx context.Context) (net.Conn, error) {
 	if life.IsNil(raw) {
 		return nil, errors.New("client: Dial returned no connection")
 	}
+	if _, incoming := request.(*proto.Join); incoming {
+		raw = incomingWire{raw}
+	}
 	tc := tls.Client(raw, c.tls) // tc owns raw from here on
 	if pe := life.Safe("client.TLS", func() { err = tc.HandshakeContext(ctx) }); pe != nil {
 		err = pe
@@ -204,7 +207,7 @@ func (c *Client) request(ctx context.Context, m proto.Message) (net.Conn, *proto
 	stop := context.AfterFunc(c.ctx, cancel)
 	defer stop()
 	defer cancel()
-	conn, err := c.dial(hctx)
+	conn, err := c.dial(hctx, m)
 	if err != nil {
 		return nil, nil, err
 	}

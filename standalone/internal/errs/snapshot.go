@@ -1,4 +1,4 @@
-// Package errs copies structured library failures for diagnostic snapshots.
+// Package errs classifies connection errors and snapshots library failures.
 package errs
 
 import (

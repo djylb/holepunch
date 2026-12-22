@@ -8,12 +8,15 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"runtime"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/djylb/holepunch"
+	"github.com/djylb/holepunch/coord"
 	"github.com/djylb/holepunch/holepunchtest"
 	"github.com/djylb/holepunch/nattest"
 	"github.com/djylb/holepunch/protocol"
@@ -177,7 +180,7 @@ func TestOpenServe(t *testing.T) {
 	}
 }
 
-func openRegisteredHost(t *testing.T, w *testworld.World) {
+func openRegisteredHost(t *testing.T, w *testworld.World) *client.Channel {
 	t.Helper()
 	testkit.WaitFor(t, "the host to register", func() bool { return len(w.Broker.Snapshot().Hosts) == 1 })
 	dialC := w.Client(w.NATHost(nattest.FullCone()), nil)
@@ -186,6 +189,7 @@ func openRegisteredHost(t *testing.T, w *testworld.World) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = ch.Signal.Close() })
+	return ch
 }
 
 // TestCloseStuckHandler: Close cancels the Handlers' context and
@@ -258,8 +262,34 @@ func TestCloseCancelsHandler(t *testing.T) {
 // Serve owns the handler while the forwarding endpoint is alive. A caller
 // can release the endpoint as soon as Serve returns.
 func TestServeJoinsIncomingHandlers(t *testing.T) {
-	w := testworld.New(t, testworld.Options{})
-	host := w.Client(w.NATHost(nattest.FullCone()), nil)
+	for _, tc := range []struct {
+		name   string
+		cause  error
+		ignore bool
+	}{
+		{"EPIPE", syscall.EPIPE, true},
+		{"ECONNRESET", syscall.ECONNRESET, true},
+		{"WSAECONNRESET", syscall.Errno(10054), runtime.GOOS == "windows"},
+		{"WSAECONNABORTED", syscall.Errno(10053), runtime.GOOS == "windows"},
+		{"closed", net.ErrClosed, true},
+		{"closed_pipe", io.ErrClosedPipe, true},
+		{"unrelated", syscall.EACCES, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkServeJoinsIncomingHandlers(t, tc.cause, tc.ignore)
+		})
+	}
+}
+
+func checkServeJoinsIncomingHandlers(t *testing.T, cause error, ignore bool) {
+	t.Helper()
+	finished := make(chan struct{})
+	w := testworld.New(t, testworld.Options{Broker: func(c *broker.Config) {
+		c.OnResult = func(string, coord.PairResult, error) { close(finished) }
+	}})
+	h := w.NATHost(nattest.FullCone())
+	rd := &recordingDial{dial: w.Dial(h)}
+	host := w.Client(h, func(c *client.Config) { c.Dial = rd.Dial })
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	entered := make(chan *client.Channel, 1)
@@ -273,19 +303,29 @@ func TestServeJoinsIncomingHandlers(t *testing.T) {
 			<-release
 		})
 	}()
-	openRegisteredHost(t, w)
+	dial := openRegisteredHost(t, w)
 	ch := <-entered
+	// The coordinator closes both signals before OnResult. Hold the
+	// handler until Serve has closed the incoming signal (the second
+	// connection), so TLS sends closeNotify to an already closed peer.
+	_ = dial.Signal.Close()
+	<-finished
+	signal := rd.conn(1)
+	signal.writeErr = cause
 	cancel()
 	<-cleaning
 	select {
 	case err := <-served:
 		close(release)
 		t.Fatalf("Serve returned while the handler owned resources: %v", err)
-	default:
+	case <-signal.closed:
+		if err := ch.Signal.Close(); !errors.Is(err, cause) {
+			t.Errorf("closeNotify: got %v, want %v", err, cause)
+		}
 	}
 	close(release)
-	if err := <-served; err != nil {
-		t.Fatal(err)
+	if err := <-served; (ignore && err != nil) || (!ignore && !errors.Is(err, cause)) {
+		t.Fatalf("Serve after closeNotify failure %v: %v", cause, err)
 	}
 	serve(t, host, client.Registration{HostID: "other"}, func(context.Context, *client.Channel) {})
 	testkit.WaitFor(t, "the new registration", func() bool {
@@ -305,23 +345,52 @@ func TestServeJoinsIncomingHandlers(t *testing.T) {
 type recordingDial struct {
 	dial  func(context.Context) (net.Conn, error)
 	mu    sync.Mutex
-	conns []net.Conn
+	conns []*recordedConn
+}
+
+type recordedConn struct {
+	*nattest.PipeConn
+	closed   chan struct{}
+	writeErr error
+}
+
+func (c *recordedConn) Write(p []byte) (int, error) {
+	n, err := c.PipeConn.Write(p)
+	if c.writeErr == nil || !errors.Is(err, syscall.EPIPE) {
+		return n, err
+	}
+	// net.Pipe returns io.ErrClosedPipe directly. Socket errors carry
+	// the operation that failed.
+	if errors.Is(c.writeErr, io.ErrClosedPipe) {
+		return n, c.writeErr
+	}
+	return n, &net.OpError{Op: "write", Net: "pipe", Err: c.writeErr}
+}
+
+func (c *recordedConn) Close() error {
+	err := c.PipeConn.Close()
+	if err == nil {
+		close(c.closed)
+	}
+	return err
 }
 
 func (r *recordingDial) Dial(ctx context.Context) (net.Conn, error) {
 	c, err := r.dial(ctx)
-	if err == nil {
-		r.mu.Lock()
-		r.conns = append(r.conns, c)
-		r.mu.Unlock()
+	if err != nil {
+		return nil, err
 	}
-	return c, err
+	conn := &recordedConn{PipeConn: c.(*nattest.PipeConn), closed: make(chan struct{})}
+	r.mu.Lock()
+	r.conns = append(r.conns, conn)
+	r.mu.Unlock()
+	return conn, nil
 }
 
-func (r *recordingDial) first() *nattest.PipeConn {
+func (r *recordingDial) conn(i int) *recordedConn {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.conns[0].(*nattest.PipeConn)
+	return r.conns[i]
 }
 
 // TestServeReregisters: a host whose link went silent (blackholed, so the
@@ -357,7 +426,7 @@ func TestServeReregisters(t *testing.T) {
 		ping(t, s, []byte(msg))
 	}
 	session("first") // the host reads its link: the Incoming came through
-	rd.first().Blackhole()
+	rd.conn(0).Blackhole()
 	testkit.WaitFor(t, "the host to register again after its link went silent", func() bool { return w.Server.Stats().Registered == 2 && len(w.Broker.Snapshot().Hosts) == 1 })
 	session("again")
 }

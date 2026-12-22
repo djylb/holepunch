@@ -7,9 +7,11 @@ import (
 	"log/slog"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/djylb/holepunch"
+	"github.com/djylb/holepunch/standalone/internal/errs"
 	"github.com/djylb/holepunch/standalone/internal/life"
 	"github.com/djylb/holepunch/standalone/proto"
 	"github.com/djylb/lifecycle/backoff"
@@ -133,11 +135,11 @@ func closeRegistration(g *life.Group) error {
 func (c *Client) register(ctx context.Context, reg Registration, credential string) (*link, *proto.Registered, error) {
 	hctx, cancel := context.WithTimeout(ctx, c.cfg.HandshakeTimeout)
 	defer cancel()
-	conn, err := c.dial(hctx)
+	m := &proto.Register{HostID: reg.HostID, AuthToken: c.cfg.AuthToken, Credential: credential, Metadata: reg.Metadata}
+	conn, err := c.dial(hctx, m)
 	if err != nil {
 		return nil, nil, err
 	}
-	m := &proto.Register{HostID: reg.HostID, AuthToken: c.cfg.AuthToken, Credential: credential, Metadata: reg.Metadata}
 	if err := writeRequest(hctx, conn, m); err != nil {
 		_ = conn.Close()
 		return nil, nil, err
@@ -248,6 +250,42 @@ func (c *Client) incoming(g *life.Group, in proto.Incoming, reg Registration, h 
 	})
 }
 
+// A transport such as net.Pipe can return a bare io.ErrClosedPipe. Keep
+// the operation so TLS Close can distinguish a failed alert from a failed
+// underlying Close.
+type incomingWire struct{ net.Conn }
+
+func (c incomingWire) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if err != nil {
+		if _, ok := errors.AsType[*net.OpError](err); !ok {
+			err = &net.OpError{Op: "write", Err: err}
+		}
+	}
+	return n, err
+}
+
+// The coordinator can close its end as soon as punching finishes, while
+// the handler keeps serving the direct connection. Only registration
+// shutdown tolerates a failed closeNotify to that peer. The handler still
+// sees the original signal close result.
+type incomingCloser struct {
+	sig     holepunch.Signal
+	started atomic.Bool
+}
+
+func (c *incomingCloser) Close() error {
+	started := c.started.Load()
+	err := c.sig.Close()
+	if !started || err == nil {
+		return err
+	}
+	if op, ok := errors.AsType[*net.OpError](err); ok && op.Op == "write" && errs.IsPeerClosed(err) {
+		return nil
+	}
+	return err
+}
+
 func (c *Client) serveIncoming(g *life.Group, in proto.Incoming, reg Registration, h Handler) {
 	ctx := g.Context()
 	conn, info, err := c.request(ctx, &proto.Join{SessionID: in.SessionID, Ticket: in.Ticket})
@@ -261,17 +299,22 @@ func (c *Client) serveIncoming(g *life.Group, in proto.Incoming, reg Registratio
 		return
 	}
 	sig := holepunch.StreamSignal(conn)
-	if !g.Own("incoming signal", sig) {
+	closer := &incomingCloser{sig: sig}
+	if !g.Own("incoming signal", closer) {
 		return
 	}
 	defer func() {
-		g.Disown(sig)
+		g.Disown(closer)
 		_ = sig.Close()
 	}()
 	ch := &Channel{Signal: sig, info: *info, report: func(t proto.Transport) error {
 		return c.report(g, t)
 	}}
-	if perr := life.Safe("client.Handler", func() { h(ctx, ch) }); perr != nil {
+	perr := life.Safe("client.Handler", func() {
+		closer.started.Store(true)
+		h(ctx, ch)
+	})
+	if perr != nil {
 		c.logEvent(slog.LevelWarn, "handler panicked", "session", info.SessionID, "err", perr)
 	}
 }
