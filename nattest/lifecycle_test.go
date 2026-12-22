@@ -142,8 +142,12 @@ func TestCloseJoinBound(t *testing.T) {
 // Close reports it.
 func TestClosePanicErr(t *testing.T) {
 	n := NewNetwork()
-	// A pipe chunk without its pipe makes handle dereference nil.
-	n.sched.push(event{at: n.now(), pc: &pipeChunk{}})
+	// Delivery signals on a closed channel, which makes handle panic. A nil
+	// dereference would do too, but recovering a memory fault corrupts the
+	// heap on some Windows hosts (golang.org/issue/81238).
+	readable := make(chan struct{})
+	close(readable)
+	n.sched.push(event{at: n.now(), pc: &pipeChunk{pipe: new(pipe), dir: &pipeDir{readable: readable}, fin: true}})
 	testkit.WaitFor(t, "the scheduler context to end", func() bool { return n.sched.group.Context().Err() != nil })
 	err := n.Close()
 	var perr *life.PanicError
