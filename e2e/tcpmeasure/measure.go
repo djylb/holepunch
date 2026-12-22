@@ -211,7 +211,7 @@ func (c config) coordinate(ctx context.Context, v trial, h *coord.Host, ln [3]*n
 			return errors.New("invalid report")
 		}
 		for _, round := range o.Rounds {
-			if !validStatus(string(round.Failure)) {
+			if !round.Failure.Valid() || !round.PeerFailure.Valid() {
 				return errors.New("invalid failure")
 			}
 		}
@@ -227,14 +227,8 @@ func validOS(name string) bool {
 	return false
 }
 func validStatus(s string) bool {
-	if protocol.Reason(s).Known() {
-		return true
-	}
-	switch tcppath.Reason(s) {
-	case "", "ok", "setup_or_io", "probe_failed", tcppath.Authentication, tcppath.Reset, tcppath.PortBusy, tcppath.WrongSource, tcppath.Canceled, tcppath.Signaling, tcppath.Socket, tcppath.Timeout, tcppath.Unsupported:
-		return true
-	}
-	return false
+	return protocol.Reason(s).Known() || tcppath.Reason(s).Valid() ||
+		s == "ok" || s == "setup_or_io" || s == "probe_failed"
 }
 
 func (c config) measure(ctx context.Context, v trial, out *outcome) error {

@@ -65,6 +65,8 @@ type Options struct {
 	// and return the connection or a wrapper that owns it. Passive checks
 	// the source IP only, since NAT may change the observed source port.
 	// Connect controls the socket deadlines during authentication.
+	// Passive closes rejected streams and calls Authenticate for the next
+	// matching source until success, cancellation or listener failure.
 	//holepunch:callback
 	Authenticate func(context.Context, net.Conn) (net.Conn, error)
 }
@@ -80,10 +82,15 @@ func Connect(ctx context.Context, opts Options) (net.Conn, error) {
 
 type binder func(context.Context) (port, error)
 
+func validPeer(local, remote netip.AddrPort) bool {
+	remote = netaddr.Unmap(remote)
+	return netaddr.TCPPeerIP(remote.Addr()) && netaddr.TCPDestination(local, remote)
+}
+
 func connectRound(ctx context.Context, o Options, bind binder, budget time.Duration) (r opened) {
 	defer func() {
 		if r.err != nil {
-			r.err = &Error{classify(r.err, Socket), r.err}
+			r.err = classified(r.err, classify(r.err, ReasonSocket))
 		}
 	}()
 	if life.IsNil(ctx) || o.Exchange == nil || o.Authenticate == nil || o.Policy.Clock != nil && life.IsNil(o.Policy.Clock) {
@@ -104,25 +111,22 @@ func connectRound(ctx context.Context, o Options, bind binder, budget time.Durat
 	observations := life.New(ctx)
 	remote, release, err := o.exchange(ctx, p.DialContext, observations)
 	remote = netaddr.Unmap(remote)
-	if err == nil && (!netaddr.TCPPeerIP(remote.Addr()) || !netaddr.TCPDestination(o.Local, remote)) {
+	if err == nil && !validPeer(o.Local, remote) {
 		err = errors.New("invalid peer endpoint")
 	}
 	if err != nil {
-		r.err = &Error{classify(err, Signaling), err}
+		reason := classify(err, ReasonSignaling)
+		if reason == ReasonReset {
+			reason = ReasonObservation
+		}
+		r.err = classified(err, reason)
 	} else if ctx.Err() == nil {
 		if budget > 0 {
 			var cancel context.CancelFunc
 			ctx, cancel = timeshim.WithTimeout(ctx, o.Policy.Clock, budget)
 			defer cancel()
 		}
-		r = o.open(ctx, p, remote)
-	}
-	raw := r.conn
-	if raw != nil && ctx.Err() == nil {
-		r.conn, err = o.authenticate(ctx, raw)
-		if err != nil {
-			r.err = &Error{Authentication, err}
-		}
+		r = o.openAuthenticated(ctx, p, remote)
 	}
 	if release != nil {
 		var cleanup error
@@ -131,15 +135,47 @@ func connectRound(ctx context.Context, o Options, bind binder, budget time.Durat
 	}
 	r.err = errors.Join(r.err, observations.Close(-1), p.Close(), life.Cause(ctx))
 	if r.err != nil {
-		if raw != nil {
-			_ = raw.Close()
-		}
-		if !life.IsNil(r.conn) && r.conn != raw {
+		if !life.IsNil(r.conn) {
 			closeStream(r.conn)
 		}
 		r.conn = nil
 	}
 	return r
+}
+
+// A valid source IP is only a filter. Another machine behind that
+// address must not be able to consume the sole authenticated handoff.
+func (o Options) openAuthenticated(ctx context.Context, p port, remote netip.AddrPort) opened {
+	var rejected error
+	for {
+		r := o.open(ctx, p, remote)
+		if r.err != nil {
+			if rejected != nil {
+				r.err = errors.Join(rejected, r.err)
+			}
+			return r
+		}
+		raw := r.conn
+		if err := life.Cause(ctx); err != nil {
+			closeStream(raw)
+			r.conn, r.err = nil, err
+			return r
+		}
+		conn, err := o.authenticate(ctx, raw)
+		if err == nil {
+			r.conn = conn
+			return r
+		}
+		closeStream(raw)
+		if !life.IsNil(conn) && conn != raw {
+			closeStream(conn)
+		}
+		rejected = classified(err, ReasonAuthentication)
+		if _, panicErr := errors.AsType[*life.PanicError](err); o.Mode != Passive || ctx.Err() != nil || panicErr {
+			r.conn, r.err = nil, rejected
+			return r
+		}
+	}
 }
 
 func closeStream(c net.Conn) { _ = life.Safe("tcppath.close", func() { _ = c.Close() }) }
@@ -173,13 +209,13 @@ func (o Options) exchange(ctx context.Context, source DialFunc, observations *li
 func (o Options) authenticate(ctx context.Context, raw net.Conn) (conn net.Conn, err error) {
 	// Reject a kernel self-connect before running the handshake.
 	if endpoint(raw.LocalAddr()) == endpoint(raw.RemoteAddr()) {
-		return nil, errors.New("tcppath: self connection")
+		return nil, errors.New("self connection")
 	}
 	restore := life.InterruptDeadline(ctx, raw.SetDeadline)
 	pe := life.Safe("tcppath.authenticate", func() { conn, err = o.Authenticate(ctx, raw) })
 	err = errors.Join(err, pe, restore())
 	if err == nil && life.IsNil(conn) {
-		err = errors.New("tcppath: Authenticate returned no connection")
+		err = errors.New("Authenticate returned no connection")
 	}
 	return conn, err
 }

@@ -18,16 +18,27 @@ import (
 type Reason string
 
 const (
-	Reset          Reason = "reset_or_refused"
-	Timeout        Reason = "timeout"
-	WrongSource    Reason = "wrong_source"
-	Authentication Reason = "authentication"
-	PortBusy       Reason = "port_busy"
-	Unsupported    Reason = "unsupported"
-	Canceled       Reason = "canceled"
-	Signaling      Reason = "signaling"
-	Socket         Reason = "socket"
+	ReasonObservation    Reason = "observation"
+	ReasonPeer           Reason = "peer_failed"
+	ReasonReset          Reason = "reset_or_refused"
+	ReasonTimeout        Reason = "timeout"
+	ReasonWrongSource    Reason = "wrong_source"
+	ReasonAuthentication Reason = "authentication"
+	ReasonPortBusy       Reason = "port_busy"
+	ReasonUnsupported    Reason = "unsupported"
+	ReasonCanceled       Reason = "canceled"
+	ReasonSignaling      Reason = "signaling"
+	ReasonSocket         Reason = "socket"
 )
+
+// Valid reports whether the reason is a known outcome, including success.
+func (r Reason) Valid() bool {
+	switch r {
+	case "", ReasonObservation, ReasonPeer, ReasonReset, ReasonTimeout, ReasonWrongSource, ReasonAuthentication, ReasonPortBusy, ReasonUnsupported, ReasonCanceled, ReasonSignaling, ReasonSocket:
+		return true
+	}
+	return false
+}
 
 // Error preserves the underlying socket, callback or cancellation error.
 type Error struct {
@@ -38,6 +49,21 @@ type Error struct {
 func (e *Error) Error() string { return fmt.Sprintf("tcppath: %s: %v", e.Reason, e.Err) }
 func (e *Error) Unwrap() error { return e.Err }
 
+// Keep a single classification even when joining cleanup and context errors.
+func classified(err error, reason Reason) error {
+	if err == nil {
+		return nil
+	}
+	if _, ok := errors.AsType[*Error](err); ok {
+		return err
+	}
+	return &Error{Reason: reason, Err: err}
+}
+
+func protocolError(detail string) error {
+	return &Error{Reason: ReasonSignaling, Err: errors.New(detail)}
+}
+
 func classify(err error, fallback Reason) Reason {
 	var te *Error
 	var ne net.Error
@@ -47,15 +73,15 @@ func classify(err error, fallback Reason) Reason {
 	case errors.As(err, &te):
 		return te.Reason
 	case errors.Is(err, context.Canceled):
-		return Canceled
+		return ReasonCanceled
 	case errors.Is(err, context.DeadlineExceeded) || errors.As(err, &ne) && ne.Timeout():
-		return Timeout
+		return ReasonTimeout
 	case errors.Is(err, errors.ErrUnsupported):
-		return Unsupported
+		return ReasonUnsupported
 	case errors.Is(err, syscall.EADDRINUSE) || winsock(err, 10048):
-		return PortBusy
+		return ReasonPortBusy
 	case errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNRESET) || winsock(err, 10061) || winsock(err, 10054):
-		return Reset
+		return ReasonReset
 	default:
 		return fallback
 	}
@@ -71,6 +97,10 @@ type Policy struct {
 	// RedialDelay starts at 2 ms by default and doubles between resets.
 	// A negative delay means no wait.
 	RedialDelay time.Duration
+	// ListenTail bounds the extra wait for an incoming connection after
+	// the final dial fails. Zero selects 20 ms. Negative leaves the wait
+	// to the socket context, including any round budget.
+	ListenTail time.Duration
 	// DisableListener selects outbound only. Windows always dials only in
 	// simultaneous mode. Passive mode always listens.
 	DisableListener bool
@@ -121,7 +151,7 @@ func (o Options) dial(ctx context.Context, p port, dst netip.AddrPort) opened {
 			r.started = clock.Now()
 		}
 		r.conn, r.err = p.DialContext(ctx, dst)
-		if o.Mode != Simultaneous || r.redials >= cfg.Redials || classify(r.err, Socket) != Reset {
+		if o.Mode != Simultaneous || r.redials >= cfg.Redials || classify(r.err, ReasonSocket) != ReasonReset {
 			return r
 		}
 		if end, ok := ctx.Deadline(); ok && clock.Now().Add(max(0, cfg.RedialDelay)).Compare(end) >= 0 {
@@ -147,7 +177,7 @@ func accept(ctx context.Context, l listener, dst netip.AddrPort, exact bool) ope
 		if err != nil {
 			err = errors.Join(err, life.Cause(ctx))
 			if wrong {
-				err = &Error{WrongSource, err}
+				err = &Error{ReasonWrongSource, err}
 			}
 			return opened{err: err, accepted: true}
 		}
@@ -158,13 +188,13 @@ func accept(ctx context.Context, l listener, dst netip.AddrPort, exact bool) ope
 		wrong = true
 		_ = c.Close()
 		if err := life.Cause(ctx); err != nil {
-			return opened{err: &Error{WrongSource, err}, accepted: true}
+			return opened{err: &Error{ReasonWrongSource, err}, accepted: true}
 		}
 	}
 }
 
 // Join the losing open before authentication. A reset can leave the listener
-// as the only way to receive a late SYN, so keep accepting until the deadline.
+// as the only way to receive a late SYN during backoff and a short tail.
 func (o Options) open(ctx context.Context, p port, dst netip.AddrPort) opened {
 	l, ok := p.(listener)
 	if !ok {
@@ -187,18 +217,32 @@ func (o Options) open(ctx context.Context, p port, dst netip.AddrPort) opened {
 			if r.conn != nil {
 				_ = r.conn.Close()
 			}
-		case r.conn != nil || winner.err == nil || classify(r.err, Socket) == WrongSource:
+		case r.conn != nil || winner.err == nil || classify(r.err, ReasonSocket) == ReasonWrongSource:
 			winner = r
 		}
 	}
-	for range 2 {
+	var tail <-chan time.Time
+wait:
+	for pending := 2; pending > 0; pending-- {
 		select {
 		case r := <-results:
 			collect(r)
+			if winner.conn != nil {
+				break wait
+			}
+			if pending == 2 && !r.accepted && o.Policy.ListenTail >= 0 {
+				d := o.Policy.ListenTail
+				if d == 0 {
+					d = 20 * time.Millisecond
+				}
+				timer := timeshim.NewTimer(timeshim.Or(o.Policy.Clock), d)
+				defer timer.Stop()
+				tail = timer.C
+			}
+		case <-tail:
+			break wait
 		case <-g.Context().Done():
-		}
-		if winner.conn != nil {
-			break
+			break wait
 		}
 	}
 	_ = g.Close(-1)
@@ -207,10 +251,10 @@ func (o Options) open(ctx context.Context, p port, dst netip.AddrPort) opened {
 		collect(r)
 	}
 	if winner.conn == nil {
-		if classify(winner.err, Socket) != WrongSource && outbound.err != nil {
+		if classify(winner.err, ReasonSocket) != ReasonWrongSource && outbound.err != nil {
 			// Do not lose an explicit refusal when a concurrent listener
 			// subsequently runs out of time.
-			winner.err = &Error{classify(outbound.err, Socket), outbound.err}
+			winner.err = classified(outbound.err, classify(outbound.err, ReasonSocket))
 		}
 		if winner.err == nil {
 			winner.err = life.Cause(g.Context())

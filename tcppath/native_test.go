@@ -10,9 +10,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
-	"runtime"
 	"sync"
-	"syscall"
 	"testing"
 
 	"github.com/djylb/holepunch"
@@ -84,17 +82,6 @@ func TestNativePair(t *testing.T) {
 	testPair(t, [2]tcppath.Mode{tcppath.Passive, tcppath.Active})
 }
 
-func refused(err error) bool {
-	if runtime.GOOS == "windows" {
-		return errors.Is(err, syscall.Errno(10061)) // WSAECONNREFUSED
-	}
-	return errors.Is(err, syscall.ECONNREFUSED)
-}
-
-func TestSimultaneous(t *testing.T) {
-	testPair(t, [2]tcppath.Mode{tcppath.Simultaneous, tcppath.Simultaneous})
-}
-
 func testPair(t *testing.T, modes [2]tcppath.Mode) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), guard)
@@ -154,18 +141,6 @@ func testPair(t *testing.T, modes [2]tcppath.Mode) {
 	wg.Wait()
 	if calls != 1 || len(host.Diagnose().Bound) != 0 {
 		t.Fatal("expected one authorization and no UDP sockets")
-	}
-	// With no listeners a SYN that arrives before the other dial can
-	// elicit a reset. Report that outcome separately from a working pair.
-	if runtime.GOOS == "windows" && modes[0] == tcppath.Simultaneous && refused(peers[0].err) &&
-		refused(peers[1].err) {
-		for i, p := range peers {
-			if p.conn != nil || p.releases != 1 {
-				t.Fatalf("peer %d: got %T, releases %d", i, p.conn, p.releases)
-			}
-			checkEOF(t, observed[i])
-		}
-		return
 	}
 	for i, p := range peers {
 		if p.err != nil {

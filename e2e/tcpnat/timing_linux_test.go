@@ -36,6 +36,14 @@ func settings() (tcppath.Limits, tcppath.Policy) {
 	case "both":
 		p = tcppath.Policy{}
 	}
+	if os.Getenv("TCPNAT_MODE") == "gap" {
+		// Only the early dialer retries. The later dialer sends one SYN
+		// during the first endpoint's deliberately widened backoff.
+		p.Redials, p.RedialDelay = 1, 250*time.Millisecond
+		if os.Getenv("TCPNAT_ROLE") == "passive" {
+			p.DisableListener, p.Redials = true, -1
+		}
+	}
 	if os.Getenv("TCPNAT_MODE") == "stuck" {
 		l.Rounds = 2
 	}
@@ -88,9 +96,9 @@ func coordinate(t *testing.T, ctx context.Context) {
 		check(t, err)
 		opt.Signals[i] = tcppath.Signal{
 			Send: func(ctx context.Context, m tcppath.Message) error {
-				if m.Kind == tcppath.Echo || m.Kind == tcppath.Target {
+				if m.Kind == tcppath.KindEcho || m.Kind == tcppath.KindTarget {
 					d := delay
-					if m.Kind == tcppath.Echo {
+					if m.Kind == tcppath.KindEcho {
 						d *= 2
 						if os.Getenv("TCPNAT_MODE") == "jitter" && i == 0 {
 							var coin [1]byte
@@ -180,7 +188,7 @@ func connect(t *testing.T, ctx context.Context, role string, mode tcppath.Mode) 
 		Send: func(_ context.Context, m tcppath.Message) error { return tcpsignal.Frame(out, m) },
 		Receive: func(context.Context) (m tcppath.Message, err error) {
 			err = tcpsignal.Read(in, &m)
-			if err == nil && m.Kind == tcppath.Target && m.Remote != port(remote, m.Round) {
+			if err == nil && m.Kind == tcppath.KindTarget && m.Remote != port(remote, m.Round) {
 				return m, errors.New("invalid introduction")
 			}
 			return m, err
@@ -233,9 +241,18 @@ func connect(t *testing.T, ctx context.Context, role string, mode tcppath.Mode) 
 	if os.Getenv("TCPNAT_MODE") == "stuck" && (len(rounds) != 2 || rounds[0].Failure == "") {
 		t.Fatal("expected failure then fresh-port success")
 	}
+	if os.Getenv("TCPNAT_MODE") == "gap" && role == "active" {
+		r := rounds[0]
+		if err == nil && (!r.Accepted || r.Redials != 0 || p.DisableListener) {
+			t.Fatal("expected inbound success during backoff")
+		}
+		if errors.Is(err, tcppath.ErrExhausted) && (r.Failure != tcppath.ReasonReset || r.Redials != 1) {
+			t.Fatal("expected reset followed by a single redial")
+		}
+	}
 	if errors.Is(err, tcppath.ErrExhausted) {
 		for _, r := range rounds {
-			if r.Failure != tcppath.Reset && r.Failure != tcppath.Timeout {
+			if r.Failure != tcppath.ReasonReset && r.Failure != tcppath.ReasonTimeout {
 				t.Fatal(err)
 			}
 		}

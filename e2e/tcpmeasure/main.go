@@ -100,6 +100,9 @@ func category(err error) string {
 	if err == nil {
 		return "ok"
 	}
+	if v, ok := errors.AsType[*tcppath.Error](err); ok {
+		return string(v.Reason)
+	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return "timeout"
 	}
@@ -107,9 +110,6 @@ func category(err error) string {
 		return "unsupported"
 	}
 	if v, ok := errors.AsType[*hp.Error](err); ok {
-		return string(v.Reason)
-	}
-	if v, ok := errors.AsType[*tcppath.Error](err); ok {
 		return string(v.Reason)
 	}
 	return "setup_or_io"

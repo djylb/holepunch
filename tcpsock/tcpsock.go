@@ -5,8 +5,9 @@
 //
 // Linux and Darwin use SO_REUSEADDR and SO_REUSEPORT. Choose a dedicated
 // port: the kernel can distribute connections among cooperating listeners
-// sharing it. Windows reserves a TCP port for the lifetime of an Endpoint
-// or Dialer.
+// sharing it. On macOS another process running as the same user can bind
+// the dialer's held port with SO_REUSEPORT. Windows reserves a TCP port
+// for the lifetime of an Endpoint or Dialer.
 // Other platforms return an error matching errors.ErrUnsupported.
 package tcpsock
 

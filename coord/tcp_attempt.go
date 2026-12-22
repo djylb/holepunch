@@ -5,8 +5,10 @@ import (
 	"crypto/subtle"
 	"errors"
 	"net/netip"
+	"slices"
 	"time"
 
+	"github.com/djylb/holepunch/internal/deadline"
 	"github.com/djylb/holepunch/internal/life"
 	"github.com/djylb/holepunch/tcppath"
 	"github.com/djylb/timeshim"
@@ -52,7 +54,7 @@ func CoordinateTCP(ctx context.Context, o TCPOptions) (rounds []TCPRound, err er
 	o.Clock = timeshim.Or(o.Clock)
 	var reachable [2]bool
 	err = bothTCP(ctx, func(ctx context.Context, i int) error {
-		m, err := o.Signals[i].Read(ctx, tcppath.Proposal, 0)
+		m, err := o.Signals[i].Read(ctx, tcppath.KindProposal, 0)
 		reachable[i] = m.Reachable
 		return err
 	})
@@ -66,7 +68,7 @@ func CoordinateTCP(ctx context.Context, o TCPOptions) (rounds []TCPRound, err er
 	}
 	if count == 0 {
 		err = bothTCP(ctx, func(ctx context.Context, i int) error {
-			return o.Signals[i].Write(ctx, tcppath.Message{Kind: tcppath.Start, Round: 1})
+			return o.Signals[i].Write(ctx, tcppath.Message{Kind: tcppath.KindStart, Limits: o.Limits, Round: 1})
 		})
 		return nil, errors.Join(tcppath.ErrExhausted, err)
 	}
@@ -79,10 +81,13 @@ func CoordinateTCP(ctx context.Context, o TCPOptions) (rounds []TCPRound, err er
 				r.Modes[0], r.Modes[1] = r.Modes[1], r.Modes[0]
 			}
 		}
-		err = o.coordinateRound(ctx, uint16(index+1), &r, index+1 < count)
+		retry, err := o.coordinateRound(ctx, uint16(index+1), &r, index+1 < count)
 		rounds = append(rounds, r)
 		if err != nil || r.Committed {
 			return rounds, err
+		}
+		if !retry {
+			break
 		}
 	}
 	return rounds, tcppath.ErrExhausted
@@ -110,52 +115,55 @@ func bothTCP(ctx context.Context, fn func(context.Context, int) error) error {
 	return err
 }
 
-func (o TCPOptions) coordinateRound(ctx context.Context, n uint16, r *TCPRound, more bool) error {
-	setup, cancel := timeshim.WithTimeout(ctx, o.Clock, o.Limits.Budget)
+func (o TCPOptions) coordinateRound(ctx context.Context, n uint16, r *TCPRound, more bool) (bool, error) {
+	setup, cancel := deadline.WithBudget(ctx, o.Clock, o.Limits.Budget, 1)
 	defer cancel()
 	err := bothTCP(setup, func(ctx context.Context, i int) error {
 		s := o.Signals[i]
-		if err := s.Write(ctx, tcppath.Message{Kind: tcppath.Start, Round: n, Mode: r.Modes[i]}); err != nil {
+		if err := s.Write(ctx, tcppath.Message{Kind: tcppath.KindStart, Limits: o.Limits, Round: n, Mode: r.Modes[i]}); err != nil {
 			return err
 		}
 		if r.Modes[i] == tcppath.Simultaneous {
 			for j := range o.Limits.Samples {
-				ping := tcppath.Message{Kind: tcppath.Echo, Round: n, Sequence: uint16(j + 1)}
+				ping := tcppath.Message{Kind: tcppath.KindEcho, Round: n, Sequence: uint16(j + 1)}
 				start := o.Clock.Now()
 				if err := s.Write(ctx, ping); err != nil {
 					return err
 				}
-				reply, err := s.Read(ctx, tcppath.Echo, n)
+				reply, err := s.Read(ctx, tcppath.KindEcho, n)
 				if err != nil {
 					return err
 				}
 				if reply.Sequence != ping.Sequence {
-					return errors.New("coord: stale TCP echo")
+					return &tcppath.Error{Reason: tcppath.ReasonSignaling, Err: errors.New("stale TCP echo")}
 				}
 				r.Samples[i] = append(r.Samples[i], o.Clock.Now().Sub(start))
 			}
 		}
-		ready, err := s.Read(ctx, tcppath.Ready, n)
+		ready, err := s.Read(ctx, tcppath.KindReady, n)
 		r.Failure[i] = ready.Failure
 		return err
 	})
 	if err != nil {
-		return err
+		return false, err
 	}
 	var remote [2]netip.AddrPort
 	failure := firstFailure(r.Failure)
 	if failure == "" {
 		if pe := life.Safe("tcp.introduce", func() { remote, err = o.Introduce(setup, n) }); pe != nil {
-			return pe
+			return false, pe
 		}
 		if err != nil {
-			return err
+			return false, err
 		}
 	}
 	start := o.Clock.Now()
-	deadline, _ := setup.Deadline()
 	if failure == "" {
-		r.Delay = tcpDelays(r.Samples, deadline.Sub(start))
+		remaining := time.Duration(1<<63 - 1)
+		if end, ok := setup.Deadline(); ok {
+			remaining = end.Sub(start)
+		}
+		r.Delay = tcpDelays(r.Samples, remaining)
 	}
 	err = bothTCP(setup, func(ctx context.Context, i int) error {
 		due := start.Add(r.Delay[i])
@@ -165,50 +173,77 @@ func (o TCPOptions) coordinateRound(ctx context.Context, n uint16, r *TCPRound, 
 			}
 		}
 		r.Lag[i] = o.Clock.Now().Sub(due)
-		return o.Signals[i].Write(ctx, tcppath.Message{Kind: tcppath.Target, Round: n, Remote: remote[i], Failure: failure})
+		return o.Signals[i].Write(ctx, tcppath.Message{Kind: tcppath.KindTarget, Round: n, Remote: remote[i], Failure: failure})
 	})
 	if err != nil {
-		return err
+		return false, err
 	}
 	cancel()
 	// Bound reporting even when a peer disappears after receiving its
 	// target. Leave one budget for the open and one for private signaling.
-	ctx, finish := timeshim.WithDeadline(ctx, o.Clock, o.Clock.Now().Add(o.Limits.Budget).Add(o.Limits.Budget))
+	ctx, finish := deadline.WithBudget(ctx, o.Clock, o.Limits.Budget, 2)
 	defer finish()
 	var proofs [2][32]byte
-	err = bothTCP(ctx, func(ctx context.Context, i int) error {
-		result, err := o.Signals[i].Read(ctx, tcppath.Result, n)
+	// A canceled endpoint has no proof or local failure when the other
+	// endpoint failed readiness or the active open already failed.
+	readResult := func(ctx context.Context, i int) error {
+		result, err := o.Signals[i].Read(ctx, tcppath.KindResult, n)
 		if err != nil {
 			return err
 		}
+		if r.Failure[i] != "" && r.Failure[i] != result.Failure {
+			return &tcppath.Error{Reason: tcppath.ReasonSignaling, Err: errors.New("changed readiness failure")}
+		}
+		if result.Failure == "" && result.Proof == [32]byte{} && failure == "" &&
+			(r.Modes[i] != tcppath.Passive || r.Failure[1-i] == "") {
+			return &tcppath.Error{Reason: tcppath.ReasonSignaling, Err: errors.New("missing TCP proof")}
+		}
 		r.Failure[i], proofs[i] = result.Failure, result.Proof
 		return nil
-	})
+	}
+	if active := slices.Index(r.Modes[:], tcppath.Active); active >= 0 && failure == "" {
+		// The passive side waits for this notice before sending its result.
+		if err := readResult(ctx, active); err != nil {
+			return false, err
+		}
+		notice := tcppath.Message{Kind: tcppath.KindActiveResult, Round: n, Failure: r.Failure[active]}
+		if err := o.Signals[1-active].Write(ctx, notice); err != nil {
+			return false, err
+		}
+		err = readResult(ctx, 1-active)
+	} else {
+		err = bothTCP(ctx, readResult)
+	}
 	if err != nil {
-		return err
+		return false, err
 	}
 	if failure == "" {
 		failure = firstFailure(r.Failure)
 	}
-	if failure == tcppath.Unsupported {
+	if slices.Contains(r.Failure[:], tcppath.ReasonUnsupported) {
 		more = false
 	}
-	if failure == "" && (proofs[0] == [32]byte{} || subtle.ConstantTimeCompare(proofs[0][:], proofs[1][:]) != 1) {
-		failure = tcppath.Authentication
+	individual := r.Failure
+	if failure == "" && subtle.ConstantTimeCompare(proofs[0][:], proofs[1][:]) != 1 {
+		failure = tcppath.ReasonAuthentication
 		r.Failure = [2]tcppath.Reason{failure, failure}
 	}
 	if failure == "" {
 		if pe := life.Safe("tcp.recheck", func() { err = o.Recheck(ctx, n) }); pe != nil {
-			return pe
+			return false, pe
 		}
 		if err != nil {
-			return err
+			return false, err
 		}
 	}
-	v := tcppath.Message{Kind: tcppath.Verdict, Round: n, Failure: failure, Commit: failure == "", Retry: failure != "" && more}
-	err = bothTCP(ctx, func(ctx context.Context, i int) error { return o.Signals[i].Write(ctx, v) })
+	v := tcppath.Message{Kind: tcppath.KindVerdict, Round: n, Failure: failure, Commit: failure == "", Retry: failure != "" && more}
+	err = bothTCP(ctx, func(ctx context.Context, i int) error {
+		reply := v
+		reply.PeerFailure = individual[1-i]
+		return o.Signals[i].Write(ctx, reply)
+	})
 	r.Committed = err == nil && v.Commit
-	return err
+	return v.Retry, err
 }
 
 func firstFailure(f [2]tcppath.Reason) tcppath.Reason {

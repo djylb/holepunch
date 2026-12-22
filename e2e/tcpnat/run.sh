@@ -3,7 +3,7 @@
 set -euo pipefail
 umask 077
 usage() {
-    echo 'usage: run.sh [mapped|simultaneous|matrix]' >&2
+    echo 'usage: run.sh [mapped|simultaneous|matrix|gap [redial|both]]' >&2
     exit 2
 }
 mode=${1-mapped}
@@ -12,6 +12,9 @@ ports_per_trial=14
 case $mode in
     mapped|simultaneous) (( $# <= 1 )) || usage ;;
     matrix) (( $# == 1 )) || usage ;;
+    gap)
+        (( $# == 1 )) || { (( $# == 2 )) && [[ $2 == redial || $2 == both ]]; } || usage
+        ;;
     reset|silent|stuck|jitter) (( $# == 2 )) || usage ;;
     *) usage ;;
 esac
@@ -30,7 +33,7 @@ GOPROXY=off GOWORK=off GOTOOLCHAIN=local timeout 60 go build -mod=readonly -o "$
 # reaps all descendants on failure, including a peer blocked on a FIFO.
 trial() {
     local limit=30
-    if [[ $mode == matrix ]]; then limit=18; fi
+    if [[ $mode == matrix || $mode == gap ]]; then limit=18; fi
     timeout -k 2s "${limit}s" unshare --net --mount --propagation private --pid --fork --kill-child --mount-proc \
         bash -euo pipefail -s -- "$tmp/test" "$@" <<'ISOLATED'
 testbin=$1
@@ -111,6 +114,11 @@ side() {
     # observation and direct traffic alike, except in the negative control.
     if [[ ${external##*:} != "$port" ]]; then snat=$external; fi
     local direct_rule= blocked= early= allowed=$port
+    if [[ $TCPNAT_MODE == gap && $gw == ga ]]; then
+        # Refuse the early outbound open before conntrack confirms it.
+        # A SYN-ACK from the listening socket must still be able to leave.
+        blocked="iifname \"lan\" ip daddr $other tcp sport $port tcp dport $((start+2)) tcp flags & (syn | ack) == syn counter reject with tcp reset"
+    fi
     if [[ $TCPNAT_MODE == stuck ]]; then
         allowed="{ $port, $((port+7)) }"
         # The gateway keeps refusing the original tuple after its first reset.
@@ -149,6 +157,13 @@ table ip tcpnat {
     }
 }
 RULES
+    if [[ $TCPNAT_MODE == gap && $gw == ga ]]; then
+        # Model a mapping that remains reachable for this peer after reset.
+        in_ns "$gw" nft -f - <<RULES
+add chain ip tcpnat incoming { type nat hook prerouting priority dstnat; policy accept; }
+add rule ip tcpnat incoming iifname "wan" ip saddr $other ip daddr $outer tcp sport $((start+2)) tcp dport $port tcp flags & (syn | ack) == syn counter dnat to $local_ep
+RULES
+    fi
     if [[ $TCPNAT_MODE == mapped && $peer == passive ]]; then
         in_ns "$gw" nft -f - <<RULES
 add chain ip tcpnat incoming { type nat hook prerouting priority dstnat; policy accept; }
@@ -192,6 +207,14 @@ cat /run/{coord,active,passive}.log
 kill -TERM "$link_pid"
 wait "$link_pid"
 cat /run/link.log
+if [[ $TCPNAT_MODE == gap ]]; then
+    # A successful accept precedes the redial. A miss must exercise it.
+    # Extra rejects (for example a SYN-ACK) invalidate the experiment.
+    rejects=2
+    if (( coord_ok && active_ok && passive_ok )); then rejects=1; fi
+    in_ns ga nft -n list chain ip tcpnat forward | grep -F "counter packets $rejects "
+    in_ns ga nft -n list chain ip tcpnat incoming | grep -F "counter packets 1 "
+fi
 if [[ $TCPNAT_MODE == silent || $TCPNAT_MODE == stuck || $TCPNAT_MODE == reset ]]; then
     in_ns gp nft -n list chain ip tcpnat inbound | grep 'counter packets'
 fi
@@ -218,7 +241,7 @@ fi
 ISOLATED
 }
 
-if [[ $mode != matrix ]]; then
+if [[ $mode != matrix && $mode != gap ]]; then
     trial "$mode" "$first_port" "${2-half-rtt}" 5 30
     exit
 fi
@@ -280,23 +303,29 @@ cell() {
         simultaneous/half-rtt|translated/half-rtt|silent/*|stuck/*) ((success>=36)) || failed=1 ;;
         reset/immediate) baseline=$success ;;
         reset/redial) ((success>=36 && success>=baseline+20)) || failed=1 ;;
+        gap/redial) ((success==0)) || failed=1 ;;
+        gap/both) ((success>=36)) || failed=1 ;;
         jitter/single) single=$success ;;
         jitter/multi) ((success>single)) || failed=1 ;;
     esac
 }
 
-cell mapped immediate 0 0
-for nat in simultaneous translated dependent; do
-    for release in immediate half-rtt; do
-        cell "$nat" "$release" 5 5
-        cell "$nat" "$release" 5 30
-        cell "$nat" "$release" 30 5
+if [[ $mode == matrix ]]; then
+    cell mapped immediate 0 0
+    for nat in simultaneous translated dependent; do
+        for release in immediate half-rtt; do
+            cell "$nat" "$release" 5 5
+            cell "$nat" "$release" 5 30
+            cell "$nat" "$release" 30 5
+        done
     done
-done
-for policy in immediate redial listen both; do cell reset "$policy" 5 30; done
-cell silent immediate 5 30
-cell stuck redial 5 30
-cell jitter single 5 30
-cell jitter multi 5 30
+    for policy in immediate redial listen both; do cell reset "$policy" 5 30; done
+    cell silent immediate 5 30
+    cell stuck redial 5 30
+    cell jitter single 5 30
+    cell jitter multi 5 30
+fi
+if [[ ${2-} != both ]]; then cell gap redial 5 80; fi
+if [[ ${2-} != redial ]]; then cell gap both 5 80; fi
 echo "COMPLETE trials=$total elapsed_s=$SECONDS controls_failed=$failed"
 exit "$failed"

@@ -11,7 +11,7 @@ import (
 func TestMain(m *testing.M) { goroutines.VerifyTestMain(m) }
 func TestFraming(t *testing.T) {
 	var b bytes.Buffer
-	want := tcppath.Message{Kind: tcppath.Echo, Sequence: 3}
+	want := tcppath.Message{Kind: tcppath.KindEcho, Sequence: 3}
 	if err := Frame(&b, want); err != nil {
 		t.Fatal(err)
 	}

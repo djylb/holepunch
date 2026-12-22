@@ -97,8 +97,11 @@ go get github.com/djylb/holepunch
 Run [`tcppath.Attempt`](tcppath/example_test.go) at each endpoint and
 `coord.CoordinateTCP` at the coordinator. Use one address family and two
 dedicated private signaling channels per attempt. Give all three calls an
-overall deadline and the same `tcppath.Limits`. Close both channels when
-coordination ends. The library supplies message values. Your callbacks
+overall deadline and the same `tcppath.Limits`. Each `KindStart` includes
+the coordinator's effective limits. A mismatch returns
+`tcppath.ErrLimitsMismatch` before observation. Close both channels when
+coordination ends and discard the signal on any protocol error. The
+library supplies message values. Your callbacks
 choose the encoding, cap frame sizes, handle cancellation and bind messages
 to the authenticated pair and current attempt.
 
@@ -106,6 +109,10 @@ to the authenticated pair and current attempt.
    current gateway lease allows inbound traffic or the operator configured
    an inbound address. If either side has evidence, the coordinator tries
    one active/passive round first. The responder listens if both qualify.
+   The passive endpoint filters by source IP, closes rejected streams and
+   keeps accepting after failed authentication. The coordinator forwards
+   the active outcome in `KindActiveResult` once both targets were issued.
+   An active failure stops the passive wait immediately.
 2. Otherwise, or after an unsuccessful inbound round, both peers dial.
    `Local` supplies a concrete local address per round. Port zero requests a
    fresh port. Use the supplied dial function in `Observe` to authenticate a
@@ -129,15 +136,29 @@ to the authenticated pair and current attempt.
    stream belongs to the caller. Canceling the attempt after handoff leaves
    it open.
 
-Defaults are three simultaneous rounds, three echoes per link, and five
-seconds each for setup and the socket handshake. Negative `Rounds` or
-`Samples` disables that step. Negative `Budget` is invalid.
+Zero values select three simultaneous rounds, three echoes per link and
+five seconds each for setup and the socket handshake. A negative `Rounds`
+or `Samples` disables that step. A negative `Budget` leaves all stage
+deadlines to the calling context. Either endpoint reporting unsupported
+sockets ends the attempt without another round.
+
 `tcppath.Policy` allows five redials after reset or refusal, starting
 at 2 ms and doubling. Negative `Redials` disables them. Negative
-`RedialDelay` removes the wait. Use `DisableListener` for outbound-only
-simultaneous opens. Inspect the returned rounds for the winning mode,
-accepted versus dialed stream, redials and failures. Use `errors.Is` with
-`tcppath.ErrExhausted` and `errors.As` with `*tcppath.Error` for the last cause.
+`RedialDelay` removes the wait. On supported systems the simultaneous
+listener covers the dials and backoffs. After the final dial fails,
+`ListenTail` allows another 20 ms by default. A negative tail leaves
+the wait to the round context. Use `DisableListener` for outbound-only
+opens. In the [early-reset model](e2e/tcpnat/README.md) listening added
+no successes over redialing. A separate test isolates an inbound SYN
+during backoff. Choosing a default for real networks still needs field data.
+
+Inspect `Round.Failure` for local diagnostics and `Round.PeerFailure` for
+the other endpoint's report. A local success can still be uncommitted.
+`errors.Is` detects `tcppath.ErrExhausted`. Use `errors.As` with
+`*tcppath.Error` for the cause. `ReasonObservation` identifies a refusal
+or reset during observation, `ReasonReset` a direct open failure of that
+kind, `ReasonPeer` a peer failure without a local failure, and
+`ReasonSignaling` a signaling or protocol error.
 
 For single rounds use [`tcppath.Connect`](tcppath/example_test.go).
 For custom lifetimes use `tcpsock.Listen` or `tcpsock.NewDialer`. Both
@@ -149,7 +170,7 @@ unless `KeepAlive.Enable` is set. Provide application probes as needed.
 | Platform | Simultaneous open and port ownership |
 | --- | --- |
 | Linux, Android | A listener can accept while dialing. An outbound-only dialer holds a bound socket. Reuse is shared with cooperating sockets. |
-| macOS, iOS | Same listener and dialer choices using address and port reuse. The application controls background execution. |
+| macOS, iOS | Concurrent listening and dialing use address and port reuse. On macOS a process running as the same user can bind the dialer's held port with `SO_REUSEPORT`. The application controls background execution. |
 | Windows | Outbound only for simultaneous opens. Observations and dials share a Winsock reservation. Explicit passive opens still listen. |
 | Other systems | Socket setup returns an error matching `errors.ErrUnsupported`. |
 

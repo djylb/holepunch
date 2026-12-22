@@ -383,7 +383,13 @@ func TestSocketPolicy(t *testing.T) {
 			Local: local, Mode: mode,
 			Sockets: tcpsock.Config{Control: func(network, addr string, raw syscall.RawConn) error {
 				controlled = network == "tcp4" && raw != nil
-				if addr != dst.String() && addr != local.String() {
+				if mode == tcppath.Passive {
+					// Winsock may have assigned the port before Control.
+					got, err := netip.ParseAddrPort(addr)
+					if err != nil || got.Addr() != local.Addr() {
+						t.Errorf("listener address %q, want IP %v", addr, local.Addr())
+					}
+				} else if addr != dst.String() && addr != local.String() {
 					t.Errorf("dial to %s", addr)
 				}
 				return denied
