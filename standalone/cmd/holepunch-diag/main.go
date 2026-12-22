@@ -33,12 +33,16 @@ const pingMagic = "hpdiag1"
 
 const usage = `usage:
   holepunch-diag echo  -server ADDR -pin PIN -id ID
-  holepunch-diag probe -server ADDR -pin PIN -id ID [-count 5] [-interval 500ms]`
+  holepunch-diag probe -server ADDR -pin PIN -id ID [-count 5] [-interval 500ms]
+  holepunch-diag keep  [-network tcp|udp] [-local ADDR:PORT] [-observer HOST:PORT]... [-checker HOST:PORT]... [-router]
+  holepunch-diag checker [-listen ADDR:PORT] [-public IP]`
 
 func main() {
 	cli.Dispatch("holepunch-diag", usage, os.Args[1:], map[string]func([]string) error{
-		"echo":  runEcho,
-		"probe": runProbe,
+		"echo":    runEcho,
+		"probe":   runProbe,
+		"keep":    runKeep,
+		"checker": runChecker,
 	})
 }
 
