@@ -24,7 +24,8 @@ go get github.com/djylb/holepunch
 | --- | --- |
 | Connect two peers over TCP | [TCP rendezvous](#tcp-rendezvous) |
 | Bind a TCP listener and dial from its port | `tcpsock.Listen` and `Endpoint.DialContext` |
-| Request a gateway lease | `portmapper.Mapper.MapTCP` for TCP or `Map` for UDP |
+| Request a gateway lease or an IPv6 firewall opening | `portmapper.Mapper.Open` |
+| Keep a TCP or UDP port open to strangers through a NAT | [`portkeep`](#keep-a-port-open) |
 | Observe a socket with a STUN server of your choice | `stun.QueryTCP` or `stun.Query` |
 | Establish a raw UDP path | `holepunch.Punch` |
 | Run QUIC over the confirmed UDP path | `standalone/quicpath` |
@@ -73,9 +74,10 @@ go get github.com/djylb/holepunch
 | `github.com/djylb/holepunch/coord`          | `CoordinateTCP`, `Host.IntroduceTCP`, UDP pairing and observer configuration    |
 | `github.com/djylb/holepunch/natprobe`       | standalone NAT observer, observer groups and address discovery        |
 | `github.com/djylb/holepunch/plan`           | the planner contract: `Planner` and the values it reads and returns   |
-| `github.com/djylb/holepunch/portmapper`     | UPnP IGD, NAT-PMP and PCP port mapping                                |
+| `github.com/djylb/holepunch/portkeep`       | TCP and UDP ports held open through a NAT, and the reachability check |
+| `github.com/djylb/holepunch/portmapper`     | UPnP IGD, NAT-PMP and PCP port mapping and IPv6 firewall openings     |
 | `github.com/djylb/holepunch/protocol`       | control messages, NAT traits, plans and reasons shared by both sides  |
-| `github.com/djylb/holepunch/stun`           | STUN Binding messages, a client query and a minimal server            |
+| `github.com/djylb/holepunch/stun`           | STUN Binding messages, client queries and minimal servers             |
 | `github.com/djylb/holepunch/tcppath`        | authenticated TCP attempts, round diagnostics and single opens |
 | `github.com/djylb/holepunch/tcpsock`        | same-port TCP listeners and outgoing connections |
 | `github.com/djylb/holepunch/udpsock`        | UDP socket helpers: ICMP error reports, TTL / hop limit, truncation   |
@@ -176,13 +178,48 @@ unless `KeepAlive.Enable` is set. Provide application probes as needed.
 
 An observation is evidence of a mapping to one destination. It does not
 prove that another peer can connect. For an explicit gateway lease, keep
-the release function from `MapTCP` and call it before closing the listener.
+the `portmapper.Lease` and close it before the listener.
 Use separate leases for TCP and UDP even when the port numbers match.
 
 For a standard STUN endpoint, call `stun.QueryTCP` sequentially on the same
-connection. You can serve this protocol yourself with `stun.ServeTCPConn`.
-The library never selects a third-party TCP server or starts periodic
-queries on its own. Close the stream on a failed transaction.
+connection. You can serve this protocol yourself with
+`stun.ServerConfig.ServeTCP`. The library never selects a third-party TCP
+server on its own; `stun.DefaultTCPServers` lists public ones to pass on,
+and only `portkeep` queries periodically. Close the stream on a failed transaction.
+
+### Keep a port open
+
+`portkeep` binds one local port, listens on it and keeps connections or
+flows from the same port to STUN servers alive, so that the NAT keeps the
+port mapped. Two observers are in use at a time and failed ones are replaced.
+
+```go
+port, err := portkeep.ListenTCP(ctx, portkeep.Config{
+	Network:   holepunch.SystemNetwork(),
+	Observers: stun.DefaultTCPServers(),
+	Checkers:  []string{checkerAddr}, // runs a portkeep.Checker
+})
+if err != nil {
+	return err
+}
+defer func() { _ = port.Close() }()
+go serve(port) // a net.Listener
+for {
+	state, changed := port.State()
+	log.Println(state.Outside, state.Reachable)
+	select {
+	case <-changed:
+	case <-ctx.Done():
+		return nil
+	}
+}
+```
+
+`State.Reachable` is true only after a `portkeep.Checker`, at an address the
+port never contacted, got in and arrived at this very port. Many NATs map
+the port and still admit nobody else: it is then false. Without a checker it
+is unknown. `ListenUDP` does the same for a `net.PacketConn`, and
+`Config.Mapper` adds a mapping in the router.
 
 ### Pair two UDP peers on the server
 
@@ -398,7 +435,8 @@ The `standalone` module builds three commands:
 
 - `holepunchd`: TLS control server with coordinator and NAT observer;
 - `holepunch`: TCP forwarding over QUIC on the punched path;
-- `holepunch-diag`: connectivity diagnostics.
+- `holepunch-diag`: connectivity diagnostics, among them `keep` and
+  `checker` to try whether a NAT lets strangers in.
 
 ```bash
 git clone https://github.com/djylb/holepunch
