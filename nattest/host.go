@@ -43,6 +43,7 @@ type Host struct {
 	ports        [2]map[uint16]*binding // [0] IPv4, [1] IPv6
 	conns        map[*conn]struct{}
 	pipes        map[*PipeConn]struct{}
+	tcp          tcpHost
 	rng          *rand.Rand // ephemeral ports
 	bindFail     map[string]*failRule
 	writeFail    map[string]*failRule
@@ -366,6 +367,10 @@ func (h *Host) unbind(c *conn) {
 // the queue of a closed socket.
 func (h *Host) deliver(p *packet) {
 	n := h.n
+	if p.tcp != nil {
+		h.deliverTCP(p)
+		return
+	}
 	size := uint64(len(p.data))
 	why := dropNoSocket
 	i := 0
@@ -475,10 +480,11 @@ func (h *Host) LookupNetIP(ctx context.Context, network, host string) ([]netip.A
 // Stats returns a snapshot of the host's counters.
 func (h *Host) Stats() HostStats { return h.stats.snapshot(h.n) }
 
-// OpenSockets returns the number of sockets that are not closed, for leak
-// assertions.
+// OpenSockets returns the number of UDP sockets, TCP endpoints and TCP
+// connections that are not closed, for leak assertions.
 func (h *Host) OpenSockets() int {
 	h.mu.RLock()
-	defer h.mu.RUnlock()
-	return len(h.conns)
+	udp := len(h.conns)
+	h.mu.RUnlock()
+	return udp + h.tcp.open()
 }

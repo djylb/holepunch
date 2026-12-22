@@ -16,7 +16,7 @@ import (
 var exportedAPI = []string{
 	// types
 	"DropStats", "ExitPolicy", "Filtering", "Host", "HostStats", "IPv6Config", "IPv6Mode",
-	"LinkConfig", "Mapping", "MappingInfo", "NAT", "NATConfig", "NATStats", "NetStats",
+	"LinkConfig", "Mapping", "MappingInfo", "NAT", "NATConfig", "NATStats", "NetStats", "TCPConn", "TCPEndpoint",
 	"Classifier", "Conn", "Network", "Option", "PipeConfig", "PipeConn", "PortAlloc", "Route", "ScanDefense", "SocketStats",
 	// constants
 	"ADF", "ADM", "APDF", "APDM", "EIF", "EIM", "Identity", "NAT66", "NPTv6", "NoNAT",
@@ -30,15 +30,18 @@ var exportedAPI = []string{
 	"DropStats.Total", "ExitPolicy.String", "Filtering.String", "IPv6Mode.String",
 	"Mapping.String", "PortAlloc.String",
 	"Host.Addrs", "Host.Crash", "Host.FailBinds", "Host.FailWrites", "Host.InterfaceAddrs",
-	"Host.Listen", "Host.ListenPacket", "Host.ListenUDP", "Host.LookupNetIP", "Host.MarkHandover",
+	"Host.Listen", "Host.ListenPacket", "Host.ListenTCP", "Host.ListenUDP", "Host.LookupNetIP", "Host.MarkHandover",
 	"Host.OpenSockets", "Host.OutboundAddr", "Host.Stats",
-	"NAT.Blackhole", "NAT.DropUpstream", "NAT.ExpireAll", "NAT.ExternalIPs", "NAT.Host", "NAT.Mappings", "NAT.NAT",
+	"NAT.Blackhole", "NAT.DropUpstream", "NAT.ExpireAll", "NAT.ExternalIPs", "NAT.Forward", "NAT.Host", "NAT.Mappings", "NAT.NAT",
 	"NAT.Rebind", "NAT.SetLink", "NAT.Stats",
 	"Network.Close", "Network.Dump", "Network.NAT", "Network.Pipe", "Network.PublicHost",
 	"Network.SetDNS", "Network.Stats",
 	"PipeConn.Blackhole", "PipeConn.Close", "PipeConn.Cut", "PipeConn.LocalAddr", "PipeConn.Read",
 	"PipeConn.RemoteAddr", "PipeConn.SetDeadline", "PipeConn.SetDelay", "PipeConn.SetReadDeadline",
 	"PipeConn.SetWriteDeadline", "PipeConn.Write",
+	"TCPConn.Close", "TCPConn.LocalAddr", "TCPConn.Read", "TCPConn.RemoteAddr", "TCPConn.SetDeadline",
+	"TCPConn.SetLinger", "TCPConn.SetReadDeadline", "TCPConn.SetWriteDeadline", "TCPConn.Write",
+	"TCPEndpoint.Accept", "TCPEndpoint.Addr", "TCPEndpoint.Close", "TCPEndpoint.DialContext", "TCPEndpoint.LocalAddr",
 }
 
 func TestExportedAPI(t *testing.T) {

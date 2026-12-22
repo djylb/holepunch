@@ -45,7 +45,7 @@ func (nat *NAT) outbound(p *packet) outcome {
 	if hairpin && !nat.cfg.Hairpin {
 		return dropLocked(dropNoHairpin)
 	}
-	m, why := nat.mapOut(f, p.src, p.dst, now)
+	m, why := nat.mapOut(f, p.tcp != nil, p.src, p.dst, now)
 	if m == nil {
 		return dropLocked(why)
 	}
@@ -58,7 +58,7 @@ func (nat *NAT) outbound(p *packet) outcome {
 	p.ttl--
 	nat.cnt.out++
 	var inspect *classFlow
-	if !hairpin && nat.cfg.Classifier != nil {
+	if !hairpin && p.tcp == nil && nat.cfg.Classifier != nil {
 		var pass bool
 		if pass, inspect = nat.classifyLocked(p.src, p.dst, now); !pass {
 			// Cut beyond the device, after it mapped the packet (Classifier).

@@ -77,8 +77,8 @@ func (h *Host) FailBinds(purpose string, n int) {
 }
 
 // Crash closes every socket and every pipe end of the host at once, as if
-// its process died: blocked calls return net.ErrClosed and pipe peers read
-// EOF after the one-way delay. The host can open sockets again afterwards,
+// its process died: blocked calls return net.ErrClosed, pipe peers read EOF
+// after the one-way delay and TCP peers see a reset. The host can open sockets again afterwards,
 // like a restarted process.
 func (h *Host) Crash() {
 	h.mu.Lock()
@@ -97,6 +97,7 @@ func (h *Host) Crash() {
 	for _, p := range pipes {
 		_ = p.Close()
 	}
+	h.tcp.crash()
 }
 
 // MarkHandover marks the open socket bound to local as handed over to the

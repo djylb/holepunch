@@ -178,9 +178,9 @@ func (nat *NAT) newFam(v6 bool, mode famMode) *natFam {
 		mapping: c.Mapping, filtering: c.Filtering, alloc: c.PortAlloc, routes: routeRules(c.Routes), step: c.PortStep,
 		lo: int(c.PortRange[0]), hi: int(c.PortRange[1]),
 		byKey:  make(map[mapKey]*mapEntry),
-		byExt:  make(map[netip.AddrPort]*mapEntry),
-		used:   make(map[netip.Addr]*portBitmap),
-		cursor: make(map[netip.Addr]int),
+		byExt:  make(map[extEP]*mapEntry),
+		used:   make(map[extIP]*portBitmap),
+		cursor: make(map[extIP]int),
 	}
 }
 
@@ -289,11 +289,18 @@ func (nat *NAT) Rebind(ext []netip.Addr) {
 			next = []netip.Addr{n.allocAddr(nat.parent, f.v6)}
 		}
 		nat.flushLocked(f)
+		static := f.staticLocked()
+		for _, m := range static {
+			nat.removeLocked(m)
+		}
 		clear(f.used)
 		clear(f.cursor)
 		f.ext = next
 		for _, a := range next {
 			n.register(nat.parent, a, nat)
+		}
+		for _, m := range static {
+			nat.forwardLocked(f, m.ext.Port(), m.key, n.now())
 		}
 	}
 }
@@ -344,6 +351,9 @@ type MappingInfo struct {
 	// Permits lists the remote endpoints the mapping has sent to within
 	// MappingTimeout, sorted: the filter state of ADF and APDF.
 	Permits []netip.AddrPort `json:"permits,omitempty"`
+	// TCP is set for a mapping of TCP segments, which have a port space of
+	// their own.
+	TCP bool `json:"tcp,omitempty"`
 }
 
 // Mappings returns the live mappings, sorted by internal endpoint, remote and
@@ -358,7 +368,7 @@ func (nat *NAT) Mappings() []MappingInfo {
 	for e := nat.lru.Front(); e != nil; e = e.Next() {
 		m := e.Value.(*mapEntry)
 		mi := MappingInfo{
-			Internal: m.in, External: m.ext, Remote: m.remote,
+			Internal: m.in, External: m.ext, Remote: m.remote, TCP: m.key.tcp,
 			Created: n.wall(m.created), LastOut: n.wall(m.lastOut), Out: m.nOut, In: m.nIn,
 		}
 		if m.nIn > 0 {

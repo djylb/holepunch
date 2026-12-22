@@ -1,6 +1,6 @@
 // Package nattest is an in-process NAT simulator for deterministic
-// end-to-end tests of UDP hole punching: no real sockets, no root privileges
-// and no dependence on the machine's network.
+// end-to-end tests of UDP hole punching and of ports held open: no real
+// sockets, no root privileges and no dependence on the machine's network.
 //
 // Stability: experimental. The package is not covered by semantic versioning.
 //
@@ -37,6 +37,7 @@
 // creates state on every device it gets through, so a low-TTL packet opens the
 // local NAT without reaching the peer), link impairments, loss beyond a device
 // toward chosen destinations after it mapped the packet ([NAT.DropUpstream]),
+// port forwardings ([NAT.Forward]),
 // an outbound protocol classifier that cuts a flow whose first five datagrams
 // hold no STUN message ([Classifier]), destination-dependent paths with a
 // translation of their own, proxies among them ([NATConfig].Routes), scan
@@ -48,6 +49,13 @@
 // every packet a host sends, per socket and therefore per session: the first
 // byte, the length and the byte offsets that never changed — STUN messages
 // apart, with the flows they opened.
+//
+// [Host.ListenTCP] opens a TCP port that listens and dials, like
+// tcpsock.Endpoint. Its segments cross the same NAT tables as datagrams, in a
+// port space of their own and with the same MappingTimeout, so that filters,
+// expiry, address changes and blackholes act on real connections. The model
+// has no retransmission besides that of the opening SYN, no congestion
+// control and no simultaneous open: a connection that loses a segment stalls.
 //
 // # Scheduling and concurrency
 //

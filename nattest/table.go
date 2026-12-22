@@ -26,6 +26,7 @@ type mapKey struct {
 	exit  netip.Addr
 	rport uint16
 	path  uint8
+	tcp   bool
 }
 
 // pathRule is how one path through a device translates: the device's own
@@ -56,10 +57,10 @@ type natFam struct {
 	nextLAN   uint64
 
 	byKey  map[mapKey]*mapEntry
-	byExt  map[netip.AddrPort]*mapEntry
-	used   map[netip.Addr]*portBitmap // external ports held by mappings
-	cursor map[netip.Addr]int         // Sequential cursor per external IP
-	rr     int                        // RoundRobin position
+	byExt  map[extEP]*mapEntry
+	used   map[extIP]*portBitmap // external ports held by mappings
+	cursor map[extIP]int         // Sequential cursor per external IP
+	rr     int                   // RoundRobin position
 
 	noise portNoise
 }
@@ -109,7 +110,8 @@ type mapEntry struct {
 	// bounded under a scan; a reply beyond them takes a mapping of its own.
 	aliases []mapKey
 
-	elem *list.Element // position in NAT.lru
+	elem   *list.Element // position in NAT.lru; nil for a static one
+	static bool          // set by NAT.Forward: no timeout, no filter
 }
 
 func (f *natFam) isExternal(a netip.Addr) bool {
@@ -155,7 +157,7 @@ func (f *natFam) toInternal(ep netip.AddrPort) netip.AddrPort {
 }
 
 func (nat *NAT) expired(m *mapEntry, now time.Duration) bool {
-	return nat.timeout >= 0 && now-m.refresh >= nat.timeout
+	return !m.static && nat.timeout >= 0 && now-m.refresh >= nat.timeout
 }
 
 // fresh reports whether state last refreshed at t is still within
@@ -172,15 +174,18 @@ func (nat *NAT) removeLocked(m *mapEntry) {
 			delete(f.byKey, k)
 		}
 	}
-	if f.byExt[m.ext] == m {
-		delete(f.byExt, m.ext)
+	ep := extEP{m.ext, m.key.tcp}
+	if f.byExt[ep] == m {
+		delete(f.byExt, ep)
 	}
 	if f.mode == modeTranslate {
-		if b := f.used[m.ext.Addr()]; b != nil {
+		if b := f.used[extIP{m.ext.Addr(), m.key.tcp}]; b != nil {
 			b.clear(m.ext.Port())
 		}
 	}
-	nat.lru.Remove(m.elem)
+	if !m.static {
+		nat.lru.Remove(m.elem)
+	}
 }
 
 // purgeExpiredLocked removes expired mappings. The LRU list is ordered by
@@ -221,8 +226,8 @@ func (nat *NAT) flushLocked(f *natFam) {
 
 // keyOut is the mapping key of an outbound packet from src to dst, and the
 // exit address the destination selects (PerDestIP), if any.
-func (nat *NAT) keyOut(f *natFam, src, dst netip.AddrPort) (mapKey, netip.Addr) {
-	key := mapKey{in: src}
+func (nat *NAT) keyOut(f *natFam, tcp bool, src, dst netip.AddrPort) (mapKey, netip.Addr) {
+	key := mapKey{in: src, tcp: tcp}
 	var exit netip.Addr
 	if f.mode == modeTranslate {
 		key.path = nat.pathOf(dst.Addr())
@@ -243,8 +248,8 @@ func (nat *NAT) keyOut(f *natFam, src, dst netip.AddrPort) (mapKey, netip.Addr) 
 }
 
 // mapOut finds or creates the mapping for an outbound packet from src to dst.
-func (nat *NAT) mapOut(f *natFam, src, dst netip.AddrPort, now time.Duration) (*mapEntry, dropReason) {
-	key, exit := nat.keyOut(f, src, dst)
+func (nat *NAT) mapOut(f *natFam, tcp bool, src, dst netip.AddrPort, now time.Duration) (*mapEntry, dropReason) {
+	key, exit := nat.keyOut(f, tcp, src, dst)
 	if m := f.byKey[key]; m != nil {
 		if !nat.expired(m, now) {
 			return m, dropNone
@@ -260,12 +265,12 @@ func (nat *NAT) mapOut(f *natFam, src, dst netip.AddrPort, now time.Duration) (*
 			exit = nat.chooseExit(f, src)
 		}
 		nat.realizeNoise(f, now)
-		port, ok := nat.allocPort(f, f.rule(key.path).alloc, exit, src.Port(), now)
+		port, ok := nat.allocPort(f, f.rule(key.path).alloc, extIP{exit, tcp}, src.Port(), now)
 		if !ok {
 			return nil, dropNoPort
 		}
 		m.ext = netip.AddrPortFrom(exit, port)
-		f.bitmap(exit).set(port)
+		f.bitmap(extIP{exit, tcp}).set(port)
 		if key.rip.IsValid() {
 			m.remote = netip.AddrPortFrom(key.rip, key.rport)
 		}
@@ -275,7 +280,7 @@ func (nat *NAT) mapOut(f *natFam, src, dst netip.AddrPort, now time.Duration) (*
 		m.ext = netip.AddrPortFrom(f.nptOut(src.Addr()), src.Port())
 	}
 	f.byKey[key] = m
-	f.byExt[m.ext] = m
+	f.byExt[extEP{m.ext, tcp}] = m
 	m.elem = nat.lru.PushFront(m)
 	nat.cnt.created++
 	for nat.lru.Len() > nat.cfg.MaxMappings {
@@ -347,10 +352,15 @@ func (nat *NAT) refreshOut(m *mapEntry, dst netip.AddrPort, now time.Duration) {
 		}
 		m.permCap = max(64, 2*len(m.perm))
 	}
-	nat.lru.MoveToFront(m.elem)
+	if !m.static {
+		nat.lru.MoveToFront(m.elem)
+	}
 }
 
 func (nat *NAT) permits(f *natFam, m *mapEntry, src netip.AddrPort, now time.Duration) bool {
+	if m.static {
+		return true
+	}
 	switch f.rule(m.key.path).filtering {
 	case EIF, Open:
 		return true
@@ -366,7 +376,7 @@ func (nat *NAT) permits(f *natFam, m *mapEntry, src netip.AddrPort, now time.Dur
 // acceptInLocked filters an inbound packet whose destination is an external
 // endpoint of f and, when it passes, rewrites p.dst to the internal endpoint.
 func (nat *NAT) acceptInLocked(f *natFam, p *packet, now time.Duration) dropReason {
-	m := f.byExt[p.dst]
+	m := f.byExt[extEP{p.dst, p.tcp != nil}]
 	if m != nil && nat.expired(m, now) {
 		nat.removeLocked(m)
 		nat.cnt.expired++
@@ -389,7 +399,7 @@ func (nat *NAT) acceptInLocked(f *natFam, p *packet, now time.Duration) dropReas
 	nat.trackInLocked(f, m, p.src)
 	m.nIn++
 	m.lastIn = now
-	if nat.cfg.RefreshOnInbound {
+	if nat.cfg.RefreshOnInbound && !m.static {
 		m.refresh = now
 		if _, ok := m.perm[p.src]; ok {
 			m.perm[p.src] = now
@@ -416,7 +426,7 @@ func (nat *NAT) trackInLocked(f *natFam, m *mapEntry, src netip.AddrPort) {
 	if r := f.rule(m.key.path); f.mode != modeTranslate || r.mapping == EIM || r.proxy || len(m.aliases) >= nat.cfg.MaxMappings {
 		return
 	}
-	key, _ := nat.keyOut(f, m.in, src)
+	key, _ := nat.keyOut(f, m.key.tcp, m.in, src)
 	if key == m.key || f.byKey[key] != nil {
 		return
 	}

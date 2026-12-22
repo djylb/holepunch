@@ -12,7 +12,20 @@ func (b *portBitmap) get(p uint16) bool { return b[p>>6]&(1<<(p&63)) != 0 }
 func (b *portBitmap) set(p uint16)      { b[p>>6] |= 1 << (p & 63) }
 func (b *portBitmap) clear(p uint16)    { b[p>>6] &^= 1 << (p & 63) }
 
-func (f *natFam) bitmap(ip netip.Addr) *portBitmap {
+// extIP and extEP are an external address and endpoint in the port space of
+// one transport.
+type (
+	extIP struct {
+		ip  netip.Addr
+		tcp bool
+	}
+	extEP struct {
+		ep  netip.AddrPort
+		tcp bool
+	}
+)
+
+func (f *natFam) bitmap(ip extIP) *portBitmap {
 	b := f.used[ip]
 	if b == nil {
 		b = new(portBitmap)
@@ -21,14 +34,14 @@ func (f *natFam) bitmap(ip netip.Addr) *portBitmap {
 	return b
 }
 
-// free reports whether ext:port is held neither by a mapping nor by port
-// noise at network time now. Port 0 never comes up: ranges and pools start at
+// free reports whether ext:port is held neither by a mapping nor, for UDP,
+// by port noise at network time now. Port 0 never comes up: ranges and pools start at
 // 1 (NATConfig.normalized).
-func (f *natFam) free(ext netip.Addr, port uint16, now time.Duration) bool {
+func (f *natFam) free(ext extIP, port uint16, now time.Duration) bool {
 	if b := f.used[ext]; b != nil && b.get(port) {
 		return false
 	}
-	return !f.noise.holds(netip.AddrPortFrom(ext, port), now)
+	return ext.tcp || !f.noise.holds(netip.AddrPortFrom(ext.ip, port), now)
 }
 
 // wrap folds x into [lo, hi].
@@ -39,7 +52,7 @@ func (f *natFam) wrap(x int) int {
 
 // allocPort picks an external port on ext by strategy alloc for a mapping
 // of an internal endpoint with port want; nat.mu is held.
-func (nat *NAT) allocPort(f *natFam, alloc PortAlloc, ext netip.Addr, want uint16, now time.Duration) (uint16, bool) {
+func (nat *NAT) allocPort(f *natFam, alloc PortAlloc, ext extIP, want uint16, now time.Duration) (uint16, bool) {
 	inRange := int(want) >= f.lo && int(want) <= f.hi
 	switch alloc.kind() {
 	case Preserve:
@@ -70,7 +83,7 @@ func (nat *NAT) allocPort(f *natFam, alloc PortAlloc, ext netip.Addr, want uint1
 // seqNext advances the Sequential cursor of ext. The cursor starts at a
 // seeded random port, as on real devices, so that tests cannot rely on a
 // fixed first port.
-func (nat *NAT) seqNext(f *natFam, ext netip.Addr, now time.Duration) (uint16, bool) {
+func (nat *NAT) seqNext(f *natFam, ext extIP, now time.Duration) (uint16, bool) {
 	c, ok := f.cursor[ext]
 	if !ok {
 		c = f.lo + nat.rng.IntN(f.hi-f.lo+1)
@@ -86,7 +99,7 @@ func (nat *NAT) seqNext(f *natFam, ext netip.Addr, now time.Duration) (uint16, b
 // step's orbit is exhausted (a step that shares a factor with the range size
 // visits only part of it), it falls back to single steps so that a free port
 // is found whenever one exists.
-func (nat *NAT) walk(f *natFam, ext netip.Addr, start int, now time.Duration) (uint16, bool) {
+func (nat *NAT) walk(f *natFam, ext extIP, start int, now time.Duration) (uint16, bool) {
 	size := f.hi - f.lo + 1
 	c := start
 	for range size {
@@ -107,7 +120,7 @@ func (nat *NAT) walk(f *natFam, ext netip.Addr, start int, now time.Duration) (u
 // randomFree draws free ports uniformly from [lo, hi]. After a bounded number
 // of misses it scans from a random offset, which keeps a nearly full range
 // fast and still finds the last free port.
-func (nat *NAT) randomFree(f *natFam, ext netip.Addr, lo, hi int, now time.Duration) (uint16, bool) {
+func (nat *NAT) randomFree(f *natFam, ext extIP, lo, hi int, now time.Duration) (uint16, bool) {
 	size := hi - lo + 1
 	for range 64 {
 		c := lo + nat.rng.IntN(size)
@@ -208,7 +221,7 @@ func (nat *NAT) realizeNoise(f *natFam, now time.Duration) {
 		f.noise.expire(t)
 		ext := f.ext[nat.rng.IntN(len(f.ext))]
 		want := uint16(defaultPortLo + nat.rng.IntN(defaultPortHi-defaultPortLo+1))
-		if port, ok := nat.allocPort(f, f.alloc, ext, want, t); ok {
+		if port, ok := nat.allocPort(f, f.alloc, extIP{ip: ext}, want, t); ok {
 			f.noise.add(netip.AddrPortFrom(ext, port), t+hold)
 			nat.cnt.noiseAllocs++
 		}

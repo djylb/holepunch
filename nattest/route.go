@@ -16,7 +16,7 @@ const (
 	actDeliver                     // queue on a socket of p.host
 )
 
-// packet is one UDP datagram on its way through the network. Every NAT it
+// packet is one UDP datagram or TCP segment on its way through the network. Every NAT it
 // crosses rewrites its addresses. A packet has exactly one owner at a time
 // (the goroutine processing it, the scheduler heap or a socket's queue), so
 // it needs no lock; it returns to the pool when it is read or dropped.
@@ -24,7 +24,8 @@ type packet struct {
 	src, dst netip.AddrPort
 	ttl      int
 	data     []byte
-	buf      []byte // pooled backing array of data
+	tcp      *segment // nil for a datagram
+	buf      []byte   // pooled backing array of data
 
 	act   action
 	realm *realm
@@ -58,7 +59,7 @@ func (p *packet) clone() *packet {
 
 func (p *packet) release() {
 	p.data = nil
-	p.realm, p.nat, p.host = nil, nil, nil
+	p.realm, p.nat, p.host, p.tcp = nil, nil, nil, nil
 	packetPool.Put(p)
 }
 
