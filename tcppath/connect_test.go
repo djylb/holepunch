@@ -98,8 +98,8 @@ func TestActiveWithoutObservation(t *testing.T) {
 		},
 		Exchange: func(ctx context.Context, local netip.AddrPort, dial tcppath.DialFunc) (netip.AddrPort, func() error, error) {
 			remote := address(ln.Addr())
-			if _, err := dial(ctx, remote); err == nil || local.Port() != 0 {
-				t.Error("silently selected a port for observation")
+			if local.Port() == 0 {
+				t.Error("did not reserve a port")
 			}
 			return remote, nil, nil
 		},
@@ -322,7 +322,7 @@ func TestOptions(t *testing.T) {
 		{Mode: tcppath.Active, Local: loopback(), Authenticate: identity},
 		{Mode: tcppath.Active, Local: loopback(), Exchange: unexpected},
 		{Mode: tcppath.Active, Exchange: unexpected, Authenticate: identity},
-		{Mode: tcppath.Simultaneous, Local: loopback(), Exchange: unexpected, Authenticate: identity},
+		{Mode: tcppath.Simultaneous, Exchange: unexpected, Authenticate: identity},
 		{Local: loopback(), Exchange: unexpected, Authenticate: identity},
 	} {
 		if c, err := tcppath.Connect(ctx, opts); err == nil || c != nil {
@@ -383,7 +383,7 @@ func TestSocketPolicy(t *testing.T) {
 			Local: local, Mode: mode,
 			Sockets: tcpsock.Config{Control: func(network, addr string, raw syscall.RawConn) error {
 				controlled = network == "tcp4" && raw != nil
-				if mode != tcppath.Passive && addr != dst.String() {
+				if addr != dst.String() && addr != local.String() {
 					t.Errorf("dial to %s", addr)
 				}
 				return denied

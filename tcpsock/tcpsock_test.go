@@ -275,8 +275,17 @@ func TestCanceled(t *testing.T) {
 
 func TestInvalidAddresses(t *testing.T) {
 	e := listen(t, loopback())
-	if _, err := NewDialer(t.Context(), loopback()); err == nil {
-		t.Fatal("NewDialer accepted port zero")
+	d, err := NewDialer(t.Context(), loopback())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	if d.LocalAddr().Port() == 0 {
+		t.Fatal("missing assigned port")
+	}
+	if ln, err := net.ListenTCP("tcp4", net.TCPAddrFromAddrPort(d.LocalAddr())); err == nil {
+		ln.Close()
+		t.Fatal("port not held")
 	}
 	for _, addr := range []netip.AddrPort{
 		{}, netip.AddrPortFrom(netip.IPv4Unspecified(), 1), netip.AddrPortFrom(netip.IPv6Unspecified(), 1),

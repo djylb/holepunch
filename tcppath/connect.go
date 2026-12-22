@@ -1,7 +1,6 @@
-// Package tcppath makes one authenticated TCP connection using a candidate
-// supplied by the application's existing signaling channel. The application
-// agrees on TCP roles in advance, independently of authentication roles.
-// No probes or separate discovery service are required.
+// Package tcppath establishes authenticated TCP paths over private signaling.
+// Attempt coordinates evidence, fresh ports and measured releases with the
+// coordinator. Connect runs one round with application-defined signaling.
 package tcppath
 
 import (
@@ -9,25 +8,25 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"time"
 
 	"github.com/djylb/holepunch/internal/life"
 	"github.com/djylb/holepunch/internal/netaddr"
 	"github.com/djylb/holepunch/tcpsock"
+	"github.com/djylb/timeshim"
 )
 
 // Mode selects how the local TCP stack opens the connection.
 type Mode uint8
 
 const (
-	// Active dials a Passive peer. With port zero, Exchange must supply
-	// an authorized candidate without dialing an observer.
+	// Active dials a Passive peer.
 	Active Mode = iota + 1
 	// Passive listens before Exchange. Port zero selects a free port
 	// shared by the listener and observation connections.
 	Passive
-	// Simultaneous dials another Simultaneous peer without listening.
-	// Both sides need explicit ports. Success depends on timing and
-	// support for simultaneous open along the path.
+	// Simultaneous aligns both dials using the signaling path.
+	// Policy controls listening and redials.
 	Simultaneous
 )
 
@@ -39,10 +38,10 @@ type DialFunc = func(context.Context, netip.AddrPort) (net.Conn, error)
 type Options struct {
 	// Sockets applies one policy to listening, observation and peer dials.
 	Sockets tcpsock.Config
+	Policy  Policy
 
 	// Local specifies a concrete, unzoned global unicast or loopback IP.
-	// Private addresses are allowed. Use a dedicated nonzero
-	// port for same-port observation unless Passive selects it for you.
+	// Private addresses are allowed. Port zero reserves a free port before Exchange.
 	// A failed bind never falls back to a different port.
 	Local netip.AddrPort
 	Mode  Mode
@@ -75,114 +74,80 @@ type Options struct {
 // the returned connection and canceling ctx no longer affects it.
 // Any error, including a callback panic or failed release, aborts handoff.
 func Connect(ctx context.Context, opts Options) (net.Conn, error) {
-	if life.IsNil(ctx) || opts.Exchange == nil || opts.Authenticate == nil {
-		return nil, errors.New("tcppath: context, Exchange and Authenticate are required")
-	}
-	if err := life.Cause(ctx); err != nil {
-		return nil, err
-	}
-	opts.Local = netaddr.Unmap(opts.Local)
-	switch {
-	case !netaddr.TCPPeerIP(opts.Local.Addr()):
-		return nil, errors.New("tcppath: invalid local IP")
-	case opts.Mode < Active || opts.Mode > Simultaneous:
-		return nil, errors.New("tcppath: invalid mode")
-	case opts.Mode == Simultaneous && opts.Local.Port() == 0:
-		return nil, errors.New("tcppath: simultaneous open requires a nonzero local port")
-	}
+	r := connectRound(ctx, opts, opts.bind, 0)
+	return r.conn, r.err
+}
 
-	observations := life.New(ctx)
-	raw, release, err := open(ctx, opts, observations)
-	var conn net.Conn
+type binder func(context.Context) (port, error)
+
+func connectRound(ctx context.Context, o Options, bind binder, budget time.Duration) (r opened) {
 	defer func() {
-		if err == nil {
-			return
-		}
-		if raw != nil {
-			_ = raw.Close()
-		}
-		if !life.IsNil(conn) && conn != raw {
-			_ = life.Safe("tcppath.close", func() { _ = conn.Close() })
+		if r.err != nil {
+			r.err = &Error{classify(r.err, Socket), r.err}
 		}
 	}()
-	if err == nil && ctx.Err() == nil {
-		conn, err = opts.authenticate(ctx, raw)
+	if life.IsNil(ctx) || o.Exchange == nil || o.Authenticate == nil || o.Policy.Clock != nil && life.IsNil(o.Policy.Clock) {
+		return opened{err: errors.New("invalid context, callbacks or clock")}
+	}
+	if err := life.Cause(ctx); err != nil {
+		return opened{err: err}
+	}
+	o.Local = netaddr.Unmap(o.Local)
+	if !netaddr.TCPPeerIP(o.Local.Addr()) || o.Mode < Active || o.Mode > Simultaneous {
+		return opened{err: errors.New("invalid local IP or mode")}
+	}
+	p, err := bind(ctx)
+	if err != nil {
+		return opened{err: err}
+	}
+	o.Local = p.LocalAddr()
+	observations := life.New(ctx)
+	remote, release, err := o.exchange(ctx, p.DialContext, observations)
+	remote = netaddr.Unmap(remote)
+	if err == nil && (!netaddr.TCPPeerIP(remote.Addr()) || !netaddr.TCPDestination(o.Local, remote)) {
+		err = errors.New("invalid peer endpoint")
+	}
+	if err != nil {
+		r.err = &Error{classify(err, Signaling), err}
+	} else if ctx.Err() == nil {
+		if budget > 0 {
+			var cancel context.CancelFunc
+			ctx, cancel = timeshim.WithTimeout(ctx, o.Policy.Clock, budget)
+			defer cancel()
+		}
+		r = o.open(ctx, p, remote)
+	}
+	raw := r.conn
+	if raw != nil && ctx.Err() == nil {
+		r.conn, err = o.authenticate(ctx, raw)
+		if err != nil {
+			r.err = &Error{Authentication, err}
+		}
 	}
 	if release != nil {
 		var cleanup error
 		pe := life.Safe("tcppath.release", func() { cleanup = release() })
-		err = errors.Join(err, cleanup, pe)
+		r.err = errors.Join(r.err, cleanup, pe)
 	}
-	err = errors.Join(err, observations.Close(0), life.Cause(ctx))
-	if err != nil {
-		return nil, err
+	r.err = errors.Join(r.err, observations.Close(-1), p.Close(), life.Cause(ctx))
+	if r.err != nil {
+		if raw != nil {
+			_ = raw.Close()
+		}
+		if !life.IsNil(r.conn) && r.conn != raw {
+			closeStream(r.conn)
+		}
+		r.conn = nil
 	}
-	return conn, nil
+	return r
 }
+
+func closeStream(c net.Conn) { _ = life.Safe("tcppath.close", func() { _ = c.Close() }) }
 
 func endpoint(a net.Addr) netip.AddrPort { return netaddr.Unmap(netaddr.AddrPortOf(a)) }
 
-func open(ctx context.Context, o Options, observations *life.Group) (raw net.Conn, release func() error, err error) {
-	var ep *tcpsock.Endpoint
-	var dial DialFunc
-	if o.Mode == Passive {
-		ep, err = o.Sockets.Listen(ctx, o.Local)
-		if err != nil {
-			return nil, nil, err
-		}
-		o.Local = ep.LocalAddr()
-		dial = ep.DialContext
-		// Close interrupts Accept. Join the cancellation callback before
-		// handing off the stream, including when Accept raced with Close.
-		closed := make(chan error, 1)
-		stop := context.AfterFunc(ctx, func() { closed <- ep.Close() })
-		defer func() {
-			if stop() {
-				err = errors.Join(err, ep.Close())
-			} else {
-				err = errors.Join(err, <-closed)
-			}
-		}()
-	} else if o.Local.Port() != 0 {
-		// On Windows all opens from this port must share one reservation.
-		d, e := o.Sockets.NewDialer(ctx, o.Local)
-		if e != nil {
-			return nil, nil, e
-		}
-		defer func() { err = errors.Join(err, d.Close()) }()
-		dial = d.DialContext
-	}
-
-	remote, release, err := o.exchange(ctx, dial, observations)
-	if err != nil || ctx.Err() != nil {
-		return nil, release, err
-	}
-	remote = netaddr.Unmap(remote)
-	if !netaddr.TCPPeerIP(remote.Addr()) || !netaddr.TCPDestination(o.Local, remote) {
-		return nil, release, errors.New("tcppath: invalid peer endpoint")
-	}
-	if ep == nil {
-		if dial == nil {
-			raw, err = o.Sockets.DialContext(ctx, o.Local, remote)
-		} else {
-			raw, err = dial(ctx, remote)
-		}
-		return raw, release, err
-	}
-	for {
-		raw, err = ep.Accept()
-		if err != nil || endpoint(raw.RemoteAddr()).Addr() == remote.Addr() {
-			return raw, release, err
-		}
-		_ = raw.Close()
-	}
-}
-
 func (o Options) exchange(ctx context.Context, source DialFunc, observations *life.Group) (remote netip.AddrPort, release func() error, err error) {
 	dial := func(ctx context.Context, dst netip.AddrPort) (net.Conn, error) {
-		if source == nil {
-			return nil, errors.New("tcppath: same-port observation requires a nonzero local port")
-		}
 		if err := life.Cause(observations.Context()); err != nil {
 			return nil, err
 		}
@@ -206,7 +171,7 @@ func (o Options) exchange(ctx context.Context, source DialFunc, observations *li
 }
 
 func (o Options) authenticate(ctx context.Context, raw net.Conn) (conn net.Conn, err error) {
-	// An ephemeral source port was unknown when validating the candidate.
+	// Reject a kernel self-connect before running the handshake.
 	if endpoint(raw.LocalAddr()) == endpoint(raw.RemoteAddr()) {
 		return nil, errors.New("tcppath: self connection")
 	}

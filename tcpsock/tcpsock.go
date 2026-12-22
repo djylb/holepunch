@@ -1,8 +1,7 @@
 // Package tcpsock opens TCP connections from a specific local address.
 // Use Listen for concurrent passive and active opens, NewDialer for multiple
 // outbound connections, or DialContext for a single connection.
-// A simultaneous open depends on both TCP stacks and on the timing of
-// the peers' SYNs.
+// Coordinate simultaneous opens over a measured signaling path.
 //
 // Linux and Darwin use SO_REUSEADDR and SO_REUSEPORT. Choose a dedicated
 // port: the kernel can distribute connections among cooperating listeners
@@ -19,9 +18,11 @@ import (
 	"net/netip"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/djylb/holepunch/internal/life"
 	"github.com/djylb/holepunch/internal/netaddr"
+	"github.com/djylb/netmon"
 )
 
 // Endpoint is a TCP listener that can also dial from its listening address.
@@ -40,17 +41,25 @@ type Endpoint struct {
 var _ net.Listener = (*Endpoint)(nil)
 
 type binding struct {
-	local   netip.AddrPort
-	control func(string, string, syscall.RawConn) error
-	release func() error
+	keepAlive net.KeepAliveConfig
+	local     netip.AddrPort
+	control   func(string, string, syscall.RawConn) error
+	release   func() error
 }
 
 // Config applies a host socket policy to all TCP opens, including the
-// listener and every dial from a shared port. The zero value uses OS defaults.
+// listener and every dial from a shared port. The zero value disables keepalives.
 type Config struct {
+	// Interface pins sockets to this egress interface before Control runs.
+	// Failure to bind is fatal.
+	Interface string
+	// KeepAlive enables and configures system probes on accepted and dialed
+	// streams. Leave Enable false when the application probes the path.
+	KeepAlive net.KeepAliveConfig
+
 	// Control runs after port sharing is configured and before binding.
 	// Like net.Dialer.Control it receives tcp4 or tcp6 and the remote
-	// address for a dial, or the local address for a listener. It may run
+	// address for a dial, or the local address for a listener or Unix port holder. It may run
 	// concurrently. Do not retain or close the socket. An error aborts
 	// this open without retrying on an uncontrolled socket.
 	//
@@ -63,7 +72,17 @@ type Config struct {
 }
 
 func (cfg Config) prepare(local netip.AddrPort, shared bool) (binding, error) {
+	var bind netmon.Control
+	if cfg.Interface != "" {
+		var err error
+		bind, err = netmon.BindInterface(cfg.Interface)
+		if err != nil {
+			return binding{}, err
+		}
+	}
 	b, err := prepare(local, shared)
+	b.keepAlive = cfg.KeepAlive
+	b.control = netmon.JoinControls(b.control, bind)
 	if err != nil || cfg.Control == nil {
 		return b, err
 	}
@@ -92,9 +111,9 @@ type Dialer struct {
 	endpoint *Endpoint
 }
 
-// NewDialer requires a concrete local unicast IP and a nonzero port.
-// Windows reserves the port until Close. Linux and Darwin bind only when
-// dialing and do not reserve the port. The context controls setup only.
+// NewDialer holds a concrete local unicast address until Close. Port zero
+// selects a free port. On Unix a bound socket holds it without listening.
+// Windows uses a runtime reservation. The context controls setup only.
 // The caller must close the dialer.
 func NewDialer(ctx context.Context, local netip.AddrPort) (*Dialer, error) {
 	return Config{}.NewDialer(ctx, local)
@@ -106,11 +125,12 @@ func (cfg Config) NewDialer(ctx context.Context, local netip.AddrPort) (*Dialer,
 	if err := checkLocal(ctx, local); err != nil {
 		return nil, err
 	}
-	if local.Port() == 0 {
-		return nil, errors.New("tcpsock: need a nonzero local port")
-	}
 	b, err := cfg.prepare(local, true)
 	if err != nil {
+		return nil, err
+	}
+	if err := b.hold(); err != nil {
+		_ = b.release()
 		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
@@ -149,7 +169,7 @@ func (cfg Config) Listen(ctx context.Context, local netip.AddrPort) (*Endpoint, 
 	if err != nil {
 		return nil, err
 	}
-	lc := net.ListenConfig{Control: b.control}
+	lc := net.ListenConfig{Control: b.control, KeepAlive: -1, KeepAliveConfig: b.keepAlive}
 	// Keep the listener and outbound sockets on plain TCP. Some Linux
 	// kernels cannot share a port across MPTCP and TCP sockets.
 	lc.SetMultipathTCP(false)
@@ -181,6 +201,11 @@ func (e *Endpoint) LocalAddr() netip.AddrPort { return e.local }
 
 // Addr returns the listening address as a *net.TCPAddr.
 func (e *Endpoint) Addr() net.Addr { return net.TCPAddrFromAddrPort(e.LocalAddr()) }
+
+// SetDeadline limits Accept without releasing the port or affecting dials.
+func (e *Endpoint) SetDeadline(t time.Time) error {
+	return e.listener.(*net.TCPListener).SetDeadline(t)
+}
 
 // Accept waits for an incoming connection. The caller owns the connection.
 func (e *Endpoint) Accept() (net.Conn, error) {
@@ -270,7 +295,7 @@ func (b binding) dial(ctx context.Context, remote netip.AddrPort) (net.Conn, err
 	if !unicast(remote.Addr()) || !netaddr.TCPDestination(b.local, remote) {
 		return nil, fmt.Errorf("tcpsock: invalid destination %v for %v", remote, b.local)
 	}
-	d := net.Dialer{Control: b.control}
+	d := net.Dialer{Control: b.control, KeepAlive: -1, KeepAliveConfig: b.keepAlive}
 	d.SetMultipathTCP(false)
 	c, err := d.DialTCP(ctx, networkFor(b.local), b.local, remote)
 	if err != nil {

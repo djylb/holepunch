@@ -31,12 +31,35 @@ func ExampleConnect() {
 			intro, err := app.Observe(ctx, c)
 			return intro.Remote, nil, err
 		}
-		// Active needs a dedicated nonzero port to observe. Its Passive
-		// peer may use port zero to let the listener choose one.
+		// Port zero reserves a port before Exchange in all modes.
 		return tcppath.Connect(ctx, tcppath.Options{
 			Local: local, Mode: mode,
 			Exchange: exchange, Authenticate: app.AuthenticatePeer,
 		})
 	}
 	_ = connect
+}
+
+// The application authenticates both kinds of connection and supplies
+// a private signal dedicated to this pairing.
+func ExampleAttempt() {
+	type application interface {
+		Register(context.Context, uint16, net.Conn) error
+		Verify(context.Context, uint16, net.Conn) (net.Conn, [32]byte, error)
+	}
+	open := func(ctx context.Context, app application, signal tcppath.Signal, local netip.Addr, observer netip.AddrPort, inbound bool) (net.Conn, []tcppath.Round, error) {
+		return tcppath.Attempt(ctx, tcppath.AttemptOptions{
+			Signal: signal, Reachable: inbound,
+			Local: func(uint16) netip.AddrPort { return netip.AddrPortFrom(local, 0) },
+			Observe: func(ctx context.Context, n uint16, _ netip.AddrPort, dial tcppath.DialFunc) (func() error, error) {
+				c, err := dial(ctx, observer)
+				if err != nil {
+					return nil, err
+				}
+				return nil, app.Register(ctx, n, c)
+			},
+			Authenticate: app.Verify,
+		})
+	}
+	_ = open
 }

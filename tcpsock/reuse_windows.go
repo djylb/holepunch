@@ -94,3 +94,5 @@ func portError(op string, err error) error {
 	}
 	return os.NewSyscallError(op, err)
 }
+
+func (*binding) hold() error { return nil }

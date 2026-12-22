@@ -1,80 +1,61 @@
-# TCP across two isolated NAT gateways
+# TCP across isolated gateways
 
-Run `./e2e/tcpnat/run.sh` from the repository root. Ordinary Go test runs
-skip the fixture. Use a Linux test environment that already allows network,
-mount and PID namespaces, private mounts and network administration. The
-script needs Bash, coreutils, grep, util-linux, iproute2, sysctl, nftables, kernel
-bridge, veth and NAT support, and Go with the module dependencies cached.
-It builds offline and never requests privileges.
+Run `./e2e/tcpnat/run.sh mapped` or `./e2e/tcpnat/run.sh simultaneous`
+from the repository root on a Linux test machine. The script needs Bash,
+coreutils, grep, awk, util-linux, iproute2, sysctl, nftables, Go with the
+module cache populated, TAP, bridge, veth and NAT support. The caller must
+already have network administration and namespace privileges.
 
-The switch, two gateways, two private peers and coordinator live in fresh
-network namespaces. The switch has no uplink. Both gateways share an isolated
-IPv4 subnet with the coordinator, so the two observed sources satisfy the
-host's private address pairing policy. Only the passive gateway forwards an
-inbound port. Its static mapping changes the port and matches its outbound
-observation. The active gateway uses outbound SNAT.
+Each trial has private mount, PID and network namespaces, fresh conntrack
+tables and an isolated switch with no uplink. A TAP link adds 5 ms each way
+between gateways. The coordinator is on the first gateway's side. The
+gateways and coordinator share a private subnet. Control delay is injected
+separately on the private signaling pipes. Echoes incur a round trip and
+target delivery incurs a one-way delay.
 
-Each peer receives fresh test tokens and its authorized candidate through
-a private FIFO. The coordinator authenticates two dedicated same-port TCP
-observations and calls `Host.IntroduceTCP`. Both peers authenticate the direct
-stream, then the coordinator verifies both observation EOFs. The runner waits
-for the coordinator to exit and deletes its link before releasing the peers
-to exchange and verify a 32 KiB request and transformed response.
+Both endpoints use `tcppath.Attempt`. The coordinator runs
+`coord.CoordinateTCP` and checks dedicated observation sockets with
+`Host.IntroduceTCP`. A successful trial requires matching authentication
+proofs, observation EOFs and a verified 32 KiB bidirectional transfer with
+half-closes after the coordinator exits and its link is removed.
 
-Run `./e2e/tcpnat/run.sh simultaneous` to use outbound SNAT on both
-gateways with no forwarded port. Both peers then dial using `Simultaneous`
-and the same ports used for observation. This checks two port-preserving
-Linux gateways. Results can depend on timing and connection tracking.
+## Matrix
 
-For a single attempt, only the final script PASS covers the whole fixture.
-The private PID and mount namespaces bound the lifetime of child processes
-and namespace handles, including on timeout.
-
-## Success-rate matrix
-
-Run in Bash from the repository root with the Linux permissions above.
-The optional count defaults to 20 attempts per cell. The command prints
-the log path and saves all attempts and summaries outside the checkout.
+Run once with a separate log outside the checkout.
 
 ```bash
 set -eo pipefail
 log=$(mktemp)
 echo "$log"
-./e2e/tcpnat/run.sh matrix 20 2>&1 | tee "$log" | grep --line-buffered -E '^(SUMMARY|INCOMPLETE|COMPLETE) '
+./e2e/tcpnat/run.sh matrix 2>&1 | tee "$log" | grep --line-buffered -E '^(SUMMARY|INCOMPLETE|COMPLETE) '
 ```
 
-The 19 cells give 380 attempts at the default count. The mapped baseline
-uses the usual active/passive fixture without injected delay. Each of the
-other three configurations runs both release policies with active/passive
-control delays of 5/5, 5/30 and 30/5 ms one way. Both peers dial and neither
-gateway forwards an inbound port.
+There are 27 cells and 1,200 attempts. Each cell has 40 trials except
+destination-dependent mapping with 60. Two trials run concurrently with
+one Go processor per process. Each uses a distinct block of 14 ports,
+a two-second socket budget and an 18-second outer timeout. The matrix
+stops launching trials after 30 minutes. Setup, signaling and authentication
+errors invalidate the run. Ordinary refusal, reset or timeout after a
+verified introduction on both sides counts as a miss. All attempts and
+exit codes are logged, including misses.
 
-| Configuration | Outbound source ports |
-| --- | --- |
-| `simultaneous` | Both gateways preserve the local port. |
-| `translated` | Both gateways assign different fixed ports, stable across destinations. |
-| `dependent` | Both gateways use different ports for the observer and the peer. Both peer-specific SNAT counters must register traffic. |
+| Gateway behavior | Variants | Required successes |
+| --- | --- | --- |
+| Explicit inbound mapping | One passive peer, no delays | 40 |
+| Port preservation or stable translation | Immediate and compensated at 5/5, 5/30 and 30/5 ms | At least 36 per compensated cell |
+| Destination-dependent translation | Same six cases, both direct SNAT counters checked | 0 |
+| Reset on early SYN | Neither option, redial, listen, both | Redial at least 36 and at least 20 more than neither |
+| Silent drop | No compensation, first reverse SYN also dropped to exercise kernel retransmission | At least 36 |
+| Original tuple refused | First round must fail, second uses fresh ports | At least 36 second-round successes |
+| Echo jitter | One sample versus minimum of three | Three samples must win more trials |
 
-The coordinator measures each control RTT with a FIFO ping and echo,
-adding the configured delay in each direction in user space. It schedules
-both introductions from a common start. With `immediate` each introduction
-takes just its one-way delay. With `half-rtt` the faster side also waits
-half the measured RTT difference. Logs include both RTTs, target delays and
-actual FIFO write times in active/passive order. The TCP paths receive no
-artificial delay. This measures control timing on an isolated Linux bridge.
+The last four rows use 5/30 ms. The jitter test independently adds 30–69 ms
+to half of the faster side's echoes in expectation. The reset, silent and
+refused-tuple cases use no compensation. The stable and dependent controls
+disable both listening and redialing to isolate timing. All delay calculations
+come from the coordinator. These counts describe the modeled gateways only.
 
-The script builds once. Each attempt gets fresh namespaces, conntrack
-tables, processes, tickets and a distinct block of seven ports. The matrix
-uses a two-second connection budget per role and an eight-second outer
-timeout per attempt. It stops launching attempts after eight minutes.
-The build has a separate one-minute timeout.
-
-A success requires all three tests to pass, including peer authentication,
-observation shutdown and verified bidirectional transfer after coordinator
-removal. A `miss` requires both peers to report direct dial refusal, reset
-or timeout after checking their introductions. These attempts print Go test
-failures and count as zero successes. Skips, setup errors and unexpected
-failures stop the matrix with a nonzero exit. Use only complete `SUMMARY`
-lines for rates. A complete run also exits nonzero if mapped has any miss
-or the destination-dependent control succeeds. The other simultaneous-open
-rates have no pass threshold.
+For a shared bottleneck experiment the internal link also accepts
+`-delay`, `-rate` (bits per second per direction) and `-loss` (drop every
+Nth frame). Run it only inside a private test network with TAP devices
+named left and right. Use a separate traffic driver for each policy.

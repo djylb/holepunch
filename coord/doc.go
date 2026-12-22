@@ -1,5 +1,5 @@
 // Package coord pairs authenticated signaling channels and coordinates their
-// UDP hole punch. Create one [Host] with [NewHost]. Supply an authorization
+// UDP and TCP hole punches. Create one [Host] with [NewHost]. Supply an authorization
 // policy and the addresses or listener groups to announce. The host owns the
 // observer registry, the listeners it opens and the lifetime of each pair.
 // A Base socket supplied by the caller is borrowed until [Host.Close].
@@ -16,6 +16,7 @@
 // actually received in initiator, responder order. A local QUIC handshake
 // and application confirmation are separate events at each endpoint.
 //
+// [CoordinateTCP] schedules rounds for two tcppath.Attempt calls.
 // [Host.IntroduceTCP] exchanges candidates from dedicated, authenticated
 // TCP observation connections. For TCP alone, set [HostConfig.NoObserver]
 // and deliver the results over the application's private signaling channel.
