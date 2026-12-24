@@ -13,7 +13,6 @@ import (
 	"github.com/djylb/holepunch"
 	"github.com/djylb/holepunch/internal/life"
 	"github.com/djylb/holepunch/portmapper"
-	"github.com/djylb/holepunch/protocol"
 	"github.com/djylb/holepunch/tcpsock"
 )
 
@@ -46,8 +45,11 @@ type Config struct {
 	// above before the port is used, which the way out then shares.
 	Mapper *portmapper.Mapper
 
-	// Policy selects the methods and the lease of the opening.
-	Policy protocol.PortMappingPolicy
+	// Request says how to ask for the opening: under which description, for
+	// which external port, with which methods. Its Network and Internal are
+	// those of the port. A Claim, State.Claim of an earlier run, is used until
+	// the opening is made.
+	Request portmapper.Request
 
 	// Observers are STUN servers as host:port, in order of preference, for
 	// the port's own transport. The first two are used at a time, so that

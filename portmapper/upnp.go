@@ -160,6 +160,9 @@ func (p *upnpProbe) create(ctx context.Context, to target, lease time.Duration) 
 			}
 		}
 		um := &upnpMapping{svc: svc, to: to, lease: uint32(lease / time.Second)}
+		if to.claim.Method == protocol.PortMapUPnP {
+			um.shown, um.learned = to.claim.Description, true
+		}
 		err := um.take(ctx, to.external)
 		if isTaken(err) && !to.exact {
 			err = um.take(ctx, randomPort())
@@ -186,7 +189,7 @@ func (p *upnpProbe) create(ctx context.Context, to target, lease time.Duration) 
 // one. A gateway may cut the description or replace it.
 func (um *upnpMapping) ours(held Mapping) bool {
 	return um.toUs(held) && (um.learned && held.Description == um.shown ||
-		held.Description != "" && strings.HasPrefix(upnpMappingDescription, held.Description))
+		held.Description != "" && strings.HasPrefix(um.to.description, held.Description))
 }
 
 // toUs reports whether held leads to the target. Of a gateway that names
@@ -280,6 +283,12 @@ func (um *upnpMapping) renew(ctx context.Context) (netip.AddrPort, time.Duration
 		return netip.AddrPort{}, 0, fmt.Errorf("upnp renew: %w", err)
 	}
 	return netip.AddrPortFrom(ext, um.external), time.Duration(um.lease) * time.Second, nil
+}
+
+func (um *upnpMapping) sign(c *Claim) {
+	if c.Description = um.to.description; um.learned {
+		c.Description = um.shown
+	}
 }
 
 // remove deletes the mapping unless the gateway shows another one in its

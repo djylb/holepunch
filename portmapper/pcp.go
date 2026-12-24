@@ -202,7 +202,9 @@ func pcpCreate(ctx context.Context, open opener, server netip.AddrPort, client n
 		return nil, info, nil, err
 	}
 	p := &pcpMapping{open: open, server: server, client: client, to: to, lifetime: uint32(lease / time.Second)}
-	_, _ = rand.Read(p.nonce[:]) // never fails since Go 1.24
+	if p.nonce = to.claim.Nonce; to.claim.Method != protocol.PortMapPCP {
+		_, _ = rand.Read(p.nonce[:]) // never fails since Go 1.24
+	}
 	resp, out, err := p.request(ctx, netip.AddrPortFrom(netip.Addr{}, to.external), p.lifetime)
 	if err != nil {
 		if out == unanswered {
@@ -257,6 +259,8 @@ func (p *pcpMapping) renew(ctx context.Context) (netip.AddrPort, time.Duration, 
 	p.external = resp.external
 	return p.external, time.Duration(resp.lifetime) * time.Second, nil
 }
+
+func (p *pcpMapping) sign(c *Claim) { c.Nonce = p.nonce }
 
 // remove deletes the mapping: a MAP request with lifetime 0 and the
 // mapping's nonce (RFC 6887, section 15).

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/djylb/holepunch/nattest"
+	"github.com/djylb/holepunch/portmapper"
 	"github.com/djylb/holepunch/protocol"
 	"github.com/djylb/holepunch/stun"
 )
@@ -283,6 +284,31 @@ func TestRouterPortChange(t *testing.T) {
 			t.Fatalf("after the change %+v, before %+v", s, first)
 		}
 		w.await(k, "new verdict", checked)
+	})
+}
+
+// TestRouterClaim: the port's description, external port and leftover go into
+// the request, and the State has the claim to store, until Close.
+func TestRouterClaim(t *testing.T) {
+	simulate(t, func(t *testing.T, w *world, network string) {
+		t.Helper()
+		router := w.n.NAT(patient(nattest.PortRestricted()))
+		gateway, _ := w.serveNATPMP(router, func(uint16) uint16 { return 8123 })
+		h := router.Host()
+		cfg := w.config(h)
+		cfg.Mapper = w.mapper(h, func() netip.Addr { return gateway })
+		cfg.Request = portmapper.Request{Description: "test", ExternalPort: 8123, Exact: true}
+		k := w.keep(network, cfg)
+		s := w.await(k, "opening", func(s State) bool { return s.Router.External.IsValid() })
+		if s.Claim.External != s.Router.External || s.Claim.Network != network || s.Claim.Internal != s.Local || s.Router.External.Port() != 8123 {
+			t.Fatalf("claim %+v, state %+v", s.Claim, s)
+		}
+		if err := k.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if s, _ = k.State(); s.Claim != (portmapper.Claim{}) {
+			t.Fatalf("after Close: %+v", s.Claim)
+		}
 	})
 }
 

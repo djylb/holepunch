@@ -1,0 +1,149 @@
+package portmapper
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/netip"
+
+	"github.com/djylb/holepunch/protocol"
+)
+
+// Claim names an opening across runs of a program: [Lease.Claim] returns it,
+// and Request.Claim and [Mapper.Remove] accept it. The zero value names none.
+// Claims can be compared and survive encoding/json. Whoever has the Claim of
+// a PCP opening can remove that opening from this host, so do not publish it.
+type Claim struct {
+	Method  protocol.PortMapMethod `json:"method"`
+	Network string                 `json:"network"`
+	// Internal and External are the two ends of the opening.
+	Internal netip.AddrPort `json:"internal"`
+	External netip.AddrPort `json:"external"`
+	// Gateway is the gateway that has the opening, invalid when UPnP found a
+	// device without knowing the gateway.
+	Gateway netip.Addr `json:"gateway"`
+	// Local is the address of this host the opening was asked for from. It
+	// differs from Internal's for another device.
+	Local netip.Addr `json:"local"`
+	// Description is what the UPnP gateway shows as the opening's name.
+	Description string `json:"description"`
+	// Nonce is the one PCP knows the opening by.
+	Nonce [12]byte `json:"nonce"`
+}
+
+func (op *opening) claim() Claim {
+	c := Claim{
+		Method: op.info.Method, Network: op.to.port.proto.network(), Internal: op.info.Internal, External: op.info.External,
+		Gateway: op.way.gw, Local: op.way.local,
+	}
+	op.live.sign(&c)
+	return c
+}
+
+// fits reports whether the opening to asks for is the claimed one. A gateway
+// that has it under another external port would give that port again.
+func (c Claim) fits(way route, to target) bool {
+	return c.Network == to.port.proto.network() && c.Internal == to.internal() && c.Gateway == way.gw && c.External.Port() == to.external
+}
+
+// target returns what the claimed opening opens.
+func (c Claim) target() (target, error) {
+	to := target{
+		addr: c.Internal.Addr(), port: mappedPort{number: c.Internal.Port()}, external: c.External.Port(), exact: true,
+		device: c.Local != c.Internal.Addr(), description: c.Description, claim: c,
+	}
+	switch c.Network {
+	case "tcp":
+		to.port.proto = tcp
+	case "udp":
+		to.port.proto = udp
+	}
+	if to.port.proto == 0 || to.port.number == 0 || to.external == 0 || !to.addr.IsValid() || to.addr.IsUnspecified() || !c.Local.IsValid() || c.Local.Is6() != to.addr.Is6() ||
+		c.Method != protocol.PortMapUPnP && !c.Gateway.IsValid() {
+		return target{}, errors.New("portmapper: invalid Claim")
+	}
+	return to, nil
+}
+
+// Remove removes the opening c names, which an earlier Lease left behind. It
+// returns nil once the opening is known to be gone, and an error when the
+// gateway cannot be asked, when it refuses, or when it does not show that the
+// opening is the claimed one: the same internal address and port and, for
+// UPnP, the same description. It works from another address of this host too,
+// but many gateways then refuse. Remove takes up to Config.DiscoverTimeout
+// plus twice Config.AttemptTimeout. Do not use it for an open Lease.
+func (m *Mapper) Remove(ctx context.Context, c Claim) error {
+	return m.call(ctx, "portmapper.Remove", func(ctx context.Context) error {
+		tctx, cancel := context.WithTimeout(ctx, m.cfg.DiscoverTimeout+2*m.cfg.AttemptTimeout)
+		defer cancel()
+		err := m.removeClaim(tctx, c)
+		if err != nil && ctx.Err() != nil {
+			return m.ctxErr(ctx)
+		}
+		return err
+	})
+}
+
+func (m *Mapper) removeClaim(ctx context.Context, c Claim) error {
+	to, err := c.target()
+	if err != nil {
+		return err
+	}
+	way := route{local: c.Local, gw: c.Gateway}
+	if gw, err := m.lookupGateway(ctx, c.Local); err != nil || gw != c.Gateway {
+		// Perhaps no longer an address of this host.
+		if local, err := m.outbound(ctx, to.ipv6()); err == nil {
+			way.local = local
+		}
+	}
+	server := netip.AddrPortFrom(way.gw, m.pcpPort)
+	switch c.Method {
+	case protocol.PortMapPCP:
+		return (&pcpMapping{open: m.openRequest, server: server, client: way.local, nonce: c.Nonce, to: to, external: c.External}).remove(ctx)
+	case protocol.PortMapNATPMP:
+		if to.addr != way.local {
+			return fmt.Errorf("nat-pmp delete: %s is not this host's address any more", to.addr)
+		}
+		return (&natpmpMapping{open: m.openRequest, server: server, client: way.local, to: to}).remove(ctx)
+	case protocol.PortMapUPnP:
+		return m.removeUPnP(ctx, way, to)
+	}
+	return fmt.Errorf("portmapper: unknown method %q in the Claim", c.Method)
+}
+
+// removeUPnP looks for the claimed opening in every service of the gateway.
+func (m *Mapper) removeUPnP(ctx context.Context, way route, to target) error {
+	if to.ipv6() {
+		p, err := m.upnpProbe(ctx, way, to)
+		if err != nil {
+			return err
+		}
+		return (&pinhole{svc: p.services[0], to: to}).remove(ctx)
+	}
+	services, err := m.upnpServices(ctx, way, false)
+	if err != nil {
+		return err
+	}
+	gone := false
+	var errs multiError
+	for _, svc := range services {
+		um := &upnpMapping{svc: svc, to: to, shown: to.description, learned: true}
+		held, err := svc.lookup(ctx, mappedPort{to.port.proto, to.external})
+		switch {
+		case upnpCode(err) == upnpErrNoEntry || err == nil && !um.toUs(held):
+			gone = true // as far as this service knows
+			continue
+		case err == nil && !um.ours(held):
+			return fmt.Errorf("upnp delete: %s has another description, %q", held.Internal, held.Description)
+		case err == nil:
+			if err = svc.deletePortMapping(ctx, to.external, to.port.proto); err == nil {
+				return nil
+			}
+		}
+		errs = append(errs, err)
+	}
+	if gone {
+		return nil // the other services are not in use
+	}
+	return errs
+}

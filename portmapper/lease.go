@@ -25,6 +25,8 @@ type liveMapping interface {
 	// renew refreshes the mapping and returns its external address and the
 	// lifetime the gateway granted now.
 	renew(ctx context.Context) (netip.AddrPort, time.Duration, error)
+	// sign adds to c what shows that the mapping is this one.
+	sign(c *Claim)
 }
 
 // Lease is one opening in the gateway. It is renewed until it or its Mapper
@@ -36,6 +38,7 @@ type Lease struct {
 
 	mu      sync.Mutex
 	info    protocol.PortMappingInfo // guarded by mu
+	claim   Claim                    // guarded by mu
 	changed chan struct{}            // guarded by mu; closed when info changes
 
 	ctx    context.Context // child of the group's context; cancelled when release starts
@@ -46,9 +49,9 @@ type Lease struct {
 	err  error
 }
 
-func newLease(m *Mapper, live liveMapping, info protocol.PortMappingInfo) *Lease {
+func newLease(m *Mapper, op *opening) *Lease {
 	ctx, cancel := context.WithCancel(m.g.Context())
-	return &Lease{m: m, live: live, granted: info, info: info, changed: make(chan struct{}), ctx: ctx, cancel: cancel, done: make(chan struct{})}
+	return &Lease{m: m, live: op.live, granted: op.info, info: op.info, claim: op.claim(), changed: make(chan struct{}), ctx: ctx, cancel: cancel, done: make(chan struct{})}
 }
 
 // permanentCheck stands for the lifetime of a mapping that has none, a
@@ -133,6 +136,15 @@ func (l *Lease) Info() (info protocol.PortMappingInfo, changed <-chan struct{}) 
 	return l.info, l.changed
 }
 
+// Claim returns what a later run needs to take the opening over, or to remove
+// it, if this one ends without closing the Lease. It can change whenever Info
+// does. Store it then, as JSON for example.
+func (l *Lease) Claim() Claim {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.claim
+}
+
 // update records what a renewal brought. granted is zero when it failed or
 // the mapping is permanent; the lifetime then stays as it was.
 func (l *Lease) update(external netip.AddrPort, granted time.Duration) {
@@ -147,6 +159,9 @@ func (l *Lease) update(external netip.AddrPort, granted time.Duration) {
 		return
 	}
 	l.info = next
+	if external.IsValid() {
+		l.claim.External = external
+	}
 	close(l.changed)
 	l.changed = make(chan struct{})
 }

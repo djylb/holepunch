@@ -218,6 +218,8 @@ func (nm *natpmpMapping) renew(ctx context.Context) (netip.AddrPort, time.Durati
 	return external, time.Duration(lifetime) * time.Second, nil
 }
 
+func (*natpmpMapping) sign(*Claim) {} // the gateway goes by the address of the request
+
 // remove deletes the mapping: a map request with lifetime 0 and suggested
 // external port 0 (RFC 6886, section 3.4).
 func (nm *natpmpMapping) remove(ctx context.Context) error {

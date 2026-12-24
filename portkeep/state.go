@@ -4,6 +4,7 @@ import (
 	"net/netip"
 	"time"
 
+	"github.com/djylb/holepunch/portmapper"
 	"github.com/djylb/holepunch/protocol"
 )
 
@@ -27,6 +28,9 @@ type State struct {
 	// router, what is kept open there leads to a port the router does not
 	// forward.
 	Router protocol.PortMappingInfo
+	// Claim is that of the opening. Store it, and hand it to the next run in
+	// Config.Request, which then takes over what a crash left behind.
+	Claim portmapper.Claim
 	// Observer is the server Observed comes from.
 	Observer string
 	// Generation counts the changes of Outside.
@@ -59,7 +63,7 @@ type State struct {
 
 // same reports whether nothing worth telling differs.
 func (s *State) same(o *State) bool {
-	return s.Outside == o.Outside && s.Observed == o.Observed && s.Other == o.Other && s.Local == o.Local && s.Router == o.Router &&
+	return s.Outside == o.Outside && s.Observed == o.Observed && s.Other == o.Other && s.Local == o.Local && s.Router == o.Router && s.Claim == o.Claim &&
 		s.Observer == o.Observer && s.Generation == o.Generation && s.Checked.Equal(o.Checked) &&
 		s.Fixed == o.Fixed && s.Reachable == o.Reachable &&
 		sameError(s.Err, o.Err) && sameError(s.RouterErr, o.RouterErr) && sameError(s.CheckErr, o.CheckErr)

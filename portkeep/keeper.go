@@ -78,13 +78,15 @@ type keeper struct {
 	past    *probe // the one before, until the next
 	replies map[netip.Addr]reply
 	epoch   uint64 // counts the changes that make a verdict void
+
+	claim portmapper.Claim // until it is used; only keepRouter's, one of which runs at a time
 }
 
 func newKeeper(cfg Config, network string) *keeper {
 	return &keeper{
 		cfg: cfg, network: network, g: life.New(context.Background()),
 		check: make(chan struct{}, 1), changed: make(chan struct{}), state: State{Err: errStarting},
-		replies: make(map[netip.Addr]reply),
+		replies: make(map[netip.Addr]reply), claim: cfg.Request.Claim,
 	}
 }
 
@@ -247,13 +249,17 @@ func (k *keeper) keepRouter(ctx context.Context, local netip.AddrPort, ready cha
 	if ip := local.Addr(); k.cfg.Mapper == nil || ip.IsLoopback() || ip.Is4() && netaddr.Public(ip) {
 		return
 	}
+	req := k.cfg.Request
+	req.Network, req.Internal = k.network, local
 	for {
 		began := time.Now()
-		lease, err := k.cfg.Mapper.Open(ctx, portmapper.Request{Network: k.network, Internal: local, Policy: k.cfg.Policy})
+		req.Claim = k.claim
+		lease, err := k.cfg.Mapper.Open(ctx, req)
 		if err != nil {
-			k.setRouter(protocol.PortMappingInfo{}, err)
+			k.setRouter(protocol.PortMappingInfo{}, portmapper.Claim{}, err)
 			first()
 		} else {
+			k.claim = portmapper.Claim{}
 			k.holdLease(ctx, lease, first)
 		}
 		if ctx.Err() != nil || time.Since(began) < routerRetry && !sleep(ctx, routerRetry) {
@@ -270,10 +276,10 @@ func (k *keeper) holdLease(ctx context.Context, lease *portmapper.Lease, reporte
 	for {
 		info, changed := lease.Info()
 		if !info.External.IsValid() {
-			k.setRouter(protocol.PortMappingInfo{}, errors.New("portkeep: the router's opening ran out"))
+			k.setRouter(protocol.PortMappingInfo{}, portmapper.Claim{}, errors.New("portkeep: the router's opening ran out"))
 			return
 		}
-		k.setRouter(info, nil)
+		k.setRouter(info, lease.Claim(), nil)
 		reported()
 		select {
 		case <-changed:
@@ -283,9 +289,9 @@ func (k *keeper) holdLease(ctx context.Context, lease *portmapper.Lease, reporte
 	}
 }
 
-func (k *keeper) setRouter(info protocol.PortMappingInfo, err error) {
+func (k *keeper) setRouter(info protocol.PortMappingInfo, claim portmapper.Claim, err error) {
 	k.update(func(s *State) {
-		s.Router, s.RouterErr = info, err
+		s.Router, s.Claim, s.RouterErr = info, claim, err
 		s.Outside = outside(s)
 	})
 }

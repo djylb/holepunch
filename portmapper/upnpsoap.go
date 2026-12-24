@@ -174,7 +174,7 @@ func mappingArgs(ext uint16, to target, lease uint32) [][2]string {
 		{"NewInternalPort", strconv.Itoa(int(to.port.number))},
 		{"NewInternalClient", to.addr.String()},
 		{"NewEnabled", "1"},
-		{"NewPortMappingDescription", upnpMappingDescription},
+		{"NewPortMappingDescription", to.description},
 		{"NewLeaseDuration", strconv.FormatUint(uint64(lease), 10)},
 	}
 }

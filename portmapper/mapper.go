@@ -148,6 +148,16 @@ type Request struct {
 	// device's behalf. PCP does so with its THIRD_PARTY option and UPnP by
 	// naming the device. Many gateways refuse either.
 	OtherDevice bool
+	// Description is what a UPnP gateway shows as the name of the opening.
+	// It also tells the opening from what others made for the same port, so
+	// keep it the same from one run to the next. Empty means "holepunch".
+	Description string
+	// Claim is that of an opening an earlier Lease left behind, as after a
+	// crash, or the zero value. When the opening is for the same Internal and
+	// the same gateway, Open takes it over. Otherwise Open removes it where it
+	// can, as [Mapper.Remove] does, and opens anew. Either way it suggests the
+	// external port of before if ExternalPort is zero.
+	Claim Claim
 	// Policy selects the methods and the lease, as for [Mapper.Map]. NAT-PMP
 	// cannot open IPv6 addresses or other devices and is left out for them.
 	Policy protocol.PortMappingPolicy
@@ -155,11 +165,12 @@ type Request struct {
 
 // Open asks the gateway for the opening req describes and keeps it renewed
 // until the Lease or the Mapper is closed. ctx bounds the setup only. Open
-// has the time bounds and errors of [Mapper.Map]. The caller owns the socket
+// has the time bounds and errors of [Mapper.Map]; a Claim can take it twice
+// Config.AttemptTimeout more. The caller owns the socket
 // behind req.Internal and should close the Lease before it. TCP and UDP may
 // share a port number. Open each transport only once per internal endpoint.
 func (m *Mapper) Open(ctx context.Context, req Request) (*Lease, error) {
-	to := target{addr: req.Internal.Addr(), port: mappedPort{number: req.Internal.Port()}, external: req.ExternalPort, exact: req.Exact, device: req.OtherDevice}
+	to := target{addr: req.Internal.Addr(), port: mappedPort{number: req.Internal.Port()}, external: req.ExternalPort, exact: req.Exact, device: req.OtherDevice, description: req.Description, claim: req.Claim}
 	switch req.Network {
 	case "tcp":
 		to.port.proto = tcp
@@ -167,6 +178,9 @@ func (m *Mapper) Open(ctx context.Context, req Request) (*Lease, error) {
 		to.port.proto = udp
 	default:
 		return nil, fmt.Errorf("portmapper: unknown network %q", req.Network)
+	}
+	if to.external == 0 && req.Claim.Network == req.Network {
+		to.external = req.Claim.External.Port()
 	}
 	if req.Exact && to.ipv6() && req.ExternalPort != 0 && req.ExternalPort != req.Internal.Port() {
 		return nil, errors.New("portmapper: an IPv6 address keeps its port outside")
@@ -183,7 +197,14 @@ func (m *Mapper) open(ctx context.Context, where string, policy protocol.PortMap
 		if to.external == 0 {
 			to.external = to.port.number
 		}
-		l, err = m.acquire(ctx, policy, to)
+		if to.description == "" {
+			to.description = upnpMappingDescription
+		}
+		op, err := m.obtain(ctx, policy, to)
+		if err != nil {
+			return err
+		}
+		l, err = m.register(op)
 		return err
 	})
 	return l, err
@@ -293,16 +314,16 @@ func (m *Mapper) discard(r remover, timeout time.Duration) {
 
 // register hands a created mapping to a new lease, or deletes it when Close
 // has started meanwhile.
-func (m *Mapper) register(live liveMapping, info protocol.PortMappingInfo) (*Lease, error) {
+func (m *Mapper) register(op *opening) (*Lease, error) {
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
 		ctx, cancel := context.WithTimeout(context.Background(), releaseTimeout)
 		defer cancel()
-		_ = live.remove(ctx)
+		_ = op.live.remove(ctx)
 		return nil, errMapperClosed
 	}
-	l := newLease(m, live, info)
+	l := newLease(m, op)
 	m.leases[l] = struct{}{}
 	m.mu.Unlock()
 	l.start()

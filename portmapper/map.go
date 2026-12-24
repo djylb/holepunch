@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"sync"
 	"time"
 
@@ -28,6 +29,9 @@ type target struct {
 	external uint16 // suggested external port
 	exact    bool   // no other external port will do
 	device   bool   // addr belongs to another device
+
+	description string // for UPnP
+	claim       Claim  // an opening to take over, zero when there is none
 }
 
 // check says why the port the gateway opened will not do.
@@ -92,9 +96,9 @@ type attemptResult struct {
 // request failed.
 type creator func(ctx context.Context, to target, lease time.Duration) (live liveMapping, info protocol.PortMappingInfo, orphan remover, err error)
 
-// attempt is the parallel phase of one method. Its goroutine hands the result
+// phase is the parallel phase of one method. Its goroutine hands the result
 // to Map, or disposes of it when Map has stopped waiting.
-type attempt struct {
+type phase struct {
 	method protocol.PortMapMethod
 	ready  chan struct{} // closed once res is set
 
@@ -104,14 +108,23 @@ type attempt struct {
 	abandoned bool
 }
 
-func newAttempt(method protocol.PortMapMethod) *attempt {
-	return &attempt{method: method, ready: make(chan struct{})}
+func newPhase(method protocol.PortMapMethod) *phase {
+	return &phase{method: method, ready: make(chan struct{})}
 }
 
-// acquire is shared by Map and Open. It finds the gateway, runs the
+// opening is a mapping and how it was made.
+type opening struct {
+	live liveMapping
+	info protocol.PortMappingInfo
+	way  route
+	to   target // with the address in place of a wildcard
+}
+
+// obtain is shared by Map and Open. It finds the gateway, runs the
 // parallel phase of every enabled method and lets the most preferred method
-// that succeeded provide the mapping.
-func (m *Mapper) acquire(ctx context.Context, policy protocol.PortMappingPolicy, to target) (*Lease, error) {
+// that succeeded provide the mapping. The method of an opening to take over
+// goes first and alone, because the others would open the port once more.
+func (m *Mapper) obtain(ctx context.Context, policy protocol.PortMappingPolicy, to target) (*opening, error) {
 	if !to.addr.IsValid() {
 		return nil, errors.New("portmapper: invalid internal address")
 	}
@@ -126,61 +139,33 @@ func (m *Mapper) acquire(ctx context.Context, policy protocol.PortMappingPolicy,
 	if len(methods) == 0 {
 		return nil, fmt.Errorf("%w: every usable method is disabled by the policy", ErrUnsupported)
 	}
-	leaseFor := leaseDuration(policy)
-
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
 	way, gwErr, err := m.locate(ctx, &to)
 	if err != nil {
 		return nil, err
 	}
-
-	// The parallel phase and the mapping requests that follow it share a
-	// bound of twice AttemptTimeout; each step also has its own.
-	pctx, pcancel := context.WithTimeout(ctx, 2*m.cfg.AttemptTimeout)
-	defer pcancel()
-	attempts := make([]*attempt, 0, len(methods))
-	consumed := make([]bool, len(methods))
-	defer func() {
-		cancel() // stop the attempts still running before abandoning them
-		for i, a := range attempts {
-			if !consumed[i] {
-				m.abandon(a)
-			}
-		}
-	}()
-	for _, method := range methods {
-		a := newAttempt(method)
-		attempts = append(attempts, a)
-		if gwErr != nil && method != protocol.PortMapUPnP {
-			m.deliver(a, attemptResult{err: fmt.Errorf("%s: %w", method, gwErr)})
-			continue
-		}
-		if !m.g.Go("portmap.attempt", func(context.Context) { m.runAttempt(pctx, a, way, to, leaseFor) }) {
-			m.deliver(a, attemptResult{err: errMapperClosed})
-			return nil, errMapperClosed
-		}
-	}
-
 	var errs multiError
-	for i, a := range attempts {
-		select {
-		case <-a.ready:
-			consumed[i] = true
-		case <-ctx.Done():
-			return nil, m.ctxErr(ctx)
-		}
-		live, info, err := m.create(pctx, a.method, a.res, to, leaseFor)
-		if err != nil {
-			errs = append(errs, err)
-			continue
-		}
-		return m.register(live, info)
+	attempt := func(methods []protocol.PortMapMethod) (*opening, error) {
+		op, failed, err := m.attempt(ctx, methods, way, to, gwErr, leaseDuration(policy))
+		errs = append(errs, failed...)
+		return op, err
 	}
-
-	if ctx.Err() != nil {
-		return nil, m.ctxErr(ctx)
+	if to.claim != (Claim{}) {
+		if i := slices.Index(methods, to.claim.Method); i >= 0 && to.claim.fits(way, to) {
+			if op, err := attempt(methods[i : i+1]); op != nil || err != nil {
+				return op, err
+			}
+			methods = slices.Delete(methods, i, i+1)
+		} else {
+			rctx, cancel := context.WithTimeout(ctx, m.cfg.AttemptTimeout)
+			_ = m.removeClaim(rctx, to.claim)
+			cancel()
+		}
+		to.claim = Claim{}
+	}
+	if len(methods) > 0 {
+		if op, err := attempt(methods); op != nil || err != nil {
+			return op, err
+		}
 	}
 	errs.shareHolder()
 	if gwErr == nil {
@@ -191,6 +176,60 @@ func (m *Mapper) acquire(ctx context.Context, policy protocol.PortMappingPolicy,
 		return nil, fmt.Errorf("%w: %w", ErrNoGateway, errs)
 	}
 	return nil, fmt.Errorf("%w: %w", ErrUnsupported, errs)
+}
+
+// attempt has the methods try to open to. Without an opening it returns the
+// failure of each, or the error that ended the whole.
+func (m *Mapper) attempt(ctx context.Context, methods []protocol.PortMapMethod, way route, to target, gwErr error, leaseFor time.Duration) (*opening, multiError, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	// The parallel phase and the mapping requests that follow it share a
+	// bound of twice AttemptTimeout; each step also has its own.
+	pctx, pcancel := context.WithTimeout(ctx, 2*m.cfg.AttemptTimeout)
+	defer pcancel()
+	phases := make([]*phase, 0, len(methods))
+	consumed := make([]bool, len(methods))
+	defer func() {
+		cancel() // stop the phases still running before abandoning them
+		for i, a := range phases {
+			if !consumed[i] {
+				m.abandon(a)
+			}
+		}
+	}()
+	for _, method := range methods {
+		a := newPhase(method)
+		phases = append(phases, a)
+		if gwErr != nil && method != protocol.PortMapUPnP {
+			m.deliver(a, attemptResult{err: fmt.Errorf("%s: %w", method, gwErr)})
+			continue
+		}
+		if !m.g.Go("portmap.attempt", func(context.Context) { m.runAttempt(pctx, a, way, to, leaseFor) }) {
+			m.deliver(a, attemptResult{err: errMapperClosed})
+			return nil, nil, errMapperClosed
+		}
+	}
+
+	var errs multiError
+	for i, a := range phases {
+		select {
+		case <-a.ready:
+			consumed[i] = true
+		case <-ctx.Done():
+			return nil, nil, m.ctxErr(ctx)
+		}
+		live, info, err := m.create(pctx, a.method, a.res, to, leaseFor)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		return &opening{live: live, info: info, way: way, to: to}, nil, nil
+	}
+	if ctx.Err() != nil {
+		return nil, nil, m.ctxErr(ctx)
+	}
+	return nil, errs, nil
 }
 
 // locate finds, within DiscoverTimeout, the local address the gateway sees
@@ -229,7 +268,7 @@ func (m *Mapper) locate(ctx context.Context, to *target) (way route, gwErr, err 
 // runAttempt is the parallel phase of one method. It runs in a goroutine of
 // the group and always delivers exactly one result, also when the attempt
 // panics.
-func (m *Mapper) runAttempt(ctx context.Context, a *attempt, way route, to target, lease time.Duration) {
+func (m *Mapper) runAttempt(ctx context.Context, a *phase, way route, to target, lease time.Duration) {
 	var r attemptResult
 	perr := life.Safe("portmap.attempt", func() {
 		actx, cancel := context.WithTimeout(ctx, m.cfg.AttemptTimeout)
@@ -259,7 +298,7 @@ func (m *Mapper) runAttempt(ctx context.Context, a *attempt, way route, to targe
 // deliver hands r to the Map waiting for a, or, when that Map has stopped
 // waiting, deletes what r created. The delete then runs in the attempt's
 // goroutine, bounded by the cleanup context.
-func (m *Mapper) deliver(a *attempt, r attemptResult) {
+func (m *Mapper) deliver(a *phase, r attemptResult) {
 	a.mu.Lock()
 	if a.abandoned {
 		a.mu.Unlock()
@@ -273,7 +312,7 @@ func (m *Mapper) deliver(a *attempt, r attemptResult) {
 
 // abandon tells a's goroutine that Map no longer waits for it. A result
 // that was already delivered is disposed of here.
-func (m *Mapper) abandon(a *attempt) {
+func (m *Mapper) abandon(a *phase) {
 	a.mu.Lock()
 	r, delivered := a.res, a.delivered
 	a.abandoned = true

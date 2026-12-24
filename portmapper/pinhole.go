@@ -93,6 +93,8 @@ func (p *pinhole) renew(ctx context.Context) (netip.AddrPort, time.Duration, err
 	return p.to.internal(), time.Duration(p.lease) * time.Second, nil
 }
 
+func (*pinhole) sign(*Claim) {} // the gateway finds it by the target
+
 // remove first learns the current ID, for the same reason. The short lease
 // bounds what is left when the delete fails.
 func (p *pinhole) remove(ctx context.Context) error {
