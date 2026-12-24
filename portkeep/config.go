@@ -111,9 +111,6 @@ func withDefaults(cfg Config, interval time.Duration) (Config, error) {
 	cfg.Interval = cmp.Or(cfg.Interval, interval)
 	cfg.Timeout = cmp.Or(cfg.Timeout, defaultTimeout)
 	cfg.Recheck = cmp.Or(cfg.Recheck, defaultRecheck)
-	if cfg.ListenTCP == nil {
-		cfg.ListenTCP = listenSystem
-	}
 	if !cfg.Local.Addr().IsValid() {
 		cfg.Local = netip.AddrPortFrom(netip.IPv4Unspecified(), cfg.Local.Port())
 	}
@@ -152,7 +149,11 @@ func suffix(ip netip.Addr) string {
 // listenTCP, resolve and outbound call the caller's functions behind a
 // recover boundary.
 func (cfg *Config) listenTCP(ctx context.Context, local netip.AddrPort) (e Endpoint, err error) {
-	if perr := life.Safe("portkeep.ListenTCP", func() { e, err = cfg.ListenTCP(ctx, local) }); perr != nil {
+	listen := cfg.ListenTCP
+	if listen == nil {
+		listen = listenSystem
+	}
+	if perr := life.Safe("portkeep.ListenTCP", func() { e, err = listen(ctx, local) }); perr != nil {
 		return nil, perr
 	}
 	if err == nil && life.IsNil(e) {

@@ -177,9 +177,6 @@ type prober interface {
 
 func (c *Checker) prober(ctx context.Context, proto byte, local netip.AddrPort) (prober, error) {
 	cfg := Config{Network: c.Network, ListenTCP: c.ListenTCP}
-	if cfg.ListenTCP == nil {
-		cfg.ListenTCP = listenSystem
-	}
 	if proto == protoTCP {
 		e, err := cfg.listenTCP(ctx, local)
 		if err != nil {

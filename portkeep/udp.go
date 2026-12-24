@@ -129,7 +129,7 @@ func (u *UDP) WriteTo(b []byte, addr net.Addr) (int, error) {
 	case u.wd.Expired():
 		return 0, u.opError("write", os.ErrDeadlineExceeded)
 	}
-	u.k.contacts.add(netaddr.Canon(netaddr.AddrPortOf(addr)).Addr())
+	u.k.asker.Contacted(netaddr.AddrPortOf(addr).Addr())
 	return u.sock.Load().pc.WriteTo(b, addr)
 }
 
@@ -218,19 +218,11 @@ func (s *udpSocket) run(ctx context.Context) error {
 
 // own handles what is not for the user: answers of observers and probes.
 func (s *udpSocket) own(b []byte, from netip.AddrPort) bool {
-	if len(b) == probeLen {
-		k := s.u.k
-		k.mu.Lock()
-		p, past := k.pending, k.past
-		k.mu.Unlock()
-		if past != nil && past.matches(b, from) {
-			return true // a repetition
+	if reply, probe := s.u.k.asker.FilterPacket(b, from); probe {
+		if reply != nil {
+			_, _ = s.pc.WriteTo(reply, netaddr.UDPAddr(from))
 		}
-		if p != nil && p.matches(b, from) {
-			k.answered(p, from)
-			_, _ = s.pc.WriteTo(appendProbe(nil, replyMagic, p.ours), netaddr.UDPAddr(from))
-			return true
-		}
+		return true
 	}
 	if !stun.IsMessage(b) {
 		return false

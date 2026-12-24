@@ -37,6 +37,10 @@
 // sits behind the same NAT, when something else answers in the port's place,
 // or when the checker does not answer.
 //
+// A program that opens its port itself, with a mapping by package portmapper
+// for example, gets the same verdict from an [Asker]. It shows the Asker what
+// comes in, which picks the probe out.
+//
 // State.Fixed tells whether two observers see the same address. When they do
 // not, the address depends on the destination and strangers need luck.
 //

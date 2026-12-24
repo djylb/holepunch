@@ -62,21 +62,18 @@ type answer struct {
 // keeper keeps one port: a socket, up to two observed ways out of it, the
 // router's opening and the checks. It is the only writer of the state.
 type keeper struct {
-	cfg      Config
-	network  string // "tcp" or "udp"
-	g        *life.Group
-	open     func(ctx context.Context, local netip.AddrPort) (socket, error)
-	contacts contacts
-	check    chan struct{} // holds a token when Outside changed
+	cfg     Config
+	network string // "tcp" or "udp"
+	g       *life.Group
+	open    func(ctx context.Context, local netip.AddrPort) (socket, error)
+	asker   *Asker
+	check   chan struct{} // holds a token when Outside changed
 
 	mu      sync.Mutex // guards the fields below; a leaf
 	state   State
 	changed chan struct{} // closed when state changes
 	links   [maxLinks]answer
-	cursor  int // the observer to try next
-	pending *probe
-	past    *probe // the one before, until the next
-	replies map[netip.Addr]reply
+	cursor  int    // the observer to try next
 	epoch   uint64 // counts the changes that make a verdict void
 
 	claim portmapper.Claim // until it is used; only keepRouter's, one of which runs at a time
@@ -86,7 +83,8 @@ func newKeeper(cfg Config, network string) *keeper {
 	return &keeper{
 		cfg: cfg, network: network, g: life.New(context.Background()),
 		check: make(chan struct{}, 1), changed: make(chan struct{}), state: State{Err: errStarting},
-		replies: make(map[netip.Addr]reply), claim: cfg.Request.Claim,
+		asker: &Asker{Network: cfg.Network, ListenTCP: cfg.ListenTCP, DialChecker: cfg.DialChecker, Checkers: cfg.Checkers},
+		claim: cfg.Request.Claim,
 	}
 }
 
@@ -346,7 +344,7 @@ func (k *keeper) useObserver(ctx context.Context, s socket, slot int, observer s
 	if err != nil {
 		return err
 	}
-	k.contacts.add(remote.Addr())
+	k.asker.Contacted(remote.Addr())
 	l, err := s.connect(tctx, remote)
 	if err != nil {
 		return err
@@ -362,7 +360,7 @@ func (k *keeper) useObserver(ctx context.Context, s socket, slot int, observer s
 		if err != nil {
 			return err
 		}
-		k.contacts.add(remote.Addr()) // the NAT's memory of it starts anew
+		k.asker.Contacted(remote.Addr()) // the NAT's memory of it starts anew
 		k.seen(slot, netaddr.Canon(out))
 		if err := l.idle(ctx, k.cfg.Interval); err != nil {
 			return err

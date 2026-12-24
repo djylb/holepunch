@@ -219,7 +219,8 @@ for {
 port never contacted, got in and arrived at this very port. Many NATs map
 the port and still admit nobody else: it is then false. Without a checker it
 is unknown. `ListenUDP` does the same for a `net.PacketConn`, and
-`Config.Mapper` adds a mapping in the router.
+`Config.Mapper` adds a mapping in the router. A `portkeep.Asker` does the same
+check for a listener or socket of your own.
 
 ### Pair two UDP peers on the server
 

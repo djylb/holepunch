@@ -120,16 +120,24 @@ func (s *tcpSocket) run(ctx context.Context) error {
 			continue
 		}
 		failed = 0
-		from := netaddr.Canon(netaddr.AddrPortOf(c.RemoteAddr()))
-		if p := s.k.expected(from); p != nil {
-			probes.Go("portkeep.probe", func(ctx context.Context) { s.k.answerTCP(ctx, c, p, from) })
-			continue
-		}
-		select {
-		case s.accepted <- c:
-		default:
+		// A probe takes its time, and the next connection must not wait.
+		if s.k.asker.expected(netaddr.Canon(netaddr.AddrPortOf(c.RemoteAddr()))) == nil {
+			s.deliver(c)
+		} else if !probes.Go("portkeep.probe", func(ctx context.Context) {
+			if c := s.k.asker.FilterConn(ctx, c); c != nil {
+				s.deliver(c)
+			}
+		}) {
 			_ = c.Close()
 		}
+	}
+}
+
+func (s *tcpSocket) deliver(c net.Conn) {
+	select {
+	case s.accepted <- c:
+	default:
+		_ = c.Close()
 	}
 }
 
