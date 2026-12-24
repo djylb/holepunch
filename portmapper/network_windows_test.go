@@ -14,6 +14,15 @@ import (
 	"github.com/djylb/holepunch/udpsock"
 )
 
+// closedUDPPort returns a loopback UDP port nothing listens on.
+func closedUDPPort(t testing.TB) uint16 {
+	t.Helper()
+	c := listenLoopback(t)
+	port := portOf(c)
+	_ = c.Close()
+	return port
+}
+
 // A request socket gets the Windows ICMP reports switched off, whatever the
 // Network left on: a send to a closed port leaves the next read waiting
 // instead of failing it.

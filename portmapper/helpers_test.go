@@ -93,15 +93,6 @@ func (n *loopNetwork) set(fn func(*loopNetwork)) {
 	fn(n)
 }
 
-// closedUDPPort returns a loopback UDP port nothing listens on.
-func closedUDPPort(t testing.TB) uint16 {
-	t.Helper()
-	c := listenLoopback(t)
-	port := portOf(c)
-	_ = c.Close()
-	return port
-}
-
 // testEnv selects the fakes a test Mapper talks to.
 type testEnv struct {
 	gw  *fakeGW
@@ -121,7 +112,7 @@ type testMapper struct {
 // come from a TrackingNetwork over loopback, and whose PCP / NAT-PMP and SSDP
 // ports point at the fakes. Without a fakeGW the gateway answers both
 // protocols with "unsupported", fast, like a gateway that runs neither;
-// without a fakeIGD SSDP goes to a closed port. Multicast SSDP is off so that
+// without a fakeIGD SSDP goes to a port that never answers. Multicast SSDP is off so that
 // tests never see real devices. Cleanup closes the Mapper and checks that
 // every request socket was closed.
 func newTestMapper(t testing.TB, cfg Config, env testEnv) *testMapper {
@@ -151,7 +142,7 @@ func newTestMapper(t testing.TB, cfg Config, env testEnv) *testMapper {
 	if env.igd != nil {
 		m.ssdpPort = env.igd.ssdpPort
 	} else {
-		m.ssdpPort = closedUDPPort(t)
+		m.ssdpPort = portOf(listenLoopback(t)) // held, so that no other socket of the test gets the searches
 	}
 	tm := &testMapper{Mapper: m, net: ln, tn: tn}
 	t.Cleanup(func() {
