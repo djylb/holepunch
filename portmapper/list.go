@@ -58,7 +58,7 @@ func (m *Mapper) List(ctx context.Context, local netip.Addr) (list []Mapping, er
 		defer pcancel()
 		svc, err := m.upnpService(pctx, way)
 		if err != nil {
-			others, perr := m.probe(ctx, way, to, gwErr, preference[:2])
+			others, _, perr := m.probe(ctx, way, to, gwErr, preference[:2])
 			if perr != nil {
 				return perr
 			}
@@ -81,7 +81,7 @@ func (m *Mapper) List(ctx context.Context, local netip.Addr) (list []Mapping, er
 // upnpService finds the service that keeps the gateway's mappings. It need
 // not know an external address, which is missing while the uplink is down.
 func (m *Mapper) upnpService(ctx context.Context, way route) (*soapService, error) {
-	services, err := m.upnpServices(ctx, way, false)
+	services, _, err := m.upnpServices(ctx, way, false)
 	if err != nil {
 		return nil, err
 	}

@@ -42,6 +42,7 @@ type upnpDescription struct {
 }
 
 type upnpDevice struct {
+	UDN      string            `xml:"UDN"`
 	Services []upnpServiceDesc `xml:"serviceList>service"`
 	Devices  []upnpDevice      `xml:"deviceList>device"`
 }
@@ -119,7 +120,7 @@ func wanServices(desc *upnpDescription, loc *url.URL, hc *http.Client, urns ...s
 			}) {
 				continue
 			}
-			out = append(out, &soapService{hc: hc, control: u, urn: urn})
+			out = append(out, &soapService{hc: hc, control: u, urn: urn, udn: parseUDN(desc.Device.UDN)})
 		}
 	}
 	return out, nil
@@ -151,6 +152,7 @@ type soapService struct {
 	hc      *http.Client
 	control *url.URL
 	urn     string
+	udn     string // of the device, "" if unknown
 }
 
 // anyPort reports whether the service has AddAnyPortMapping, which lets the

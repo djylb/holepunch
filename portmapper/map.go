@@ -118,6 +118,7 @@ type opening struct {
 	info protocol.PortMappingInfo
 	way  route
 	to   target // with the address in place of a wildcard
+	id   GatewayID
 }
 
 // lifetime is how long the opening lasts without a renewal.
@@ -132,13 +133,21 @@ func (op *opening) lifetime() time.Duration {
 // the one of the UPnP device, each invalid if there is none.
 func (op *opening) hosts() [2]netip.Addr {
 	hosts := [2]netip.Addr{op.way.gw}
-	switch live := op.live.(type) {
-	case *upnpMapping:
-		hosts[1] = live.svc.host()
-	case *pinhole:
-		hosts[1] = live.svc.host()
+	if svc := op.service(); svc != nil {
+		hosts[1] = svc.host()
 	}
 	return hosts
+}
+
+// service returns the UPnP service that has the opening, nil if none does.
+func (op *opening) service() *soapService {
+	switch live := op.live.(type) {
+	case *upnpMapping:
+		return live.svc
+	case *pinhole:
+		return live.svc
+	}
+	return nil
 }
 
 // obtain is shared by Map and Open. It finds the gateway, runs the
@@ -171,7 +180,7 @@ func (m *Mapper) obtain(ctx context.Context, policy protocol.PortMappingPolicy, 
 		return op, err
 	}
 	if to.claim != (Claim{}) {
-		if i := slices.Index(methods, to.claim.Method); i >= 0 && to.claim.fits(way, to) {
+		if i := slices.Index(methods, to.claim.Method); i >= 0 && to.claim.fits(way, to) && !m.replaced(to.claim, way.local) {
 			if op, err := attempt(methods[i : i+1]); op != nil || err != nil {
 				return op, err
 			}
@@ -245,7 +254,9 @@ func (m *Mapper) attempt(ctx context.Context, methods []protocol.PortMapMethod, 
 			errs = append(errs, err)
 			continue
 		}
-		return &opening{live: live, info: info, way: way, to: to}, nil, nil
+		op := &opening{live: live, info: info, way: way, to: to}
+		m.identify(op)
+		return op, nil, nil
 	}
 	if ctx.Err() != nil {
 		return nil, nil, m.ctxErr(ctx)
@@ -304,7 +315,7 @@ func (m *Mapper) runAttempt(ctx context.Context, a *phase, way route, to target,
 				r.create = p.create
 			}
 		case protocol.PortMapUPnP:
-			var p *upnpProbe
+			var p upnpProbe
 			if p, r.err = m.upnpProbe(actx, way, to); r.err == nil {
 				r.create = p.create
 			}

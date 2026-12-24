@@ -27,7 +27,8 @@
 // # Looking at a gateway
 //
 // [Mapper.Probe] tells which methods the gateway answers and why the others
-// do not work, and opens nothing. [Mapper.List] returns the port mappings that
+// do not work, and opens nothing. The [GatewayID] with it tells whether that is
+// the same router as another time. [Mapper.List] returns the port mappings that
 // a UPnP gateway shows, whoever made them.
 //
 // # External port and ownership

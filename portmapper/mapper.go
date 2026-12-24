@@ -74,6 +74,7 @@ type Mapper struct {
 	ssdpPort      uint16 // unicast SSDP port on the gateway
 	ssdpMulticast bool   // also search the SSDP multicast group
 	hostState     func() string
+	neighbor      func(local, addr netip.Addr) string // the MAC of addr, or ""
 	subscribe     func(c chan<- struct{}, opts netmon.NotifyOptions) (stop func(), err error)
 	listen        func(local netip.Addr, group netip.AddrPort) (net.PacketConn, error)
 }
@@ -93,6 +94,7 @@ func New(cfg Config) *Mapper {
 		ssdpMulticast: true,
 		rewatch:       make(chan struct{}, 1),
 		hostState:     systemHostState,
+		neighbor:      systemNeighbor,
 		subscribe:     netmon.Notify,
 		listen:        listenMulticast,
 	}

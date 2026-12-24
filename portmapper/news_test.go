@@ -175,7 +175,7 @@ func TestRestartNoticed(t *testing.T) {
 			}
 			fc.Advance(time.Minute)
 			gw.restart()
-			if _, err := m.probe(t.Context(), route{loopback, loopback}, target{addr: loopback}, nil, preference[:2]); err != nil {
+			if _, _, err := m.probe(t.Context(), route{loopback, loopback}, target{addr: loopback}, nil, preference[:2]); err != nil {
 				t.Fatal(err)
 			}
 			if method == protocol.PortMapPCP {

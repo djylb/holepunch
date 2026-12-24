@@ -29,8 +29,10 @@ const (
 )
 
 // upnpProbe is a discovered IGD with at least one service that can open the
-// target. Probing has no effect on the gateway.
+// target. Probing has no effect on the gateway. One that comes with an error
+// has at most the name of the device.
 type upnpProbe struct {
+	udn      string
 	services []*soapService // preference order, starting with the probed one
 	external netip.Addr     // external address reported by services[0]; IPv4 only
 }
@@ -38,7 +40,7 @@ type upnpProbe struct {
 // upnpProbe discovers the gateway's IGD for to. An IPv6 opening is asked for
 // over IPv6 first, because gateways compare the client's address with the
 // one to open, and over IPv4 when no IGD answers there.
-func (m *Mapper) upnpProbe(ctx context.Context, way route, to target) (*upnpProbe, error) {
+func (m *Mapper) upnpProbe(ctx context.Context, way route, to target) (upnpProbe, error) {
 	if !to.ipv6() {
 		return m.upnpDiscover(ctx, way, false)
 	}
@@ -56,48 +58,49 @@ func (m *Mapper) upnpProbe(ctx context.Context, way route, to target) (*upnpProb
 			return p, nil
 		}
 	}
-	return nil, append(errs, err)
+	return p, append(errs, err)
 }
 
 // upnpServices finds the IGD's services that open IPv4 ports, or those for an
-// IPv6 firewall: at least one.
-func (m *Mapper) upnpServices(ctx context.Context, way route, ipv6 bool) ([]*soapService, error) {
+// IPv6 firewall: at least one. The device's name comes with an error too, if
+// known.
+func (m *Mapper) upnpServices(ctx context.Context, way route, ipv6 bool) (services []*soapService, udn string, err error) {
 	hc := m.upnpClient(way.local)
 	loc, boot, err := ssdpSearch(ctx, m.openRequest, way, m.ssdpPort, m.ssdpMulticast)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if device, err := netip.ParseAddr(loc.Hostname()); err == nil {
 		m.booted(device, boot)
 	}
 	desc, err := fetchDescription(ctx, hc, loc)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
+	udn = parseUDN(desc.Device.UDN)
 	wanted := []string{urnWANIP2, urnWANIP1, urnWANPPP1}
 	if ipv6 {
 		wanted = []string{urnFirewall6}
 	}
-	services, err := wanServices(desc, loc, hc, wanted...)
-	if err != nil {
-		return nil, err
+	if services, err = wanServices(desc, loc, hc, wanted...); err != nil {
+		return nil, udn, err
 	}
 	if len(services) == 0 {
-		return nil, because(ErrNoService, fmt.Errorf("upnp: %s has none of the services %s", loc, strings.Join(wanted, ", ")))
+		return nil, udn, because(ErrNoService, fmt.Errorf("upnp: %s has none of the services %s", loc, strings.Join(wanted, ", ")))
 	}
-	return services, nil
+	return services, udn, nil
 }
 
-func (m *Mapper) upnpDiscover(ctx context.Context, way route, ipv6 bool) (*upnpProbe, error) {
-	services, err := m.upnpServices(ctx, way, ipv6)
+func (m *Mapper) upnpDiscover(ctx context.Context, way route, ipv6 bool) (upnpProbe, error) {
+	services, udn, err := m.upnpServices(ctx, way, ipv6)
 	if err != nil {
-		return nil, err
+		return upnpProbe{udn: udn}, err
 	}
 	if ipv6 {
 		if err := services[0].pinholesAllowed(ctx); err != nil {
-			return nil, err
+			return upnpProbe{udn: udn}, err
 		}
-		return &upnpProbe{services: services[:1]}, nil
+		return upnpProbe{udn: udn, services: services[:1]}, nil
 	}
 	var errs multiError
 	for i, svc := range services {
@@ -109,9 +112,9 @@ func (m *Mapper) upnpDiscover(ctx context.Context, way route, ipv6 bool) (*upnpP
 			}
 			continue
 		}
-		return &upnpProbe{services: services[i:], external: ext}, nil
+		return upnpProbe{udn: udn, services: services[i:], external: ext}, nil
 	}
-	return nil, fmt.Errorf("upnp: no service reports an external address: %w", errs)
+	return upnpProbe{udn: udn}, fmt.Errorf("upnp: no service reports an external address: %w", errs)
 }
 
 func upnpExternal(ctx context.Context, svc *soapService) (netip.Addr, error) {
@@ -145,7 +148,7 @@ type upnpMapping struct {
 // orphan: without knowing whether the gateway created a mapping whose answer
 // was lost, a delete could remove another host's mapping on that port, so
 // the lease bounds what is left.
-func (p *upnpProbe) create(ctx context.Context, to target, lease time.Duration) (liveMapping, protocol.PortMappingInfo, remover, error) {
+func (p upnpProbe) create(ctx context.Context, to target, lease time.Duration) (liveMapping, protocol.PortMappingInfo, remover, error) {
 	if err := faultinject.Point(pointMap); err != nil {
 		return nil, protocol.PortMappingInfo{}, nil, err
 	}

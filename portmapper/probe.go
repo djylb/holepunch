@@ -1,6 +1,7 @@
 package portmapper
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -17,6 +18,9 @@ type Gateway struct {
 	// Addr is the default gateway for Local, invalid when none was found.
 	// UPnP may work even then.
 	Addr netip.Addr
+	// ID is what tells the router from others at the same address, as far as
+	// it is known: the UDN if the router answered UPnP.
+	ID GatewayID
 	// Methods has one entry per method, the preferred one first.
 	Methods []MethodStatus
 }
@@ -48,7 +52,8 @@ func (m *Mapper) Probe(ctx context.Context, local netip.Addr) (Gateway, error) {
 			return err
 		}
 		found = Gateway{Local: way.local, Addr: way.gw}
-		found.Methods, err = m.probe(ctx, way, to, gwErr, preference[:])
+		found.Methods, found.ID.UDN, err = m.probe(ctx, way, to, gwErr, preference[:])
+		found.ID.MAC = m.neighbor(way.local, way.gw) // known now if the gateway is there
 		return err
 	})
 	if err != nil {
@@ -67,62 +72,62 @@ func (m *Mapper) locateLocal(ctx context.Context, local netip.Addr) (way route, 
 	return way, to, gwErr, err
 }
 
-// probe asks the gateway about all methods at once.
-func (m *Mapper) probe(ctx context.Context, way route, to target, gwErr error, methods []protocol.PortMapMethod) ([]MethodStatus, error) {
+// probe asks the gateway about all methods at once. udn is the UPnP device's
+// name if that is one of them and answered.
+func (m *Mapper) probe(ctx context.Context, way route, to target, gwErr error, methods []protocol.PortMapMethod) (out []MethodStatus, udn string, err error) {
 	type result struct {
 		status MethodStatus
+		udn    string
 		index  int
 	}
 	results := make(chan result, len(methods))
 	for i, method := range methods {
 		if !m.g.Go("portmap.probe", func(context.Context) {
-			status := MethodStatus{Method: method}
-			if perr := life.Safe("portmap.probe", func() { status.External, status.Err = m.probeMethod(ctx, method, way, to, gwErr) }); perr != nil {
-				status.External, status.Err = netip.Addr{}, fmt.Errorf("%s: %w", method, perr)
+			r := result{index: i, status: MethodStatus{Method: method}}
+			if perr := life.Safe("portmap.probe", func() { r.status.External, r.udn, r.status.Err = m.probeMethod(ctx, method, way, to, gwErr) }); perr != nil {
+				r.status.External, r.status.Err = netip.Addr{}, fmt.Errorf("%s: %w", method, perr)
 			}
-			results <- result{status, i}
+			results <- r
 		}) {
-			return nil, errMapperClosed
+			return nil, "", errMapperClosed
 		}
 	}
-	out := make([]MethodStatus, len(methods))
+	out = make([]MethodStatus, len(methods))
 	for range methods {
 		select {
 		case r := <-results:
 			out[r.index] = r.status
+			udn = cmp.Or(udn, r.udn)
 		case <-ctx.Done():
-			return nil, m.ctxErr(ctx)
+			return nil, "", m.ctxErr(ctx)
 		}
 	}
 	if ctx.Err() != nil {
-		return nil, m.ctxErr(ctx)
+		return nil, "", m.ctxErr(ctx)
 	}
-	return out, nil
+	return out, udn, nil
 }
 
-func (m *Mapper) probeMethod(ctx context.Context, method protocol.PortMapMethod, way route, to target, gwErr error) (netip.Addr, error) {
+func (m *Mapper) probeMethod(ctx context.Context, method protocol.PortMapMethod, way route, to target, gwErr error) (external netip.Addr, udn string, err error) {
 	ctx, cancel := context.WithTimeout(ctx, m.cfg.AttemptTimeout)
 	defer cancel()
 	if method == protocol.PortMapUPnP {
 		p, err := m.upnpProbe(ctx, way, to)
-		if err != nil {
-			return netip.Addr{}, err
-		}
-		return p.external, nil
+		return p.external, p.udn, err
 	}
 	if method == protocol.PortMapNATPMP && to.ipv6() {
-		return netip.Addr{}, because(ErrAddressFamily, errors.New("nat-pmp: IPv4 only"))
+		return netip.Addr{}, "", because(ErrAddressFamily, errors.New("nat-pmp: IPv4 only"))
 	}
 	if gwErr != nil {
-		return netip.Addr{}, fmt.Errorf("%s: %w", method, gwErr)
+		return netip.Addr{}, "", fmt.Errorf("%s: %w", method, gwErr)
 	}
 	server := netip.AddrPortFrom(way.gw, m.pcpPort)
 	if method == protocol.PortMapPCP {
-		return netip.Addr{}, pcpAnnounce(ctx, m.openRequest, server, way.local)
+		return netip.Addr{}, "", pcpAnnounce(ctx, m.openRequest, server, way.local)
 	}
 	p, err := natpmpDiscover(ctx, m.openRequest, server, way.local)
 	if err != nil {
-		return netip.Addr{}, err
+		return netip.Addr{}, "", err
 	}
-	return p.external, nil
+	return p.external, "", nil
 }

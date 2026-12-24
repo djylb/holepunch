@@ -25,6 +25,8 @@ type Claim struct {
 	// Local is the address of this host the opening was asked for from. It
 	// differs from Internal's for another device.
 	Local netip.Addr `json:"local"`
+	// GatewayID is what was known of the gateway's identity.
+	GatewayID GatewayID `json:"gatewayId"`
 	// Description is what the UPnP gateway shows as the opening's name.
 	Description string `json:"description"`
 	// Nonce is the one PCP knows the opening by.
@@ -34,7 +36,7 @@ type Claim struct {
 func (op *opening) claim() Claim {
 	c := Claim{
 		Method: op.info.Method, Network: op.to.port.proto.network(), Internal: op.info.Internal, External: op.info.External,
-		Gateway: op.way.gw, Local: op.way.local,
+		Gateway: op.way.gw, Local: op.way.local, GatewayID: op.id,
 	}
 	op.live.sign(&c)
 	return c
@@ -44,6 +46,13 @@ func (op *opening) claim() Claim {
 // that has it under another external port would give that port again.
 func (c Claim) fits(way route, to target) bool {
 	return c.Network == to.port.proto.network() && c.Internal == to.internal() && c.Gateway == way.gw && c.External.Port() == to.external
+}
+
+// replaced reports whether another router has the address of a PCP or NAT-PMP
+// opening's gateway now. For UPnP the device's name counts too, which
+// removeUPnP learns, and the gateway shows whose an opening is.
+func (m *Mapper) replaced(c Claim, local netip.Addr) bool {
+	return c.Method != protocol.PortMapUPnP && c.GatewayID.Same(GatewayID{MAC: m.neighbor(local, c.Gateway)}) == protocol.TriFalse
 }
 
 // target returns what the claimed opening opens.
@@ -69,7 +78,8 @@ func (c Claim) target() (target, error) {
 // returns nil once the opening is known to be gone, and an error when the
 // gateway cannot be asked, when it refuses, or when it does not show that the
 // opening is the claimed one: the same internal address and port and, for
-// UPnP, the same description. It works from another address of this host too,
+// UPnP, the same description. It asks nothing of a gateway whose [GatewayID]
+// shows that it is another one. It works from another address of this host too,
 // but many gateways then refuse. Remove takes up to Config.DiscoverTimeout
 // plus twice Config.AttemptTimeout. Do not use it for an open Lease.
 func (m *Mapper) Remove(ctx context.Context, c Claim) error {
@@ -102,6 +112,9 @@ func (m *Mapper) removeClaim(ctx context.Context, c Claim) error {
 func (m *Mapper) removeFrom(ctx context.Context, c Claim, to target, local netip.Addr) error {
 	way := route{local: local, gw: c.Gateway}
 	server := netip.AddrPortFrom(way.gw, m.pcpPort)
+	if m.replaced(c, local) {
+		return errOtherGateway
+	}
 	switch c.Method {
 	case protocol.PortMapPCP:
 		return (&pcpMapping{open: m.openRequest, server: server, client: local, nonce: c.Nonce, to: to, external: c.External}).remove(ctx)
@@ -111,23 +124,32 @@ func (m *Mapper) removeFrom(ctx context.Context, c Claim, to target, local netip
 		}
 		return (&natpmpMapping{open: m.openRequest, server: server, client: local, to: to}).remove(ctx)
 	case protocol.PortMapUPnP:
-		return m.removeUPnP(ctx, way, to)
+		return m.removeUPnP(ctx, way, to, c.GatewayID)
 	}
 	return fmt.Errorf("portmapper: unknown method %q in the Claim", c.Method)
 }
 
 // removeUPnP looks for the claimed opening in every service of the gateway.
-func (m *Mapper) removeUPnP(ctx context.Context, way route, to target) error {
+func (m *Mapper) removeUPnP(ctx context.Context, way route, to target, id GatewayID) error {
+	other := func(udn string) bool {
+		return id.Same(GatewayID{UDN: udn, MAC: m.neighbor(way.local, way.gw)}) == protocol.TriFalse
+	}
 	if to.ipv6() {
 		p, err := m.upnpProbe(ctx, way, to)
 		if err != nil {
 			return err
 		}
+		if other(p.udn) {
+			return errOtherGateway
+		}
 		return (&pinhole{svc: p.services[0], to: to}).remove(ctx)
 	}
-	services, err := m.upnpServices(ctx, way, false)
+	services, udn, err := m.upnpServices(ctx, way, false)
 	if err != nil {
 		return err
+	}
+	if other(udn) {
+		return errOtherGateway
 	}
 	gone := false
 	var errs multiError

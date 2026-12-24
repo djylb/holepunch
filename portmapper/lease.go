@@ -226,6 +226,7 @@ func (l *Lease) renew() error {
 	if granted > 0 {
 		l.op.info.Lease = granted
 	}
+	l.m.identify(l.op)
 	l.adopt(l.op)
 	return nil
 }
