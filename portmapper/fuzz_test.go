@@ -45,7 +45,7 @@ func FuzzSSDPResponse(f *testing.F) {
 	f.Add([]byte("NOTIFY * HTTP/1.1\r\n\r\n"))
 	from := netip.MustParseAddr("127.0.0.1")
 	f.Fuzz(func(t *testing.T, b []byte) {
-		loc, ok := parseSSDPResponse(b, from)
+		loc, _, ok := parseSSDPResponse(b, from)
 		if !ok {
 			return
 		}
@@ -53,5 +53,15 @@ func FuzzSSDPResponse(f *testing.F) {
 		if loc.Scheme != "http" || err != nil || host.Unmap() != from {
 			t.Fatalf("accepted description URL %s from %s", loc, from)
 		}
+	})
+}
+
+func FuzzAnnouncements(f *testing.F) {
+	f.Add(ssdpNotify("ssdp:alive", "urn:schemas-upnp-org:device:InternetGatewayDevice:1", "7", "http://127.0.0.1:1/x"))
+	f.Add(natpmpAnnouncement(1234, gwFirst))
+	f.Add(pcpAnnouncement(1234))
+	f.Fuzz(func(_ *testing.T, b []byte) {
+		_, _, _ = parseSSDPNotify(b)
+		_, _, _ = parseEpoch(b)
 	})
 }

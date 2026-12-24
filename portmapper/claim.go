@@ -89,22 +89,27 @@ func (m *Mapper) removeClaim(ctx context.Context, c Claim) error {
 	if err != nil {
 		return err
 	}
-	way := route{local: c.Local, gw: c.Gateway}
-	if gw, err := m.lookupGateway(ctx, c.Local); err != nil || gw != c.Gateway {
-		// Perhaps no longer an address of this host.
-		if local, err := m.outbound(ctx, to.ipv6()); err == nil {
-			way.local = local
+	err = m.removeFrom(ctx, c, to, c.Local)
+	if errors.Is(err, errNoSocket) { // no longer an address of this host
+		if local, lerr := m.outbound(ctx, to.ipv6()); lerr == nil && local != c.Local {
+			err = m.removeFrom(ctx, c, to, local)
 		}
 	}
+	return err
+}
+
+// removeFrom has the address local of this host ask for the removal.
+func (m *Mapper) removeFrom(ctx context.Context, c Claim, to target, local netip.Addr) error {
+	way := route{local: local, gw: c.Gateway}
 	server := netip.AddrPortFrom(way.gw, m.pcpPort)
 	switch c.Method {
 	case protocol.PortMapPCP:
-		return (&pcpMapping{open: m.openRequest, server: server, client: way.local, nonce: c.Nonce, to: to, external: c.External}).remove(ctx)
+		return (&pcpMapping{open: m.openRequest, server: server, client: local, nonce: c.Nonce, to: to, external: c.External}).remove(ctx)
 	case protocol.PortMapNATPMP:
-		if to.addr != way.local {
+		if to.addr != local {
 			return fmt.Errorf("nat-pmp delete: %s is not this host's address any more", to.addr)
 		}
-		return (&natpmpMapping{open: m.openRequest, server: server, client: way.local, to: to}).remove(ctx)
+		return (&natpmpMapping{open: m.openRequest, server: server, client: local, to: to}).remove(ctx)
 	case protocol.PortMapUPnP:
 		return m.removeUPnP(ctx, way, to)
 	}

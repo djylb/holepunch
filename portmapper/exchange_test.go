@@ -305,7 +305,7 @@ func TestOversizedDatagramIsSkipped(t *testing.T) {
 	t.Run("SSDP", func(t *testing.T) {
 		server := listenLoopback(t)
 		errc := serve(server, []byte("HTTP/1.1 200 OK\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\nLOCATION: http://127.0.0.1:1/rootDesc.xml\r\n\r\n"))
-		loc, err := ssdpSearch(ctx, m.openRequest, route{loopback, loopback}, portOf(server), false)
+		loc, _, err := ssdpSearch(ctx, m.openRequest, route{loopback, loopback}, portOf(server), false)
 		if err != nil || loc.String() != "http://127.0.0.1:1/rootDesc.xml" {
 			t.Fatalf("ssdpSearch() = %v, %v; want the answer after the oversized datagram", loc, err)
 		}

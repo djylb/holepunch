@@ -42,6 +42,7 @@ type fakeIGD struct {
 	done          chan struct{}
 	hangCh        chan struct{}
 	active        map[mappedPort]upnpEntry
+	control       string // path of the control URL, /ctl if empty
 	showName      string // entries show it as description, and the name of the device, unless empty
 	failAddsOn    string // AddPortMapping on this service fails
 	external      string
@@ -148,7 +149,7 @@ func (f *fakeIGD) serveSSDP() {
 
 func (f *fakeIGD) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
-	hang := f.hangHTTP
+	hang, control := f.hangHTTP, cmp.Or(f.control, "/ctl")
 	f.mu.Unlock()
 	if hang {
 		select {
@@ -163,8 +164,8 @@ func (f *fakeIGD) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		services := f.services
 		f.mu.Unlock()
 		w.Header().Set("Content-Type", `text/xml; charset="utf-8"`)
-		_, _ = io.WriteString(w, rootDescXML(services...))
-	case r.Method == http.MethodPost && r.URL.Path == "/ctl":
+		_, _ = io.WriteString(w, strings.ReplaceAll(rootDescXML(services...), "/ctl<", control+"<"))
+	case r.Method == http.MethodPost && r.URL.Path == control:
 		f.serveSOAP(w, r)
 	default:
 		http.NotFound(w, r)

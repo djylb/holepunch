@@ -33,13 +33,18 @@ type liveMapping interface {
 // is closed. Its methods are safe for concurrent use.
 type Lease struct {
 	m       *Mapper
-	live    liveMapping
+	policy  protocol.PortMappingPolicy
 	granted protocol.PortMappingInfo // the first grant, never changed
+	to      target                   // as asked for, without a Claim
+	op      *opening                 // the renewal goroutine's, and Close's after it
+	kick    chan struct{}            // holds a token when checkAt was set
 
 	mu      sync.Mutex
 	info    protocol.PortMappingInfo // guarded by mu
 	claim   Claim                    // guarded by mu
-	changed chan struct{}            // guarded by mu; closed when info changes
+	hosts   [2]netip.Addr            // guarded by mu; whose word on a restart counts
+	changed chan struct{}            // guarded by mu; closed when info or claim changes
+	checkAt time.Time                // guarded by mu; when to confirm the opening, zero if not asked to
 
 	ctx    context.Context // child of the group's context; cancelled when release starts
 	cancel context.CancelFunc
@@ -49,15 +54,27 @@ type Lease struct {
 	err  error
 }
 
-func newLease(m *Mapper, op *opening) *Lease {
+func newLease(m *Mapper, policy protocol.PortMappingPolicy, to target, op *opening) *Lease {
 	ctx, cancel := context.WithCancel(m.g.Context())
-	return &Lease{m: m, live: op.live, granted: op.info, info: op.info, claim: op.claim(), changed: make(chan struct{}), ctx: ctx, cancel: cancel, done: make(chan struct{})}
+	to.claim = Claim{}
+	return &Lease{
+		m: m, policy: policy, granted: op.info, to: to, op: op, kick: make(chan struct{}, 1),
+		info: op.info, claim: op.claim(), hosts: op.hosts(), changed: make(chan struct{}), ctx: ctx, cancel: cancel, done: make(chan struct{}),
+	}
 }
 
-// permanentCheck stands for the lifetime of a mapping that has none, a
-// permanent UPnP mapping: it is renewed as well, because a gateway may forget
-// it or get another address.
-const permanentCheck = time.Hour
+const (
+	// permanentCheck stands for the lifetime of a mapping that has none, a
+	// permanent UPnP mapping: it is renewed as well, because a gateway may
+	// forget it or get another address.
+	permanentCheck = time.Hour
+	// checkRetry is the first wait after the opening was lost, or after a
+	// check failed that something gave rise to: the gateway may still be
+	// starting. It doubles up to what an ordinary failure waits.
+	checkRetry = 15 * time.Second
+	// leaveTimeout bounds the removal of an opening the host moved away from.
+	leaveTimeout = 500 * time.Millisecond
+)
 
 // start launches the renewal goroutine.
 func (l *Lease) start() {
@@ -66,55 +83,166 @@ func (l *Lease) start() {
 	}
 }
 
-// renewLoop refreshes the mapping at half its lifetime until release. A
-// failed renewal is retried at a quarter of the lifetime: the gateway may
-// have rebooted, and a renewal then re-creates the mapping. A panic stops
-// the renewals and reports the opening as lost; Close still deletes it.
+// renewLoop refreshes the opening at half its lifetime until release. A
+// failed renewal is retried at a quarter of the lifetime, and sooner at first
+// when the opening is lost. A notice of the
+// Mapper that the gateway restarted or the host moved brings the next refresh
+// forward. A panic stops the renewals and reports the opening as lost; Close
+// still deletes it.
 func (l *Lease) renewLoop() {
 	defer close(l.done)
-	lifetime := l.granted.Lease
-	if lifetime <= 0 {
-		lifetime = permanentCheck
-	}
-	expires := l.m.clk.Now().Add(lifetime)
-	t := timeshim.NewTimer(l.m.clk, renewAfter(lifetime, true))
+	lifetime := l.op.lifetime()
+	now := l.m.clk.Now()
+	expires, next := now.Add(lifetime), now.Add(renewAfter(lifetime, true))
+	t := timeshim.NewTimerAt(l.m.clk, next)
 	defer t.Stop()
-	for {
+	var retry time.Duration // see checkRetry, zero otherwise
+	for lost := false; ; {
 		select {
 		case <-l.ctx.Done():
 			return
+		case <-l.kick:
+			if at := l.check(false); !at.IsZero() && at.Before(next) {
+				next = at
+				t.ResetAt(next)
+			}
+			continue
 		case <-t.C:
 		}
-		var external netip.AddrPort
-		var granted time.Duration
+		if !l.check(true).IsZero() {
+			retry = max(retry, checkRetry/2)
+		}
 		var err error
 		perr := life.Safe(pointRenew, func() {
-			if err = faultinject.Point(pointRenew); err != nil {
-				return
-			}
-			ctx, cancel := context.WithTimeout(l.ctx, l.m.cfg.AttemptTimeout)
-			defer cancel()
-			external, granted, err = l.live.renew(ctx)
-			if taken, ok := errors.AsType[*PortTakenError](err); ok && taken.Offered != 0 {
-				removeWithin(l.ctx, l.live, compensateTimeout)
+			if err = faultinject.Point(pointRenew); err == nil {
+				err = l.refresh(lost)
 			}
 		})
 		if perr != nil {
-			l.update(netip.AddrPort{}, granted)
+			l.lose()
 			return
 		}
-		switch now := l.m.clk.Now(); {
-		case err == nil:
-			if granted > 0 {
-				lifetime = granted
-			}
+		now = l.m.clk.Now()
+		if err == nil {
+			lifetime, retry, lost = l.op.lifetime(), 0, false
 			expires = now.Add(lifetime)
-			l.update(external, granted)
-		case !now.Before(expires) || isTaken(err):
-			l.update(netip.AddrPort{}, granted)
+		} else if lost || !now.Before(expires) || isTaken(err) || l.op.live == nil {
+			lost = true
+			retry = max(retry, checkRetry/2)
+			l.lose()
 		}
-		t.Reset(renewAfter(lifetime, err == nil))
+		wait := renewAfter(lifetime, err == nil)
+		if retry > 0 {
+			retry = min(2*retry, wait)
+			wait = retry
+		}
+		next = now.Add(wait)
+		if at := l.check(false); !at.IsZero() && at.Before(next) {
+			next = at
+		}
+		t.ResetAt(next)
 	}
+}
+
+// refresh confirms the opening where it is, or makes it anew: when it was
+// lost, when this host has another address or gateway now, and when somebody
+// else took the external port and another one will do.
+func (l *Lease) refresh(lost bool) error {
+	to := l.to
+	way, gwErr, err := l.m.locate(l.ctx, &to)
+	if l.ctx.Err() != nil {
+		return l.ctx.Err()
+	}
+	moved := err == nil && gwErr == nil && (way != l.op.way || to.addr != l.op.to.addr)
+	if !moved && !lost {
+		renewErr := l.renew()
+		switch {
+		case renewErr == nil || isTaken(renewErr) && l.to.exact:
+			return renewErr
+		case isTaken(renewErr):
+		case l.op.info.Method == protocol.PortMapUPnP && upnpCode(renewErr) == 0 && err == nil:
+			return l.rediscover(way, to, gwErr, renewErr)
+		default:
+			return renewErr
+		}
+	}
+	old, claim := l.op, l.Claim()
+	left := moved && (to.addr != old.to.addr || way.gw != old.way.gw)
+	if left {
+		l.leave(claim)
+	}
+	next := l.to
+	if !next.exact {
+		next.external = claim.External.Port()
+	}
+	if to.external = next.external; claim.fits(way, to) {
+		next.claim = claim
+	}
+	op, err := l.m.obtain(l.ctx, l.policy, next)
+	if err != nil {
+		if left {
+			l.op = &opening{info: old.info, way: way, to: to}
+		}
+		return err
+	}
+	l.adopt(op)
+	if !left && old.live != nil && old.info.Method == protocol.PortMapUPnP &&
+		(op.info.Method != old.info.Method || op.info.External.Port() != old.info.External.Port()) {
+		l.m.discard(old.live) // it may be permanent
+	}
+	return nil
+}
+
+func (l *Lease) adopt(op *opening) {
+	l.op = op
+	l.update(op.info, op.claim(), op.hosts())
+}
+
+// rediscover renews with the UPnP device's present control URL: many take
+// another port when they restart.
+func (l *Lease) rediscover(way route, to target, gwErr, renewErr error) error {
+	claim := l.Claim()
+	to.external, to.claim = claim.External.Port(), claim
+	op, _, err := l.m.attempt(l.ctx, []protocol.PortMapMethod{protocol.PortMapUPnP}, way, to, gwErr, leaseDuration(l.policy))
+	if err != nil || op == nil {
+		return renewErr
+	}
+	l.adopt(op)
+	return nil
+}
+
+// renew refreshes the mapping in place.
+func (l *Lease) renew() error {
+	ctx, cancel := context.WithTimeout(l.ctx, l.m.cfg.AttemptTimeout)
+	defer cancel()
+	external, granted, err := l.op.live.renew(ctx)
+	if taken, ok := errors.AsType[*PortTakenError](err); ok && taken.Offered != 0 {
+		removeWithin(l.ctx, l.op.live, compensateTimeout)
+	}
+	if err != nil {
+		return err
+	}
+	l.op.info.External = external
+	if granted > 0 {
+		l.op.info.Lease = granted
+	}
+	l.adopt(l.op)
+	return nil
+}
+
+// leave removes, best effort, the opening of an address or at a gateway that
+// is no longer in use.
+func (l *Lease) leave(claim Claim) {
+	if l.op.live == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(l.ctx, leaveTimeout)
+	defer cancel()
+	_ = life.Safe("portmap.leave", func() {
+		if l.op.live.remove(ctx) != nil { // the old address may be gone
+			_ = l.m.removeClaim(ctx, claim)
+		}
+	})
 }
 
 func isTaken(err error) bool {
@@ -122,14 +250,41 @@ func isTaken(err error) bool {
 	return ok
 }
 
+// checkBy asks the lease to confirm its opening at the time at.
+func (l *Lease) checkBy(at time.Time) {
+	l.mu.Lock()
+	if l.checkAt.IsZero() || at.Before(l.checkAt) {
+		l.checkAt = at
+	}
+	l.mu.Unlock()
+	select {
+	case l.kick <- struct{}{}:
+	default:
+	}
+}
+
+// check returns when the opening is to be confirmed, zero for no such wish.
+// With take the refresh that follows grants the wish.
+func (l *Lease) check(take bool) time.Time {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	at := l.checkAt
+	if take {
+		l.checkAt = time.Time{}
+	}
+	return at
+}
+
 // Info returns the opening as the gateway last granted it and a channel that
-// is closed when that changes. External is the zero value while the opening
-// is lost: its lifetime ran out without a renewal, or somebody else has the
-// port. The Lease keeps trying,
-// and a later renewal restores it. The channel is never closed without a
-// change, not even by Close. A permanent UPnP mapping, one with Lease zero,
-// is asked for again every half hour and counts as lost after an hour
-// without success.
+// is closed when that or the [Lease.Claim] changes. External is the zero
+// value while the opening is lost: its lifetime ran out without a renewal,
+// somebody else has the port, or this host moved and has none at its new
+// place yet. The Lease keeps trying with every method the Request allows, so
+// that Method can change too, and a later success restores it. Internal
+// follows this host's address when the Request left it unspecified. The
+// channel is never closed without a change, not even by Close. A permanent
+// UPnP mapping, one with Lease zero, is asked for again every half hour and
+// counts as lost after an hour without success.
 func (l *Lease) Info() (info protocol.PortMappingInfo, changed <-chan struct{}) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -138,32 +293,35 @@ func (l *Lease) Info() (info protocol.PortMappingInfo, changed <-chan struct{}) 
 
 // Claim returns what a later run needs to take the opening over, or to remove
 // it, if this one ends without closing the Lease. It can change whenever Info
-// does. Store it then, as JSON for example.
+// tells of a change. Store it then, as JSON for example.
 func (l *Lease) Claim() Claim {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.claim
 }
 
-// update records what a renewal brought. granted is zero when it failed or
-// the mapping is permanent; the lifetime then stays as it was.
-func (l *Lease) update(external netip.AddrPort, granted time.Duration) {
+// update records the opening as it is now.
+func (l *Lease) update(info protocol.PortMappingInfo, claim Claim, hosts [2]netip.Addr) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	next := l.info
-	next.External = external
-	if granted > 0 {
-		next.Lease = granted
+	same := info == l.info && claim == l.claim
+	l.info, l.claim, l.hosts = info, claim, hosts
+	if !same {
+		close(l.changed)
+		l.changed = make(chan struct{})
 	}
-	if next == l.info {
-		return
+}
+
+// lose records that there is no opening. The Claim stays, as the gateway may
+// still have something left of it.
+func (l *Lease) lose() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.info.External.IsValid() {
+		l.info.External = netip.AddrPort{}
+		close(l.changed)
+		l.changed = make(chan struct{})
 	}
-	l.info = next
-	if external.IsValid() {
-		l.claim.External = external
-	}
-	close(l.changed)
-	l.changed = make(chan struct{})
 }
 
 // renewAfter is the delay before the next renewal of a mapping with the
@@ -206,5 +364,8 @@ func (l *Lease) stopAndDelete(deadline time.Time) error {
 	case <-ctx.Done():
 		return errRenewStuck
 	}
-	return l.live.remove(ctx)
+	if l.op.live == nil {
+		return nil
+	}
+	return l.op.live.remove(ctx)
 }

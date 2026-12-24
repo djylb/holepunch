@@ -99,6 +99,18 @@ func (m *Mapper) runLookup(ctx context.Context, local netip.Addr, call *gatewayC
 	close(call.done)
 }
 
+// forgetGateways drops every cached result.
+func (m *Mapper) forgetGateways() {
+	c := &m.gw
+	c.mu.Lock()
+	for k, entry := range c.entries {
+		if !entry.expires.IsZero() {
+			delete(c.entries, k)
+		}
+	}
+	c.mu.Unlock()
+}
+
 // invalidateGateway drops the cached entry if it still names addr.
 func (m *Mapper) invalidateGateway(local, addr netip.Addr) {
 	c := &m.gw

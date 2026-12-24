@@ -157,6 +157,12 @@ type soapService struct {
 // gateway pick a free external port (IGD2).
 func (s *soapService) anyPort() bool { return s.urn == urnWANIP2 }
 
+// host is the address of the device.
+func (s *soapService) host() netip.Addr {
+	a, _ := netip.ParseAddr(s.control.Hostname())
+	return a
+}
+
 // externalIP is GetExternalIPAddress.
 func (s *soapService) externalIP(ctx context.Context) (string, error) {
 	out, err := s.call(ctx, "GetExternalIPAddress", nil)

@@ -175,7 +175,7 @@ func TestCleanupAfterClose(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := &recordingRemover{}
-	m.discard(r, compensateTimeout)
+	m.discard(r)
 	if r.calls != 1 || r.ctxErr != nil {
 		t.Fatalf("discard after Close: %d deletes, context error %v; want one delete with a live context", r.calls, r.ctxErr)
 	}

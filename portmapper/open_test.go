@@ -172,7 +172,7 @@ func fetchFirewall(t *testing.T, igd *fakeIGD) (*soapService, error) {
 	t.Helper()
 	m := newTestMapper(t, Config{}, testEnv{igd: igd})
 	way := route{loopback, loopback}
-	loc, err := ssdpSearch(t.Context(), m.openRequest, way, m.ssdpPort, false)
+	loc, _, err := ssdpSearch(t.Context(), m.openRequest, way, m.ssdpPort, false)
 	if err != nil {
 		return nil, err
 	}

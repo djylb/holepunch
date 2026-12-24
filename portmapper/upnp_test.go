@@ -21,7 +21,7 @@ func TestParseSSDPResponse(t *testing.T) {
 		return []byte("HTTP/1.1 200 OK\r\nST: " + st + "\r\nLOCATION: " + loc + "\r\n\r\n")
 	}
 	igd := "urn:schemas-upnp-org:device:InternetGatewayDevice:1"
-	if loc, ok := parseSSDPResponse(mk(igd, "http://192.168.1.1:5000/rootDesc.xml"), from); !ok || loc.String() != "http://192.168.1.1:5000/rootDesc.xml" {
+	if loc, _, ok := parseSSDPResponse(mk(igd, "http://192.168.1.1:5000/rootDesc.xml"), from); !ok || loc.String() != "http://192.168.1.1:5000/rootDesc.xml" {
 		t.Fatalf("valid answer rejected: %v %v", loc, ok)
 	}
 	for name, b := range map[string][]byte{
@@ -32,7 +32,7 @@ func TestParseSSDPResponse(t *testing.T) {
 		"not 200":                  []byte("HTTP/1.1 404 Not Found\r\nST: " + igd + "\r\nLOCATION: http://192.168.1.1/\r\n\r\n"),
 		"garbage":                  []byte("NOTIFY * HTTP/1.1\r\n\r\n"),
 	} {
-		if _, ok := parseSSDPResponse(b, from); ok {
+		if _, _, ok := parseSSDPResponse(b, from); ok {
 			t.Errorf("%s: accepted", name)
 		}
 	}

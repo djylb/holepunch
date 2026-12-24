@@ -93,7 +93,7 @@
 //	                      comment of a func-typed struct field or of an
 //	                      interface method
 //	//holepunch:netimpl   doc comment of a function in the root package,
-//	                      natprobe or tcpsock
+//	                      natprobe, portmapper or tcpsock
 //
 // A misplaced or misspelt directive would otherwise silently switch a check
 // off; so would a known one written with a space after the slashes

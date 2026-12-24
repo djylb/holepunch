@@ -252,34 +252,32 @@ func (k *keeper) keepRouter(ctx context.Context, local netip.AddrPort, ready cha
 	req := k.cfg.Request
 	req.Network, req.Internal = k.network, local
 	for {
-		began := time.Now()
 		req.Claim = k.claim
 		lease, err := k.cfg.Mapper.Open(ctx, req)
-		if err != nil {
-			k.setRouter(protocol.PortMappingInfo{}, portmapper.Claim{}, err)
-			first()
-		} else {
+		if err == nil {
 			k.claim = portmapper.Claim{}
 			k.holdLease(ctx, lease, first)
+			return
 		}
-		if ctx.Err() != nil || time.Since(began) < routerRetry && !sleep(ctx, routerRetry) {
+		k.setRouter(protocol.PortMappingInfo{}, portmapper.Claim{}, err)
+		first()
+		if !sleep(ctx, routerRetry) {
 			return
 		}
 	}
 }
 
-// holdLease reports what becomes of the lease until it is lost or ctx ends,
-// and closes it. A lost one is not waited for: the Lease keeps asking the
-// gateway it came from, and there may be another one now.
+// holdLease reports what becomes of the lease until ctx ends, and closes it.
+// A lost one keeps asking whichever gateway there is.
 func (k *keeper) holdLease(ctx context.Context, lease *portmapper.Lease, reported func()) {
 	defer func() { _ = lease.Close() }()
 	for {
 		info, changed := lease.Info()
+		var err error
 		if !info.External.IsValid() {
-			k.setRouter(protocol.PortMappingInfo{}, portmapper.Claim{}, errors.New("portkeep: the router's opening ran out"))
-			return
+			info, err = protocol.PortMappingInfo{}, errors.New("portkeep: the router's opening is lost")
 		}
-		k.setRouter(info, lease.Claim(), nil)
+		k.setRouter(info, lease.Claim(), err)
 		reported()
 		select {
 		case <-changed:

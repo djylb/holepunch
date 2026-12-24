@@ -23,9 +23,10 @@ type opener func(ctx context.Context, local netip.Addr) (*reqConn, error)
 // to schedule retransmissions: a socket the library owns is interrupted by
 // closing it, never by moving its deadline from another goroutine.
 type reqConn struct {
-	pc   net.PacketConn
-	stop func() bool // unregisters the close on the end of ctx
-	once sync.Once
+	pc    net.PacketConn
+	stop  func() bool                     // unregisters the close on the end of ctx
+	heard func(from netip.Addr, b []byte) // gets every accepted answer
+	once  sync.Once
 }
 
 // openRequest opens a request socket through Config.Network. It switches
@@ -50,12 +51,12 @@ func (m *Mapper) openRequest(ctx context.Context, local netip.Addr) (*reqConn, e
 		if !life.IsNil(pc) { // the switch panicked, or the Network broke its contract: do not leak the conn
 			_ = life.Safe("PacketConn.Close", func() { _ = pc.Close() })
 		}
-		return nil, err
+		return nil, because(errNoSocket, err)
 	}
 	if life.IsNil(pc) {
 		return nil, errNoConn
 	}
-	c := &reqConn{pc: pc}
+	c := &reqConn{pc: pc, heard: m.answered}
 	c.stop = context.AfterFunc(ctx, c.closeOnce)
 	return c, nil
 }

@@ -114,10 +114,31 @@ func newPhase(method protocol.PortMapMethod) *phase {
 
 // opening is a mapping and how it was made.
 type opening struct {
-	live liveMapping
+	live liveMapping // nil for one that was left behind
 	info protocol.PortMappingInfo
 	way  route
 	to   target // with the address in place of a wildcard
+}
+
+// lifetime is how long the opening lasts without a renewal.
+func (op *opening) lifetime() time.Duration {
+	if op.info.Lease <= 0 {
+		return permanentCheck
+	}
+	return op.info.Lease
+}
+
+// hosts returns the addresses of the gateway: the one routed through and
+// the one of the UPnP device, each invalid if there is none.
+func (op *opening) hosts() [2]netip.Addr {
+	hosts := [2]netip.Addr{op.way.gw}
+	switch live := op.live.(type) {
+	case *upnpMapping:
+		hosts[1] = live.svc.host()
+	case *pinhole:
+		hosts[1] = live.svc.host()
+	}
+	return hosts
 }
 
 // obtain is shared by Map and Open. It finds the gateway, runs the
@@ -346,7 +367,7 @@ func removeWithin(parent context.Context, r remover, timeout time.Duration) {
 // fails this method only, so the next one is still tried.
 func (m *Mapper) create(ctx context.Context, method protocol.PortMapMethod, r attemptResult, to target, lease time.Duration) (live liveMapping, info protocol.PortMappingInfo, err error) {
 	if r.orphan != nil {
-		m.discard(r.orphan, compensateTimeout)
+		m.discard(r.orphan)
 	}
 	if r.err != nil || r.create == nil {
 		return r.live, r.info, r.err
@@ -356,7 +377,7 @@ func (m *Mapper) create(ctx context.Context, method protocol.PortMapMethod, r at
 	perr := life.Safe("portmap.create", func() {
 		var orphan remover
 		if live, info, orphan, err = r.create(cctx, to, lease); orphan != nil {
-			m.discard(orphan, compensateTimeout)
+			m.discard(orphan)
 		}
 	})
 	if perr != nil {

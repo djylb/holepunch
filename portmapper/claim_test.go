@@ -1,7 +1,6 @@
 package portmapper
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"net/netip"
@@ -195,20 +194,22 @@ func TestClaimMethodGone(t *testing.T) {
 // TestRemoveFromAnotherAddress: PCP is told whose opening it is, and NAT-PMP
 // cannot be.
 func TestRemoveFromAnotherAddress(t *testing.T) {
-	gw, _, m := claimEnv(t)
-	c := crash(t, m, web(false, protocol.PortMapPCP))
-	c.Internal, c.Local = netip.AddrPortFrom(device4, 80), device4
-	m.discover = func(_ context.Context, local netip.Addr) (netip.Addr, error) {
-		if local == device4 {
-			return netip.Addr{}, errGatewayInterface
-		}
-		return loopback, nil
-	}
-	if err := m.Remove(t.Context(), c); err != nil {
+	n, m, _ := newLAN(t)
+	gw := n.gateways[gwA]
+	req := Request{Network: "tcp", Internal: netip.AddrPortFrom(hostA, 80), Policy: policy(0, protocol.PortMapPCP)}
+	l, err := m.Open(t.Context(), req)
+	if err != nil {
 		t.Fatal(err)
 	}
+	l.cancel()
+	<-l.done
+	c := l.Claim()
+	n.set(func(n *lan) { n.host = hostB })
+	if err := m.Remove(t.Context(), c); err != nil || gw.active() != 0 {
+		t.Fatalf("Remove() = %v, %d left", err, gw.active())
+	}
 	gw.set(func(f *fakeGW) {
-		if f.internal != device4 {
+		if f.internal != hostA {
 			t.Errorf("removed for %v", f.internal)
 		}
 	})

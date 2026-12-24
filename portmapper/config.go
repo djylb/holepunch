@@ -27,6 +27,18 @@ type Config struct {
 	//holepunch:callback
 	DialContext func(ctx context.Context, local netip.Addr, network, addr string) (net.Conn, error)
 
+	// Watch makes the Mapper look out for a gateway that restarted and for a
+	// host that moved, so that its openings are made again within seconds and
+	// not at the next renewal, up to half their lease later. From the first
+	// opening until Close it then follows the operating system's addresses and
+	// default routes, and while there are openings it listens for the
+	// gateway's announcements on UDP ports 5350 (PCP and NAT-PMP) and 1900
+	// (UPnP; not on Windows, whose own service uses that port). These sockets
+	// do not come from Network. Where one cannot be opened the Mapper works on
+	// without it. Leave it off in a process that has no openings for long, or
+	// whose Network is not the operating system's.
+	Watch bool
+
 	// AttemptTimeout bounds each network phase of a method: the PCP mapping
 	// request and the NAT-PMP and UPnP probes (which run in parallel), each
 	// NAT-PMP or UPnP mapping request, and each renewal. Default 1.2 s.

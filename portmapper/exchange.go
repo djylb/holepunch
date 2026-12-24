@@ -63,7 +63,9 @@ func (c *reqConn) exchange(ctx context.Context, server netip.AddrPort, req []byt
 				return false, nil
 			}
 			ok, err := accept(b)
-			isAnswer = ok || err != nil
+			if isAnswer = ok || err != nil; isAnswer && c.heard != nil {
+				c.heard(server.Addr(), b)
+			}
 			return isAnswer, err
 		})
 		if isAnswer {

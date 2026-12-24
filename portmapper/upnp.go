@@ -63,9 +63,12 @@ func (m *Mapper) upnpProbe(ctx context.Context, way route, to target) (*upnpProb
 // IPv6 firewall: at least one.
 func (m *Mapper) upnpServices(ctx context.Context, way route, ipv6 bool) ([]*soapService, error) {
 	hc := m.upnpClient(way.local)
-	loc, err := ssdpSearch(ctx, m.openRequest, way, m.ssdpPort, m.ssdpMulticast)
+	loc, boot, err := ssdpSearch(ctx, m.openRequest, way, m.ssdpPort, m.ssdpMulticast)
 	if err != nil {
 		return nil, err
+	}
+	if device, err := netip.ParseAddr(loc.Hostname()); err == nil {
+		m.booted(device, boot)
 	}
 	desc, err := fetchDescription(ctx, hc, loc)
 	if err != nil {

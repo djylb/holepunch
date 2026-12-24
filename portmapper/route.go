@@ -18,21 +18,26 @@ func SystemGateway(local netip.Addr) (netip.Addr, error) {
 	index, ipv6 := 0, false
 	if local = local.Unmap(); local.IsValid() && !local.IsUnspecified() {
 		ipv6 = local.Is6()
-		addrs, err := netmon.Addresses(nil)
-		if err != nil {
+		if index, err = interfaceOf(local); err != nil {
 			return netip.Addr{}, err
-		}
-		for _, a := range addrs {
-			if a.Prefix.Addr().WithZone("") == local.WithZone("") {
-				index = a.InterfaceIndex
-				break
-			}
-		}
-		if index == 0 {
-			return netip.Addr{}, errGatewayInterface
 		}
 	}
 	return pickGateway(routes, index, ipv6)
+}
+
+// interfaceOf returns the index of the interface that has an address of this
+// host.
+func interfaceOf(local netip.Addr) (int, error) {
+	addrs, err := netmon.Addresses(nil)
+	if err != nil {
+		return 0, err
+	}
+	for _, a := range addrs {
+		if a.Prefix.Addr().WithZone("") == local.WithZone("") {
+			return a.InterfaceIndex, nil
+		}
+	}
+	return 0, errGatewayInterface
 }
 
 // pickGateway returns the gateway of the first default route of a family through

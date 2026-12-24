@@ -22,8 +22,9 @@ const (
 
 // netImplPackages are the packages (module-relative) allowed to contain
 // //holepunch:netimpl functions: the root package's SystemNetwork,
-// natprobe's default Listen and tcpsock's TCP socket primitives.
-func netImplPackages() []string { return []string{"", "natprobe", "tcpsock"} }
+// natprobe's default Listen, tcpsock's TCP socket primitives and
+// portmapper's multicast listeners.
+func netImplPackages() []string { return []string{"", "natprobe", "portmapper", "tcpsock"} }
 
 // callbacks are the names annotated with //holepunch:callback.
 type callbacks struct {
@@ -176,5 +177,5 @@ func (c *checker) registerNetImpl(p *pkg, fd *ast.FuncDecl) string {
 		c.netimpl[fd] = true
 		return ""
 	}
-	return directivePrefix + dirNetImpl + " is only allowed in the root package, natprobe and tcpsock"
+	return directivePrefix + dirNetImpl + " is only allowed in the root package, natprobe, portmapper and tcpsock"
 }

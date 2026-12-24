@@ -58,7 +58,7 @@ func runKeep(args []string) error {
 		Interval: interval, Recheck: recheck,
 	}
 	if router {
-		m := portmapper.New(portmapper.Config{Network: holepunch.SystemNetwork()})
+		m := portmapper.New(portmapper.Config{Network: holepunch.SystemNetwork(), Watch: true})
 		defer func() { _ = m.Close() }()
 		cfg.Mapper = m
 	}

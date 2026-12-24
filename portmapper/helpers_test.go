@@ -138,6 +138,9 @@ func newTestMapper(t testing.TB, cfg Config, env testEnv) *testMapper {
 		gw = newFakeGW(t)
 		gw.set(func(f *fakeGW) { f.pcpMode, f.natMode = serveUnsupported, serveUnsupported })
 	}
+	if env.clk != nil {
+		gw.use(env.clk)
+	}
 	m.pcpPort = gw.port
 	if env.igd != nil {
 		m.ssdpPort = env.igd.ssdpPort

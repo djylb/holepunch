@@ -11,6 +11,7 @@ import (
 
 	"github.com/djylb/holepunch/internal/life"
 	"github.com/djylb/holepunch/protocol"
+	"github.com/djylb/netmon"
 	"github.com/djylb/timeshim"
 )
 
@@ -59,15 +60,22 @@ type Mapper struct {
 	closeErr  error
 	closeOnce sync.Once
 
-	mu     sync.Mutex
-	closed bool
-	leases map[*Lease]struct{}
+	mu       sync.Mutex
+	closed   bool
+	watching bool // whether watch was started
+	leases   map[*Lease]struct{}
+
+	news    news
+	rewatch chan struct{} // holds a token when a lease came, went or moved
 
 	// Set by New; tests in this package replace them before the first Map.
 	discover      func(ctx context.Context, local netip.Addr) (netip.Addr, error)
 	pcpPort       uint16 // PCP and NAT-PMP port on the gateway
 	ssdpPort      uint16 // unicast SSDP port on the gateway
 	ssdpMulticast bool   // also search the SSDP multicast group
+	hostState     func() string
+	subscribe     func(c chan<- struct{}, opts netmon.NotifyOptions) (stop func(), err error)
+	listen        func(local netip.Addr, group netip.AddrPort) (net.PacketConn, error)
 }
 
 // New returns a Mapper. It starts no goroutine and opens no socket until
@@ -83,6 +91,10 @@ func New(cfg Config) *Mapper {
 		pcpPort:       pcpServerPort,
 		ssdpPort:      ssdpPort,
 		ssdpMulticast: true,
+		rewatch:       make(chan struct{}, 1),
+		hostState:     systemHostState,
+		subscribe:     netmon.Notify,
+		listen:        listenMulticast,
 	}
 	m.cleanup, m.stopCleanup = context.WithCancel(context.Background())
 	if m.discover == nil {
@@ -204,7 +216,7 @@ func (m *Mapper) open(ctx context.Context, where string, policy protocol.PortMap
 		if err != nil {
 			return err
 		}
-		l, err = m.register(op)
+		l, err = m.register(policy, to, op)
 		return err
 	})
 	return l, err
@@ -308,13 +320,13 @@ func (m *Mapper) background(name string, fn func(ctx context.Context)) {
 
 // discard deletes, best effort and in the background, a mapping that Map
 // created or may have created but does not hand out.
-func (m *Mapper) discard(r remover, timeout time.Duration) {
-	m.background("portmap.discard", func(ctx context.Context) { removeWithin(ctx, r, timeout) })
+func (m *Mapper) discard(r remover) {
+	m.background("portmap.discard", func(ctx context.Context) { removeWithin(ctx, r, compensateTimeout) })
 }
 
 // register hands a created mapping to a new lease, or deletes it when Close
 // has started meanwhile.
-func (m *Mapper) register(op *opening) (*Lease, error) {
+func (m *Mapper) register(policy protocol.PortMappingPolicy, to target, op *opening) (*Lease, error) {
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
@@ -323,10 +335,16 @@ func (m *Mapper) register(op *opening) (*Lease, error) {
 		_ = op.live.remove(ctx)
 		return nil, errMapperClosed
 	}
-	l := newLease(m, op)
+	l := newLease(m, policy, to, op)
 	m.leases[l] = struct{}{}
+	first := m.cfg.Watch && !m.watching
+	m.watching = m.watching || first
 	m.mu.Unlock()
 	l.start()
+	if first {
+		m.g.Go("portmap.watch", m.watch)
+	}
+	m.leasesChanged()
 	return l, nil
 }
 
@@ -334,6 +352,7 @@ func (m *Mapper) forget(l *Lease) {
 	m.mu.Lock()
 	delete(m.leases, l)
 	m.mu.Unlock()
+	m.leasesChanged()
 }
 
 func (m *Mapper) isClosed() bool {

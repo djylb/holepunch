@@ -6,6 +6,9 @@ import (
 	"net/netip"
 	"sync"
 	"testing"
+	"time"
+
+	"github.com/djylb/timeshim"
 )
 
 // fakeGW is a PCP and NAT-PMP gateway: one UDP socket on 127.0.0.1 that
@@ -28,8 +31,9 @@ type heldRequest struct {
 }
 
 type pcpEntry struct {
-	nonce [12]byte
-	ext   uint16
+	internal netip.Addr
+	nonce    [12]byte
+	ext      uint16
 }
 
 type fakeGW struct {
@@ -41,7 +45,9 @@ type fakeGW struct {
 	done      chan struct{}
 
 	mu            sync.Mutex
-	epoch         uint32
+	clk           timeshim.Clock
+	started       time.Time
+	frozen        bool          // the epoch stands still
 	announce      pcpResultCode // answers ANNOUNCE requests
 	natResult     byte          // answers every NAT-PMP request, unless 0
 	pcpMode       serveMode
@@ -82,7 +88,8 @@ func newFakeGWAt(t testing.TB, addr netip.Addr) *fakeGW {
 		ext:       netip.MustParseAddr("203.0.113.7"),
 		done:      make(chan struct{}),
 		grant:     3600,
-		epoch:     1234,
+		clk:       timeshim.Real,
+		started:   time.Now().Add(-1234 * time.Second),
 		nextExt:   40000,
 		pcpActive: map[mappedPort]pcpEntry{},
 		natActive: map[mappedPort]uint16{},
@@ -115,6 +122,28 @@ func (f *fakeGW) counts() gwCounts {
 		natCreates: f.natCreates, natRenews: f.natRenews, natDeletes: f.natDeletes, natExtQueries: f.natExtQueries,
 		received: f.received,
 	}
+}
+
+// seconds is the epoch; f.mu is held.
+func (f *fakeGW) seconds() uint32 {
+	if f.frozen {
+		return 1234
+	}
+	return uint32(f.clk.Now().Sub(f.started) / time.Second)
+}
+
+// use sets the clock of the epoch.
+func (f *fakeGW) use(clk timeshim.Clock) {
+	f.set(func(f *fakeGW) { f.clk, f.started = clk, clk.Now().Add(-1234*time.Second) })
+}
+
+// restart loses every mapping and starts the epoch anew.
+func (f *fakeGW) restart() {
+	f.set(func(f *fakeGW) {
+		clear(f.pcpActive)
+		clear(f.natActive)
+		f.started = f.clk.Now()
+	})
 }
 
 func (f *fakeGW) active() int {
@@ -205,7 +234,7 @@ func (f *fakeGW) handlePCP(b []byte) []byte {
 	if len(b) == pcpHeaderLen && b[1] == pcpOpAnnounce {
 		resp := make([]byte, pcpHeaderLen)
 		resp[0], resp[1], resp[3] = pcpVersion, pcpOpReply|pcpOpAnnounce, byte(f.announce)
-		binary.BigEndian.PutUint32(resp[8:12], f.epoch)
+		binary.BigEndian.PutUint32(resp[8:12], f.seconds())
 		return resp
 	}
 	if len(b) < pcpMapMsgLen || b[1] != pcpOpMap {
@@ -226,7 +255,7 @@ func (f *fakeGW) handlePCP(b []byte) []byte {
 	resp := make([]byte, pcpMapMsgLen)
 	resp[0] = pcpVersion
 	resp[1] = pcpOpMap | pcpOpReply
-	binary.BigEndian.PutUint32(resp[8:12], f.epoch)
+	binary.BigEndian.PutUint32(resp[8:12], f.seconds())
 	copy(resp[pcpHeaderLen:], op[:20])
 	ext := f.ext
 	if f.internal.Is6() {
@@ -256,7 +285,7 @@ func (f *fakeGW) handlePCP(b []byte) []byte {
 		f.pcpRenews++
 		f.lastRenew = internal
 	} else {
-		e = pcpEntry{nonce: nonce, ext: f.allocExt(suggested)}
+		e = pcpEntry{nonce: nonce, internal: f.internal, ext: f.allocExt(suggested)}
 		f.pcpActive[internal] = e
 		f.pcpCreates++
 	}
@@ -289,7 +318,7 @@ func (f *fakeGW) handleNATPMP(b []byte) []byte {
 		f.natExtQueries++
 		resp := make([]byte, natpmpExtRespLen)
 		resp[1] = natpmpOpReply
-		binary.BigEndian.PutUint32(resp[4:8], f.epoch)
+		binary.BigEndian.PutUint32(resp[4:8], f.seconds())
 		ext4 := f.ext.As4()
 		copy(resp[8:12], ext4[:])
 		return resp
@@ -305,7 +334,7 @@ func (f *fakeGW) handleNATPMP(b []byte) []byte {
 		lifetime := binary.BigEndian.Uint32(b[8:12])
 		resp := make([]byte, natpmpMapRespLen)
 		resp[1] = natpmpOpReply + b[1]
-		binary.BigEndian.PutUint32(resp[4:8], f.epoch)
+		binary.BigEndian.PutUint32(resp[4:8], f.seconds())
 		binary.BigEndian.PutUint16(resp[8:10], internal.number)
 		ext, exists := f.natActive[internal]
 		if lifetime == 0 {
