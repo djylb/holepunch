@@ -41,6 +41,9 @@ type fakeGW struct {
 	done      chan struct{}
 
 	mu            sync.Mutex
+	epoch         uint32
+	announce      pcpResultCode // answers ANNOUNCE requests
+	natResult     byte          // answers every NAT-PMP request, unless 0
 	pcpMode       serveMode
 	natMode       serveMode
 	held          []heldRequest // PCP requests held by holdPCP
@@ -78,6 +81,7 @@ func newFakeGWAt(t testing.TB, addr netip.Addr) *fakeGW {
 		ext:       netip.MustParseAddr("203.0.113.7"),
 		done:      make(chan struct{}),
 		grant:     3600,
+		epoch:     1234,
 		nextExt:   40000,
 		pcpActive: map[mappedPort]pcpEntry{},
 		natActive: map[mappedPort]uint16{},
@@ -197,6 +201,12 @@ func (f *fakeGW) handlePCP(b []byte) []byte {
 		return []byte{natpmpVersion, natpmpOpReply + b[1]&0x7f, 0, 1, 0, 0, 0, 0}
 	case serveOK, serveNoReply: // handled below
 	}
+	if len(b) == pcpHeaderLen && b[1] == pcpOpAnnounce {
+		resp := make([]byte, pcpHeaderLen)
+		resp[0], resp[1], resp[3] = pcpVersion, pcpOpReply|pcpOpAnnounce, byte(f.announce)
+		binary.BigEndian.PutUint32(resp[8:12], f.epoch)
+		return resp
+	}
 	if len(b) < pcpMapMsgLen || b[1] != pcpOpMap {
 		return nil
 	}
@@ -215,7 +225,7 @@ func (f *fakeGW) handlePCP(b []byte) []byte {
 	resp := make([]byte, pcpMapMsgLen)
 	resp[0] = pcpVersion
 	resp[1] = pcpOpMap | pcpOpReply
-	binary.BigEndian.PutUint32(resp[8:12], 1234)
+	binary.BigEndian.PutUint32(resp[8:12], f.epoch)
 	copy(resp[pcpHeaderLen:], op[:20])
 	ext := f.ext
 	if f.internal.Is6() {
@@ -268,12 +278,17 @@ func (f *fakeGW) handleNATPMP(b []byte) []byte {
 		return resp
 	case serveOK, serveNoReply: // handled below
 	}
+	if f.natResult != 0 {
+		resp := make([]byte, natpmpExtRespLen)
+		resp[1], resp[3] = natpmpOpReply|b[1], f.natResult
+		return resp
+	}
 	switch b[1] {
 	case natpmpOpExternal:
 		f.natExtQueries++
 		resp := make([]byte, natpmpExtRespLen)
 		resp[1] = natpmpOpReply
-		binary.BigEndian.PutUint32(resp[4:8], 1234)
+		binary.BigEndian.PutUint32(resp[4:8], f.epoch)
 		ext4 := f.ext.As4()
 		copy(resp[8:12], ext4[:])
 		return resp
@@ -289,7 +304,7 @@ func (f *fakeGW) handleNATPMP(b []byte) []byte {
 		lifetime := binary.BigEndian.Uint32(b[8:12])
 		resp := make([]byte, natpmpMapRespLen)
 		resp[1] = natpmpOpReply + b[1]
-		binary.BigEndian.PutUint32(resp[4:8], 1234)
+		binary.BigEndian.PutUint32(resp[4:8], f.epoch)
 		binary.BigEndian.PutUint16(resp[8:10], internal.number)
 		ext, exists := f.natActive[internal]
 		if lifetime == 0 {

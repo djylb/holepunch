@@ -167,6 +167,23 @@ func (m *Mapper) Open(ctx context.Context, req Request) (*Lease, error) {
 }
 
 func (m *Mapper) open(ctx context.Context, where string, policy protocol.PortMappingPolicy, resolve func() (target, error)) (l *Lease, err error) {
+	err = m.call(ctx, where, func(ctx context.Context) error {
+		to, err := resolve()
+		if err != nil {
+			return err
+		}
+		if to.external == 0 {
+			to.external = to.port.number
+		}
+		l, err = m.acquire(ctx, policy, to)
+		return err
+	})
+	return l, err
+}
+
+// call runs fn, the body of an exported method, behind a recover boundary and
+// with a context that also ends when the Mapper closes.
+func (m *Mapper) call(ctx context.Context, where string, fn func(ctx context.Context) error) (err error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -179,18 +196,16 @@ func (m *Mapper) open(ctx context.Context, where string, policy protocol.PortMap
 			err = errNoNetwork
 			return
 		}
-		var to target
-		if to, err = resolve(); err == nil {
-			if to.external == 0 {
-				to.external = to.port.number
-			}
-			l, err = m.acquire(ctx, policy, to)
-		}
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		stop := context.AfterFunc(m.g.Context(), cancel)
+		defer stop()
+		err = fn(ctx)
 	})
 	if perr != nil {
-		return nil, perr
+		return perr
 	}
-	return l, err
+	return err
 }
 
 // Close deletes every mapping the Mapper still holds, makes in-flight calls

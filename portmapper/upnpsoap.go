@@ -59,11 +59,11 @@ func fetchDescription(ctx context.Context, hc *http.Client, loc *url.URL) (*upnp
 	}
 	resp, err := hc.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, because(ErrNoAnswer, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("upnp: description %s: HTTP %s", loc, resp.Status)
+		return nil, because(ErrRefused, fmt.Errorf("upnp: description %s: HTTP %s", loc, resp.Status))
 	}
 	desc := new(upnpDescription)
 	if err := newXMLDecoder(resp.Body).Decode(desc); err != nil {
@@ -221,6 +221,14 @@ func (e *upnpError) Error() string {
 	return fmt.Sprintf("upnp: %s: error %d %s", e.Action, e.Code, e.Description)
 }
 
+// Unwrap returns the reason the code stands for.
+func (e *upnpError) Unwrap() error {
+	if e.Code == upnpErrAction || e.Code == upnpErrNotImplemented {
+		return ErrNoService
+	}
+	return ErrRefused
+}
+
 // upnpCode returns the UPnP error code of a SOAP fault in err's chain, or 0.
 func upnpCode(err error) int {
 	if ue, ok := errors.AsType[*upnpError](err); ok {
@@ -253,7 +261,7 @@ func (s *soapService) call(ctx context.Context, action string, args [][2]string)
 	req.Header["SOAPAction"] = []string{`"` + s.urn + "#" + action + `"`}
 	resp, err := s.hc.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("upnp: %s: %w", action, err)
+		return nil, because(ErrNoAnswer, fmt.Errorf("upnp: %s: %w", action, err))
 	}
 	defer func() { _ = resp.Body.Close() }()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxSOAPResponse+1))
@@ -269,7 +277,7 @@ func (s *soapService) call(ctx context.Context, action string, args [][2]string)
 		fault.Action = action
 		return nil, fault
 	case resp.StatusCode != http.StatusOK:
-		return nil, fmt.Errorf("upnp: %s: HTTP %s", action, resp.Status)
+		return nil, because(ErrRefused, fmt.Errorf("upnp: %s: HTTP %s", action, resp.Status))
 	case perr != nil:
 		return nil, fmt.Errorf("upnp: %s: %w", action, perr)
 	}

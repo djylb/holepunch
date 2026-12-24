@@ -30,14 +30,23 @@ var natpmpResultNames = [...]string{
 	"success", "unsupported version", "not authorized", "network failure", "out of resources", "unsupported opcode",
 }
 
-func natpmpError(code uint16) error {
-	if code == 1 {
+// natpmpError is the error of result code in the answer to opcode op.
+func natpmpError(op byte, code uint16) error {
+	reason := ErrRefused
+	switch {
+	case code == 1:
 		return errNATPMPUnsupported
+	case code == 2 && op == natpmpOpExternal: // there is nothing else to refuse (RFC 6886, section 3.5)
+		reason = ErrDisabled
+	case code == 3:
+		reason = ErrNoAddress
+	case code == 5:
+		reason = ErrNoService
 	}
 	if int(code) < len(natpmpResultNames) {
-		return fmt.Errorf("nat-pmp: gateway answered %q", natpmpResultNames[code])
+		return because(reason, fmt.Errorf("nat-pmp: gateway answered %q", natpmpResultNames[code]))
 	}
-	return fmt.Errorf("nat-pmp: gateway answered result %d", code)
+	return because(reason, fmt.Errorf("nat-pmp: gateway answered result %d", code))
 }
 
 // natpmpHeader checks the common answer header. ok=false means b does not
@@ -50,7 +59,7 @@ func natpmpHeader(b []byte, op byte) (ok bool, err error) {
 		return false, nil
 	}
 	if code := binary.BigEndian.Uint16(b[2:4]); code != 0 {
-		return false, natpmpError(code)
+		return false, natpmpError(op, code)
 	}
 	return true, nil
 }
@@ -127,7 +136,7 @@ func natpmpExternal(ctx context.Context, open opener, server netip.AddrPort, cli
 		return ok, err
 	})
 	if err == nil && ext.IsUnspecified() {
-		err = errors.New("gateway has no external address")
+		err = because(ErrNoAddress, errors.New("gateway has no external address"))
 	}
 	return ext, err
 }

@@ -19,6 +19,8 @@ import (
 
 const (
 	upnpMappingDescription = "holepunch"
+	upnpErrAction          = 401 // Invalid Action
+	upnpErrNotImplemented  = 602 // Optional Action Not Implemented
 	upnpErrConflict        = 718 // ConflictInMappingEntry
 	upnpErrPermanent       = 725 // OnlyPermanentLeasesSupported
 )
@@ -75,7 +77,7 @@ func upnpDiscover(ctx context.Context, open opener, hc *http.Client, way route, 
 		return nil, err
 	}
 	if len(services) == 0 {
-		return nil, fmt.Errorf("upnp: %s has none of the services %s", loc, strings.Join(wanted, ", "))
+		return nil, because(ErrNoService, fmt.Errorf("upnp: %s has none of the services %s", loc, strings.Join(wanted, ", ")))
 	}
 	if ipv6 {
 		if err := services[0].pinholesAllowed(ctx); err != nil {
@@ -108,7 +110,7 @@ func upnpExternal(ctx context.Context, svc *soapService) (netip.Addr, error) {
 			return a, nil
 		}
 	}
-	return netip.Addr{}, fmt.Errorf("upnp: unusable external address %q", s)
+	return netip.Addr{}, because(ErrNoAddress, fmt.Errorf("upnp: unusable external address %q", s))
 }
 
 // upnpMapping is one live UPnP port mapping, owned by its lease.

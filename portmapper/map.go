@@ -121,8 +121,6 @@ func (m *Mapper) acquire(ctx context.Context, policy protocol.PortMappingPolicy,
 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	stop := context.AfterFunc(m.g.Context(), cancel)
-	defer stop()
 
 	way, gwErr, err := m.locate(ctx, &to)
 	if err != nil {

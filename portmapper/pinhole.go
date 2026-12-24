@@ -25,10 +25,10 @@ func (s *soapService) pinholesAllowed(ctx context.Context) error {
 		return err
 	}
 	if upnpFalse(out["FirewallEnabled"]) {
-		return errors.New("upnp: the gateway's IPv6 firewall is off")
+		return because(ErrDisabled, errors.New("upnp: the gateway's IPv6 firewall is off"))
 	}
 	if upnpFalse(out["InboundPinholeAllowed"]) {
-		return errors.New("upnp: the gateway does not allow IPv6 openings")
+		return because(ErrDisabled, errors.New("upnp: the gateway does not allow IPv6 openings"))
 	}
 	return nil
 }

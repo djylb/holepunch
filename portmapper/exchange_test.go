@@ -170,8 +170,26 @@ func TestExchangeRetransmits(t *testing.T) {
 	testkit.WaitFor(t, "every send at the gateway", func() bool { return gw.counts().received == len(sends) })
 }
 
+// movedConn shows the datagrams of one loopback port as coming from addr.
+type movedConn struct {
+	net.PacketConn
+	port uint16
+	addr netip.Addr
+}
+
+func (c *movedConn) ReadFrom(b []byte) (int, net.Addr, error) {
+	n, from, err := c.PacketConn.ReadFrom(b)
+	if u, ok := from.(*net.UDPAddr); ok && u.Port == int(c.port) {
+		from = net.UDPAddrFromAddrPort(netip.AddrPortFrom(c.addr, c.port))
+	}
+	return n, from, err
+}
+
+// TestExchangeAcceptsOnlyTheServer: the address decides, not the port, as
+// some gateways answer from another one.
 func TestExchangeAcceptsOnlyTheServer(t *testing.T) {
 	server := listenLoopback(t)
+	otherPort := listenLoopback(t)
 	spoofer := listenLoopback(t)
 	m := newTestMapper(t, Config{}, testEnv{})
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -181,6 +199,7 @@ func TestExchangeAcceptsOnlyTheServer(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Close()
+	c.pc = &movedConn{c.pc, portOf(spoofer), netip.MustParseAddr("192.0.2.66")}
 
 	errc := make(chan error, 1)
 	go func() {
@@ -198,7 +217,7 @@ func TestExchangeAcceptsOnlyTheServer(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 		_, err = server.WriteToUDPAddrPort([]byte("ignored"), client)
 		if err == nil {
-			_, err = server.WriteToUDPAddrPort([]byte("answer"), client)
+			_, err = otherPort.WriteToUDPAddrPort([]byte("answer"), client)
 		}
 		errc <- err
 	}()

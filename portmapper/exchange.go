@@ -39,7 +39,9 @@ const (
 // answer from server, the socket fails or ctx ends. accept returns
 // (false, nil) for datagrams that do not answer this request (stale answers,
 // another client's nonce) and an error for a definitive negative answer;
-// datagrams from anyone but server are ignored.
+// datagrams from any other address are ignored. The source port may differ:
+// some gateways answer from another one than they were asked on, and RFC 6886
+// has the client compare the address only.
 func (c *reqConn) exchange(ctx context.Context, server netip.AddrPort, req []byte, accept func([]byte) (bool, error)) (outcome, error) {
 	dst := net.UDPAddrFromAddrPort(server)
 	buf := make([]byte, readBufSize)
@@ -57,7 +59,7 @@ func (c *reqConn) exchange(ctx context.Context, server netip.AddrPort, req []byt
 		out = unanswered
 		isAnswer := false
 		err := c.readRound(ctx, time.Now().Add(interval), buf, func(b []byte, from netip.AddrPort) (bool, error) {
-			if from != server {
+			if from.Addr() != server.Addr() {
 				return false, nil
 			}
 			ok, err := accept(b)

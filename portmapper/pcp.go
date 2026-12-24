@@ -14,14 +14,15 @@ import (
 	"github.com/djylb/holepunch/protocol"
 )
 
-// PCP wire format (RFC 6887). Only the MAP opcode is used.
+// PCP wire format (RFC 6887). Only the ANNOUNCE and MAP opcodes are used.
 const (
-	pcpVersion   = 2
-	pcpOpMap     = 1
-	pcpOpReply   = 0x80
-	pcpHeaderLen = 24
-	pcpMapLen    = 36
-	pcpMapMsgLen = pcpHeaderLen + pcpMapLen
+	pcpVersion    = 2
+	pcpOpAnnounce = 0
+	pcpOpMap      = 1
+	pcpOpReply    = 0x80
+	pcpHeaderLen  = 24
+	pcpMapLen     = 36
+	pcpMapMsgLen  = pcpHeaderLen + pcpMapLen
 
 	pcpOptThirdParty = 1 // the option's data is the internal address
 	pcpThirdPartyLen = 16
@@ -33,6 +34,10 @@ const (
 	pcpSuccess         pcpResultCode = 0
 	pcpUnsuppVersion   pcpResultCode = 1
 	pcpNotAuthorized   pcpResultCode = 2
+	pcpUnsuppOpcode    pcpResultCode = 4
+	pcpUnsuppOption    pcpResultCode = 5
+	pcpNetworkFailure  pcpResultCode = 7
+	pcpUnsuppProtocol  pcpResultCode = 9
 	pcpAddressMismatch pcpResultCode = 12
 )
 
@@ -56,6 +61,16 @@ type pcpMapResponse struct {
 	external netip.AddrPort
 }
 
+// buildPCPHeader returns a request of size bytes with the common header set.
+func buildPCPHeader(op byte, client netip.Addr, lifetime uint32, size int) []byte {
+	pkt := make([]byte, size)
+	pkt[0], pkt[1] = pcpVersion, op
+	binary.BigEndian.PutUint32(pkt[4:8], lifetime)
+	clientIP := client.As16()
+	copy(pkt[8:24], clientIP[:])
+	return pkt
+}
+
 // buildPCPMap encodes a MAP request for the given client and transport port.
 // suggested is the external address hint; an invalid suggested address means
 // "no preference": ::ffff:0.0.0.0 for an IPv4 internal address and :: for an
@@ -63,12 +78,7 @@ type pcpMapResponse struct {
 // client's goes into a THIRD_PARTY option (RFC 6887, section 13.1). One mapping uses the same nonce for its create, every
 // renewal and its delete (RFC 6887, section 11.2).
 func buildPCPMap(client, internal netip.Addr, nonce [12]byte, port mappedPort, suggested netip.AddrPort, lifetime uint32) []byte {
-	pkt := make([]byte, pcpMapMsgLen)
-	pkt[0] = pcpVersion
-	pkt[1] = pcpOpMap
-	binary.BigEndian.PutUint32(pkt[4:8], lifetime)
-	clientIP := client.As16()
-	copy(pkt[8:24], clientIP[:])
+	pkt := buildPCPHeader(pcpOpMap, client, lifetime, pcpMapMsgLen)
 
 	op := pkt[pcpHeaderLen:]
 	copy(op[0:12], nonce[:])
@@ -125,10 +135,51 @@ func parsePCPMap(b []byte, nonce [12]byte, port mappedPort) (resp pcpMapResponse
 }
 
 func pcpError(code pcpResultCode) error {
-	if code == pcpUnsuppVersion {
+	reason := ErrRefused
+	switch code {
+	case pcpUnsuppVersion:
 		return errPCPUnsupported
+	case pcpUnsuppOpcode, pcpUnsuppOption, pcpUnsuppProtocol:
+		reason = ErrNoService
+	case pcpNetworkFailure:
+		reason = ErrNoAddress
+	default:
 	}
-	return fmt.Errorf("pcp: gateway answered %s", code)
+	return because(reason, fmt.Errorf("pcp: gateway answered %s", code))
+}
+
+// parsePCPAnnounce checks whether b is the answer to an ANNOUNCE request, with
+// results as parsePCPMap. Any answer in PCP's own version will do, except one
+// that refuses the client.
+func parsePCPAnnounce(b []byte) (ok bool, err error) {
+	if len(b) >= 2 && b[0] == natpmpVersion && b[1] >= pcpOpReply {
+		return false, errPCPUnsupported
+	}
+	if len(b) < pcpHeaderLen || b[0] != pcpVersion || b[1] != pcpOpAnnounce|pcpOpReply {
+		return false, nil
+	}
+	switch code := pcpResultCode(b[3]); code {
+	case pcpSuccess, pcpUnsuppOpcode: // servers older than the opcode's final form map ports all the same
+		return true, nil
+	case pcpNotAuthorized:
+		return false, because(ErrDisabled, fmt.Errorf("pcp: gateway answered %s", code))
+	default:
+		return false, pcpError(code)
+	}
+}
+
+// pcpAnnounce asks whether the gateway speaks PCP. The ANNOUNCE request has
+// no effect there (RFC 6887, section 14.1).
+func pcpAnnounce(ctx context.Context, open opener, server netip.AddrPort, client netip.Addr) error {
+	c, err := open(ctx, client)
+	if err == nil {
+		defer c.Close()
+		_, err = c.exchange(ctx, server, buildPCPHeader(pcpOpAnnounce, client, 0, pcpHeaderLen), parsePCPAnnounce)
+	}
+	if err != nil {
+		return fmt.Errorf("pcp: %w", err)
+	}
+	return nil
 }
 
 // pcpMapping is one live PCP mapping, owned by its lease.
