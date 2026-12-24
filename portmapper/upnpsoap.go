@@ -166,13 +166,13 @@ func (s *soapService) externalIP(ctx context.Context) (string, error) {
 // mappingArgs are the arguments of AddPortMapping and AddAnyPortMapping, in
 // the order the specification lists them: some gateways read them by
 // position.
-func mappingArgs(ext uint16, port mappedPort, client string, lease uint32) [][2]string {
+func mappingArgs(ext uint16, to target, lease uint32) [][2]string {
 	return [][2]string{
 		{"NewRemoteHost", ""},
 		{"NewExternalPort", strconv.Itoa(int(ext))},
-		{"NewProtocol", port.proto.String()},
-		{"NewInternalPort", strconv.Itoa(int(port.number))},
-		{"NewInternalClient", client},
+		{"NewProtocol", to.port.proto.String()},
+		{"NewInternalPort", strconv.Itoa(int(to.port.number))},
+		{"NewInternalClient", to.addr.String()},
 		{"NewEnabled", "1"},
 		{"NewPortMappingDescription", upnpMappingDescription},
 		{"NewLeaseDuration", strconv.FormatUint(uint64(lease), 10)},
@@ -180,15 +180,15 @@ func mappingArgs(ext uint16, port mappedPort, client string, lease uint32) [][2]
 }
 
 // addPortMapping is AddPortMapping.
-func (s *soapService) addPortMapping(ctx context.Context, ext uint16, port mappedPort, client string, lease uint32) error {
-	_, err := s.call(ctx, "AddPortMapping", mappingArgs(ext, port, client, lease))
+func (s *soapService) addPortMapping(ctx context.Context, ext uint16, to target, lease uint32) error {
+	_, err := s.call(ctx, "AddPortMapping", mappingArgs(ext, to, lease))
 	return err
 }
 
 // addAnyPortMapping is AddAnyPortMapping: the gateway
 // returns the external port it reserved, ext when free.
-func (s *soapService) addAnyPortMapping(ctx context.Context, ext uint16, port mappedPort, client string, lease uint32) (uint16, error) {
-	out, err := s.call(ctx, "AddAnyPortMapping", mappingArgs(ext, port, client, lease))
+func (s *soapService) addAnyPortMapping(ctx context.Context, ext uint16, to target, lease uint32) (uint16, error) {
+	out, err := s.call(ctx, "AddAnyPortMapping", mappingArgs(ext, to, lease))
 	if err != nil {
 		return 0, err
 	}

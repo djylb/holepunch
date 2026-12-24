@@ -146,9 +146,9 @@ type natpmpMapping struct {
 	open     opener
 	server   netip.AddrPort
 	client   netip.Addr
+	to       target
 	external netip.AddrPort
-	port     mappedPort // internal port
-	lifetime uint32     // requested lifetime, seconds
+	lifetime uint32 // requested lifetime, seconds
 }
 
 // create is the probe's creator: it requests a mapping of the probe's client
@@ -157,7 +157,7 @@ func (p *natpmpProbe) create(ctx context.Context, to target, lease time.Duration
 	if err := faultinject.Point(pointMap); err != nil {
 		return nil, info, nil, err
 	}
-	nm := &natpmpMapping{open: p.open, server: p.server, client: p.client, port: to.port, lifetime: uint32(lease / time.Second)}
+	nm := &natpmpMapping{open: p.open, server: p.server, client: p.client, to: to, lifetime: uint32(lease / time.Second)}
 	extPort, lifetime, out, err := nm.request(ctx, to.external, nm.lifetime)
 	if err != nil {
 		if out == unanswered {
@@ -167,6 +167,9 @@ func (p *natpmpProbe) create(ctx context.Context, to target, lease time.Duration
 	}
 	nm.external = netip.AddrPortFrom(p.external, extPort)
 	if err := validMapping(nm.client, nm.external, lifetime); err != nil {
+		return nil, info, nm, fmt.Errorf("nat-pmp: %w", err)
+	}
+	if err := to.check(extPort); err != nil {
 		return nil, info, nm, fmt.Errorf("nat-pmp: %w", err)
 	}
 	info = protocol.PortMappingInfo{
@@ -184,8 +187,8 @@ func (nm *natpmpMapping) request(ctx context.Context, suggested uint16, lifetime
 		return 0, 0, notSent, err
 	}
 	defer c.Close()
-	out, err = c.exchange(ctx, nm.server, buildNATPMPMap(nm.port, suggested, lifetime), func(b []byte) (bool, error) {
-		e, l, ok, err := parseNATPMPMap(b, nm.port)
+	out, err = c.exchange(ctx, nm.server, buildNATPMPMap(nm.to.port, suggested, lifetime), func(b []byte) (bool, error) {
+		e, l, ok, err := parseNATPMPMap(b, nm.to.port)
 		if ok {
 			extPort, granted = e, l
 		}
@@ -204,6 +207,9 @@ func (nm *natpmpMapping) renew(ctx context.Context) (netip.AddrPort, time.Durati
 	external := netip.AddrPortFrom(ext, extPort)
 	if err == nil {
 		err = validMapping(nm.client, external, lifetime)
+	}
+	if err == nil {
+		err = nm.to.check(extPort)
 	}
 	if err != nil {
 		return netip.AddrPort{}, 0, fmt.Errorf("nat-pmp renew: %w", err)

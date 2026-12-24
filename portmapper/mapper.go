@@ -2,6 +2,7 @@ package portmapper
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -136,8 +137,12 @@ type Request struct {
 	// address.
 	Internal netip.AddrPort
 	// ExternalPort is the external port to suggest. Zero suggests the
-	// internal port. The gateway may choose another one.
+	// internal port. The gateway may choose another one, unless Exact is set.
 	ExternalPort uint16
+	// Exact insists on the external port. When the gateway has given it to
+	// somebody else, or opens another one, which is then given back, Open
+	// fails with a [PortTakenError]. The Lease holds that port or none.
+	Exact bool
 	// OtherDevice says that Internal belongs to another device behind the
 	// same gateway: the request is sent from this host's own address on that
 	// device's behalf. PCP does so with its THIRD_PARTY option and UPnP by
@@ -154,7 +159,7 @@ type Request struct {
 // behind req.Internal and should close the Lease before it. TCP and UDP may
 // share a port number. Open each transport only once per internal endpoint.
 func (m *Mapper) Open(ctx context.Context, req Request) (*Lease, error) {
-	to := target{addr: req.Internal.Addr(), port: mappedPort{number: req.Internal.Port()}, external: req.ExternalPort, device: req.OtherDevice}
+	to := target{addr: req.Internal.Addr(), port: mappedPort{number: req.Internal.Port()}, external: req.ExternalPort, exact: req.Exact, device: req.OtherDevice}
 	switch req.Network {
 	case "tcp":
 		to.port.proto = tcp
@@ -162,6 +167,9 @@ func (m *Mapper) Open(ctx context.Context, req Request) (*Lease, error) {
 		to.port.proto = udp
 	default:
 		return nil, fmt.Errorf("portmapper: unknown network %q", req.Network)
+	}
+	if req.Exact && to.ipv6() && req.ExternalPort != 0 && req.ExternalPort != req.Internal.Port() {
+		return nil, errors.New("portmapper: an IPv6 address keeps its port outside")
 	}
 	return m.open(ctx, "portmapper.Open", req.Policy, func() (target, error) { return to, nil })
 }

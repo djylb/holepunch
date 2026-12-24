@@ -26,7 +26,16 @@ type target struct {
 	addr     netip.Addr // invalid until locate resolves a wildcard address
 	port     mappedPort
 	external uint16 // suggested external port
+	exact    bool   // no other external port will do
 	device   bool   // addr belongs to another device
+}
+
+// check says why the port the gateway opened will not do.
+func (t target) check(external uint16) error {
+	if t.exact && external != t.external {
+		return &PortTakenError{Port: t.external, Offered: external}
+	}
+	return nil
 }
 
 // ipv6 reports whether the target asks for an opening in an IPv6 firewall.
@@ -173,6 +182,7 @@ func (m *Mapper) acquire(ctx context.Context, policy protocol.PortMappingPolicy,
 	if ctx.Err() != nil {
 		return nil, m.ctxErr(ctx)
 	}
+	errs.shareHolder()
 	if gwErr == nil {
 		m.invalidateGateway(way.local, way.gw) // nothing answered: look the gateway up again next time
 	}

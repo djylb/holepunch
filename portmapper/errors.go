@@ -38,6 +38,31 @@ var (
 	ErrNoList = errors.New("portmapper: the gateway cannot list its mappings")
 )
 
+// PortTakenError says that an external port cannot be had because another
+// mapping has it. [Mapper.Open] returns it, wrapped, for a Request with Exact.
+type PortTakenError struct {
+	// Holder is the mapping that has the port, as far as the gateway tells:
+	// the zero value when it does not. Its Internal may be the address and
+	// port of the Request, in a mapping that somebody else made for it.
+	Holder Mapping
+	// Port is the external port that was wanted.
+	Port uint16
+	// Offered is the port the gateway opened instead, which has been given
+	// back, or zero.
+	Offered uint16
+}
+
+func (e *PortTakenError) Error() string {
+	s := fmt.Sprintf("portmapper: external port %d is taken", e.Port)
+	switch {
+	case e.Holder != Mapping{}:
+		s += fmt.Sprintf(" by %s %q", e.Holder.Internal, e.Holder.Description)
+	case e.Offered != 0:
+		s += fmt.Sprintf(" (offered %d)", e.Offered)
+	}
+	return s
+}
+
 var (
 	errMapperClosed = fmt.Errorf("portmapper: mapper closed: %w", net.ErrClosed)
 	errNoNetwork    = errors.New("portmapper: Config.Network is nil")
@@ -83,3 +108,19 @@ func (e multiError) Error() string {
 }
 
 func (e multiError) Unwrap() []error { return e }
+
+// shareHolder completes the errors about a taken port: one method may know
+// what the others do not, and the caller sees the first.
+func (e multiError) shareHolder() {
+	var holder Mapping
+	for _, err := range e {
+		if taken, ok := errors.AsType[*PortTakenError](err); ok && taken.Holder != (Mapping{}) {
+			holder = taken.Holder
+		}
+	}
+	for _, err := range e {
+		if taken, ok := errors.AsType[*PortTakenError](err); ok {
+			taken.Holder = holder
+		}
+	}
+}

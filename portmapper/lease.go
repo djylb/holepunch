@@ -2,6 +2,7 @@ package portmapper
 
 import (
 	"context"
+	"errors"
 	"net/netip"
 	"sync"
 	"time"
@@ -91,6 +92,9 @@ func (l *Lease) renewLoop() {
 			ctx, cancel := context.WithTimeout(l.ctx, l.m.cfg.AttemptTimeout)
 			defer cancel()
 			external, granted, err = l.live.renew(ctx)
+			if taken, ok := errors.AsType[*PortTakenError](err); ok && taken.Offered != 0 {
+				removeWithin(l.ctx, l.live, compensateTimeout)
+			}
 		})
 		if perr != nil {
 			l.update(netip.AddrPort{}, granted)
@@ -103,16 +107,22 @@ func (l *Lease) renewLoop() {
 			}
 			expires = now.Add(lifetime)
 			l.update(external, granted)
-		case !now.Before(expires):
+		case !now.Before(expires) || isTaken(err):
 			l.update(netip.AddrPort{}, granted)
 		}
 		t.Reset(renewAfter(lifetime, err == nil))
 	}
 }
 
+func isTaken(err error) bool {
+	_, ok := errors.AsType[*PortTakenError](err)
+	return ok
+}
+
 // Info returns the opening as the gateway last granted it and a channel that
 // is closed when that changes. External is the zero value while the opening
-// is lost: its lifetime ran out without a renewal. The Lease keeps trying,
+// is lost: its lifetime ran out without a renewal, or somebody else has the
+// port. The Lease keeps trying,
 // and a later renewal restores it. The channel is never closed without a
 // change, not even by Close. A permanent UPnP mapping, one with Lease zero,
 // is asked for again every half hour and counts as lost after an hour

@@ -137,6 +137,20 @@ func (s *soapService) list(ctx context.Context, each time.Duration) ([]Mapping, 
 	return list, fmt.Errorf("upnp: more than %d mappings", maxListed)
 }
 
+// lookup returns the mapping on an external port. Without one the error has
+// the code upnpErrNoEntry.
+func (s *soapService) lookup(ctx context.Context, port mappedPort) (Mapping, error) {
+	out, err := s.call(ctx, "GetSpecificPortMappingEntry", [][2]string{
+		{"NewRemoteHost", ""},
+		{"NewExternalPort", strconv.Itoa(int(port.number))},
+		{"NewProtocol", port.proto.String()},
+	})
+	if err != nil {
+		return Mapping{}, err
+	}
+	return portMapping(port, out), nil
+}
+
 func parsePort(number, proto string) (p mappedPort, ok bool) {
 	n, err := strconv.ParseUint(strings.TrimSpace(number), 10, 16)
 	p.number = uint16(n)

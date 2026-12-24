@@ -52,6 +52,7 @@ type fakeGW struct {
 	nextExt       uint16
 	grant         uint32 // maximum granted lifetime, seconds
 	pcpActive     map[mappedPort]pcpEntry
+	taken         map[uint16]bool // external ports of others
 	natActive     map[mappedPort]uint16
 	pcpCreates    int
 	pcpRenews     int
@@ -185,7 +186,7 @@ func (f *fakeGW) handle(b []byte) []byte {
 }
 
 func (f *fakeGW) allocExt(suggested uint16) uint16 {
-	if suggested != 0 {
+	if suggested != 0 && !f.taken[suggested] {
 		return suggested
 	}
 	f.nextExt++

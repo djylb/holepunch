@@ -214,6 +214,9 @@ func pcpCreate(ctx context.Context, open opener, server netip.AddrPort, client n
 	if err := validMapping(p.to.addr, resp.external, resp.lifetime); err != nil {
 		return nil, info, p, fmt.Errorf("pcp: %w", err)
 	}
+	if err := to.check(resp.external.Port()); err != nil {
+		return nil, info, p, fmt.Errorf("pcp: %w", err)
+	}
 	info = protocol.PortMappingInfo{
 		Method:   protocol.PortMapPCP,
 		External: resp.external,
@@ -244,6 +247,9 @@ func (p *pcpMapping) renew(ctx context.Context) (netip.AddrPort, time.Duration, 
 	resp, _, err := p.request(ctx, p.external, p.lifetime)
 	if err == nil {
 		err = validMapping(p.to.addr, resp.external, resp.lifetime)
+	}
+	if err == nil {
+		err = p.to.check(resp.external.Port())
 	}
 	if err != nil {
 		return netip.AddrPort{}, 0, fmt.Errorf("pcp renew: %w", err)

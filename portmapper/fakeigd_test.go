@@ -42,6 +42,7 @@ type fakeIGD struct {
 	done          chan struct{}
 	hangCh        chan struct{}
 	active        map[mappedPort]upnpEntry
+	showName      string // entries show it as description, and the name of the device, unless empty
 	failAddsOn    string // AddPortMapping on this service fails
 	external      string
 	services      []string          // svcIGD2, svcIGD1, svcPPP1, in description order
@@ -50,6 +51,7 @@ type fakeIGD struct {
 	adds          int
 	renews        int
 	deletes       int
+	permanentCode int // the error for a lease with permanentOnly, 725 if 0
 	maxDesc       int // descriptions are cut to it, unless 0
 	listFailsAt   int // an index the list fails at with an HTTP error, unless 0
 	listEnd       int // the error that ends the list, 713 if 0
@@ -61,6 +63,7 @@ type fakeIGD struct {
 	ssdpSilent    bool
 	hangHTTP      bool // every request hangs
 	hangAdds      bool // AddPortMapping and AddAnyPortMapping hang
+	overwrites    bool // a mapping for one device replaces that of another
 	noLookup      bool // neither action that shows an entry exists
 	ignoreIndex   bool // the list has the first entry at every index
 }
@@ -311,15 +314,18 @@ func (f *fakeIGD) serveSOAP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if f.permanentOnly && lease64 != 0 {
-			soapFault(w, upnpErrPermanent, "OnlyPermanentLeasesSupported")
+			soapFault(w, cmp.Or(f.permanentCode, upnpErrPermanent), "OnlyPermanentLeasesSupported")
 			return
 		}
 		entry := upnpEntry{internal: args["NewInternalClient"] + ":" + args["NewInternalPort"], desc: args["NewPortMappingDescription"], lease: uint32(lease64)}
+		if f.showName != "" {
+			entry.internal, entry.desc = "nas:"+args["NewInternalPort"], f.showName
+		}
 		if f.maxDesc > 0 {
 			entry.desc = entry.desc[:min(len(entry.desc), f.maxDesc)]
 		}
 		if old, ok := f.active[extPort]; ok {
-			if old.internal != entry.internal {
+			if old.internal != entry.internal && !f.overwrites {
 				if action != "AddAnyPortMapping" {
 					soapFault(w, upnpErrConflict, "ConflictInMappingEntry")
 					return

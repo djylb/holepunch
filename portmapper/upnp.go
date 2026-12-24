@@ -127,17 +127,18 @@ func upnpExternal(ctx context.Context, svc *soapService) (netip.Addr, error) {
 // upnpMapping is one live UPnP port mapping, owned by its lease.
 type upnpMapping struct {
 	svc      *soapService
-	client   netip.Addr
-	port     mappedPort
-	external uint16
+	to       target
+	shown    string // the description as the gateway shows it, if learned
 	lease    uint32 // seconds; 0 is a permanent mapping
+	external uint16
+	learned  bool
 }
 
 // create is the probe's creator: it adds a mapping for to. It tries the
 // services in order. On each it asks for the suggested external
 // port (IGD2 lets the gateway pick another free one), falls back to
-// a permanent mapping when the gateway only supports those, and after a port
-// conflict retries once with a random external port. It never returns an
+// a permanent mapping when the gateway only supports those, and when somebody
+// else has the port retries once with a random one. It never returns an
 // orphan: without knowing whether the gateway created a mapping whose answer
 // was lost, a delete could remove another host's mapping on that port, so
 // the lease bounds what is left.
@@ -158,10 +159,10 @@ func (p *upnpProbe) create(ctx context.Context, to target, lease time.Duration) 
 				continue
 			}
 		}
-		um := &upnpMapping{svc: svc, client: to.addr, port: to.port, lease: uint32(lease / time.Second)}
-		err := um.add(ctx, to.external)
-		if upnpCode(err) == upnpErrConflict {
-			err = um.add(ctx, randomPort())
+		um := &upnpMapping{svc: svc, to: to, lease: uint32(lease / time.Second)}
+		err := um.take(ctx, to.external)
+		if isTaken(err) && !to.exact {
+			err = um.take(ctx, randomPort())
 		}
 		if err != nil {
 			errs = append(errs, err)
@@ -181,20 +182,77 @@ func (p *upnpProbe) create(ctx context.Context, to target, lease time.Duration) 
 	return nil, protocol.PortMappingInfo{}, nil, fmt.Errorf("upnp: %w", errs)
 }
 
-// add creates the mapping with external port ext and records the external
-// port and lease the gateway accepted.
-func (um *upnpMapping) add(ctx context.Context, ext uint16) error {
+// ours reports whether held, a mapping on the external port of um, is this
+// one. A gateway may cut the description or replace it.
+func (um *upnpMapping) ours(held Mapping) bool {
+	return um.toUs(held) && (um.learned && held.Description == um.shown ||
+		held.Description != "" && strings.HasPrefix(upnpMappingDescription, held.Description))
+}
+
+// toUs reports whether held leads to the target. Of a gateway that names
+// devices instead of their addresses only the port can be compared.
+func (um *upnpMapping) toUs(held Mapping) bool {
+	return held.Internal.Port() == um.to.port.number && (held.Internal.Addr() == um.to.addr || !held.Internal.Addr().IsValid())
+}
+
+// holder finds out whether somebody else has the external port ext: some
+// gateways let one host overwrite the mapping of another. A gateway that
+// cannot tell, or does not have the port, is no error.
+func (um *upnpMapping) holder(ctx context.Context, ext uint16) (held Mapping, other bool, err error) {
+	held, err = um.svc.lookup(ctx, mappedPort{um.to.port.proto, ext})
+	switch {
+	case err == nil:
+		return held, !um.ours(held), nil
+	case upnpCode(err) != 0:
+		return Mapping{}, false, nil
+	}
+	return Mapping{}, false, err
+}
+
+// take opens the external port ext, or on IGD2 another one the gateway picks
+// instead, and learns how the gateway shows the
+// mapping. It fails with a PortTakenError when ext is somebody else's.
+func (um *upnpMapping) take(ctx context.Context, ext uint16) error {
+	held, other, err := um.holder(ctx, ext)
+	if err != nil {
+		return err
+	}
+	if other {
+		return &PortTakenError{Port: ext, Holder: held}
+	}
+	if err := um.add(ctx, ext, um.svc.anyPort() && !um.to.exact); err != nil {
+		return err
+	}
+	if held, err := um.svc.lookup(ctx, mappedPort{um.to.port.proto, um.external}); err == nil && um.toUs(held) {
+		um.shown, um.learned = held.Description, true
+	}
+	return nil
+}
+
+// add creates or renews the mapping with external port ext and records the
+// external port and lease the gateway accepted. With pick the gateway may
+// choose another port.
+func (um *upnpMapping) add(ctx context.Context, ext uint16, pick bool) error {
+	asked := um.lease
 	for {
 		var err error
 		got := ext
-		if um.svc.anyPort() {
-			got, err = um.svc.addAnyPortMapping(ctx, ext, um.port, um.client.String(), um.lease)
+		if pick {
+			got, err = um.svc.addAnyPortMapping(ctx, ext, um.to, um.lease)
 		} else {
-			err = um.svc.addPortMapping(ctx, ext, um.port, um.client.String(), um.lease)
+			err = um.svc.addPortMapping(ctx, ext, um.to, um.lease)
 		}
-		if err != nil && um.lease != 0 && upnpCode(err) == upnpErrPermanent {
-			um.lease = 0 // only permanent mappings: release still deletes it
+		if code := upnpCode(err); um.lease != 0 && (code == upnpErrPermanent || code == upnpErrArgs) {
+			// Only permanent mappings: release still deletes it. Gateways
+			// from before that error code call the lease an invalid argument.
+			um.lease = 0
 			continue
+		}
+		if err != nil {
+			um.lease = asked
+		}
+		if upnpCode(err) == upnpErrConflict {
+			return &PortTakenError{Port: ext}
 		}
 		if err == nil && got == 0 {
 			err = errors.New("upnp: gateway reserved external port 0")
@@ -207,7 +265,13 @@ func (um *upnpMapping) add(ctx context.Context, ext uint16) error {
 }
 
 func (um *upnpMapping) renew(ctx context.Context) (netip.AddrPort, time.Duration, error) {
-	err := um.svc.addPortMapping(ctx, um.external, um.port, um.client.String(), um.lease)
+	held, other, err := um.holder(ctx, um.external)
+	if other {
+		err = &PortTakenError{Port: um.external, Holder: held}
+	}
+	if err == nil {
+		err = um.add(ctx, um.external, false)
+	}
 	var ext netip.Addr
 	if err == nil {
 		ext, err = upnpExternal(ctx, um.svc) // it may have changed
@@ -218,8 +282,17 @@ func (um *upnpMapping) renew(ctx context.Context) (netip.AddrPort, time.Duration
 	return netip.AddrPortFrom(ext, um.external), time.Duration(um.lease) * time.Second, nil
 }
 
+// remove deletes the mapping unless the gateway shows another one in its
+// place.
 func (um *upnpMapping) remove(ctx context.Context) error {
-	if err := um.svc.deletePortMapping(ctx, um.external, um.port.proto); err != nil {
+	held, other, err := um.holder(ctx, um.external)
+	if other {
+		err = fmt.Errorf("external port %d is now that of %s %q", um.external, held.Internal, held.Description)
+	}
+	if err == nil {
+		err = um.svc.deletePortMapping(ctx, um.external, um.to.port.proto)
+	}
+	if err != nil {
 		return fmt.Errorf("upnp delete: %w", err)
 	}
 	return nil
