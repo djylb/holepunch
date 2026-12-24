@@ -18,8 +18,8 @@ var (
 	ErrUnsupported = errors.New("portmapper: port mapping unavailable")
 )
 
-// Why a method does not work. The errors of Open and Map and the ones in
-// MethodStatus match them where the gateway's behavior is that clear.
+// Why a method does not work. The errors of Open, Map and List and the ones
+// in MethodStatus match them where the gateway's behavior is that clear.
 var (
 	// ErrNoAnswer: nothing answered the method's requests.
 	ErrNoAnswer = errors.New("portmapper: no answer")
@@ -34,6 +34,8 @@ var (
 	// ErrNoAddress: the method works, but the gateway has no usable external
 	// address, as when its own uplink is down.
 	ErrNoAddress = errors.New("portmapper: gateway has no external address")
+	// ErrNoList: the gateway's methods cannot list what is open.
+	ErrNoList = errors.New("portmapper: the gateway cannot list its mappings")
 )
 
 var (

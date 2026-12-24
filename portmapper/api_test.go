@@ -22,8 +22,8 @@ var _ portMapper = (*Mapper)(nil)
 // TestExportedAPI pins the exported surface of this package.
 func TestExportedAPI(t *testing.T) {
 	want := []string{
-		"Config", "ErrAddressFamily", "ErrDisabled", "ErrNoAddress", "ErrNoAnswer", "ErrNoGateway", "ErrNoService", "ErrRefused", "ErrUnsupported",
-		"Gateway", "Lease", "Lease.Close", "Lease.Info", "Mapper", "Mapper.Close", "Mapper.Map", "Mapper.Open", "Mapper.Probe", "MethodStatus",
+		"Config", "ErrAddressFamily", "ErrDisabled", "ErrNoAddress", "ErrNoAnswer", "ErrNoGateway", "ErrNoList", "ErrNoService", "ErrRefused", "ErrUnsupported",
+		"Gateway", "Lease", "Lease.Close", "Lease.Info", "Mapper", "Mapper.Close", "Mapper.List", "Mapper.Map", "Mapper.Open", "Mapper.Probe", "Mapping", "MethodStatus",
 		"New", "Request", "SystemGateway",
 	}
 	consts, others := testkit.ExportedNames(t)

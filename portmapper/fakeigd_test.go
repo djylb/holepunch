@@ -2,10 +2,13 @@ package portmapper
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"html"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -22,7 +25,15 @@ import (
 
 type upnpEntry struct {
 	internal string
+	desc     string
 	lease    uint32
+}
+
+// fields are the arguments that both actions that show an entry answer with.
+func (e upnpEntry) fields() string {
+	client, port, _ := net.SplitHostPort(e.internal)
+	return "<NewInternalPort>" + port + "</NewInternalPort><NewInternalClient>" + client + "</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>" +
+		html.EscapeString(e.desc) + "</NewPortMappingDescription><NewLeaseDuration>" + strconv.Itoa(int(e.lease)) + "</NewLeaseDuration>"
 }
 
 type fakeIGD struct {
@@ -33,20 +44,25 @@ type fakeIGD struct {
 	active        map[mappedPort]upnpEntry
 	failAddsOn    string // AddPortMapping on this service fails
 	external      string
-	services      []string // svcIGD2, svcIGD1, svcPPP1, in description order
-	lastRenew     mappedPort
+	services      []string          // svcIGD2, svcIGD1, svcPPP1, in description order
 	pinholes      map[string]string // InternalClient/Port/Protocol by UniqueID
 	firewall      string            // FirewallEnabled
 	adds          int
 	renews        int
 	deletes       int
+	maxDesc       int // descriptions are cut to it, unless 0
+	listFailsAt   int // an index the list fails at with an HTTP error, unless 0
+	listEnd       int // the error that ends the list, 713 if 0
 	mu            sync.Mutex
+	lastRenew     mappedPort
 	ssdpPort      uint16
 	permanentOnly bool
 	failAdds      bool // every AddPortMapping fails
 	ssdpSilent    bool
 	hangHTTP      bool // every request hangs
 	hangAdds      bool // AddPortMapping and AddAnyPortMapping hang
+	noLookup      bool // neither action that shows an entry exists
+	ignoreIndex   bool // the list has the first entry at every index
 }
 
 const (
@@ -257,7 +273,11 @@ func (f *fakeIGD) serveSOAP(w http.ResponseWriter, r *http.Request) {
 	}
 	extPort64, _ := strconv.ParseUint(args["NewExternalPort"], 10, 16)
 	extPort := mappedPort{number: uint16(extPort64)}
-	if action != "GetExternalIPAddress" {
+	if f.noLookup && strings.HasSuffix(action, "PortMappingEntry") {
+		soapFault(w, upnpErrAction, "Invalid Action")
+		return
+	}
+	if action != "GetExternalIPAddress" && action != "GetGenericPortMappingEntry" {
 		switch args["NewProtocol"] {
 		case "TCP":
 			extPort.proto = tcp
@@ -272,6 +292,15 @@ func (f *fakeIGD) serveSOAP(w http.ResponseWriter, r *http.Request) {
 	switch action {
 	case "GetExternalIPAddress":
 		soapResponse(w, service, action, "<NewExternalIPAddress>"+f.external+"</NewExternalIPAddress>")
+	case "GetGenericPortMappingEntry":
+		f.serveList(w, service, args)
+	case "GetSpecificPortMappingEntry":
+		e, ok := f.active[extPort]
+		if !ok {
+			soapFault(w, upnpErrNoEntry, "NoSuchEntryInArray")
+			return
+		}
+		soapResponse(w, service, action, e.fields())
 	case "AddPortMapping", "AddAnyPortMapping":
 		if action == "AddAnyPortMapping" && service != svcIGD2 {
 			soapFault(w, 401, "Invalid Action")
@@ -285,7 +314,10 @@ func (f *fakeIGD) serveSOAP(w http.ResponseWriter, r *http.Request) {
 			soapFault(w, upnpErrPermanent, "OnlyPermanentLeasesSupported")
 			return
 		}
-		entry := upnpEntry{internal: args["NewInternalClient"] + ":" + args["NewInternalPort"], lease: uint32(lease64)}
+		entry := upnpEntry{internal: args["NewInternalClient"] + ":" + args["NewInternalPort"], desc: args["NewPortMappingDescription"], lease: uint32(lease64)}
+		if f.maxDesc > 0 {
+			entry.desc = entry.desc[:min(len(entry.desc), f.maxDesc)]
+		}
 		if old, ok := f.active[extPort]; ok {
 			if old.internal != entry.internal {
 				if action != "AddAnyPortMapping" {
@@ -318,6 +350,29 @@ func (f *fakeIGD) serveSOAP(w http.ResponseWriter, r *http.Request) {
 	default:
 		soapFault(w, 401, "Invalid Action")
 	}
+}
+
+// serveList shows the entry at an index, in the order of transport and port;
+// f.mu is held.
+func (f *fakeIGD) serveList(w http.ResponseWriter, service string, args map[string]string) {
+	i, _ := strconv.Atoi(args["NewPortMappingIndex"])
+	if f.listFailsAt > 0 && i == f.listFailsAt {
+		http.Error(w, "busy", http.StatusServiceUnavailable)
+		return
+	}
+	if f.ignoreIndex {
+		i = 0
+	}
+	ports := slices.SortedFunc(maps.Keys(f.active), func(a, b mappedPort) int {
+		return cmp.Or(cmp.Compare(a.proto, b.proto), cmp.Compare(a.number, b.number))
+	})
+	if i >= len(ports) {
+		soapFault(w, cmp.Or(f.listEnd, upnpErrIndex), "SpecifiedArrayIndexInvalid")
+		return
+	}
+	p := ports[i]
+	soapResponse(w, service, "GetGenericPortMappingEntry", "<NewRemoteHost></NewRemoteHost><NewExternalPort>"+strconv.Itoa(int(p.number))+
+		"</NewExternalPort><NewProtocol>"+p.proto.String()+"</NewProtocol>"+f.active[p].fields())
 }
 
 // serveFirewall answers WANIPv6FirewallControl actions; f.mu is held.

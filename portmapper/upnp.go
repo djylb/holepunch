@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
-	"net/http"
 	"net/netip"
 	"strings"
 	"time"
@@ -20,7 +19,11 @@ import (
 const (
 	upnpMappingDescription = "holepunch"
 	upnpErrAction          = 401 // Invalid Action
+	upnpErrArgs            = 402 // Invalid Args
+	upnpErrFailed          = 501 // Action Failed
 	upnpErrNotImplemented  = 602 // Optional Action Not Implemented
+	upnpErrIndex           = 713 // SpecifiedArrayIndexInvalid
+	upnpErrNoEntry         = 714 // NoSuchEntryInArray
 	upnpErrConflict        = 718 // ConflictInMappingEntry
 	upnpErrPermanent       = 725 // OnlyPermanentLeasesSupported
 )
@@ -36,14 +39,11 @@ type upnpProbe struct {
 // over IPv6 first, because gateways compare the client's address with the
 // one to open, and over IPv4 when no IGD answers there.
 func (m *Mapper) upnpProbe(ctx context.Context, way route, to target) (*upnpProbe, error) {
-	discover := func(ctx context.Context, way route) (*upnpProbe, error) {
-		return upnpDiscover(ctx, m.openRequest, m.upnpClient(way.local), way, m.ssdpPort, m.ssdpMulticast, to.ipv6())
-	}
 	if !to.ipv6() {
-		return discover(ctx, way)
+		return m.upnpDiscover(ctx, way, false)
 	}
 	half, cancel := context.WithTimeout(ctx, m.cfg.AttemptTimeout/2)
-	p, err := discover(half, way)
+	p, err := m.upnpDiscover(half, way, true)
 	cancel()
 	if err == nil {
 		return p, nil
@@ -52,15 +52,18 @@ func (m *Mapper) upnpProbe(ctx context.Context, way route, to target) (*upnpProb
 	var way4 route
 	if way4.local, err = m.outbound(ctx, false); err == nil {
 		way4.gw, _ = m.lookupGateway(ctx, way4.local) // multicast may still find it
-		if p, err = discover(ctx, way4); err == nil {
+		if p, err = m.upnpDiscover(ctx, way4, true); err == nil {
 			return p, nil
 		}
 	}
 	return nil, append(errs, err)
 }
 
-func upnpDiscover(ctx context.Context, open opener, hc *http.Client, way route, gwSSDPPort uint16, multicast, ipv6 bool) (*upnpProbe, error) {
-	loc, err := ssdpSearch(ctx, open, way, gwSSDPPort, multicast)
+// upnpServices finds the IGD's services that open IPv4 ports, or those for an
+// IPv6 firewall: at least one.
+func (m *Mapper) upnpServices(ctx context.Context, way route, ipv6 bool) ([]*soapService, error) {
+	hc := m.upnpClient(way.local)
+	loc, err := ssdpSearch(ctx, m.openRequest, way, m.ssdpPort, m.ssdpMulticast)
 	if err != nil {
 		return nil, err
 	}
@@ -78,6 +81,14 @@ func upnpDiscover(ctx context.Context, open opener, hc *http.Client, way route, 
 	}
 	if len(services) == 0 {
 		return nil, because(ErrNoService, fmt.Errorf("upnp: %s has none of the services %s", loc, strings.Join(wanted, ", ")))
+	}
+	return services, nil
+}
+
+func (m *Mapper) upnpDiscover(ctx context.Context, way route, ipv6 bool) (*upnpProbe, error) {
+	services, err := m.upnpServices(ctx, way, ipv6)
+	if err != nil {
+		return nil, err
 	}
 	if ipv6 {
 		if err := services[0].pinholesAllowed(ctx); err != nil {
