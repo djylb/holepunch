@@ -292,6 +292,35 @@ func TestAnnouncementHeard(t *testing.T) {
 	noLeak(t, base)
 }
 
+// TestEarsFollow: the listeners move along with an opening at once.
+func TestEarsFollow(t *testing.T) {
+	n, m, fc := newLAN(t)
+	l, err := m.Open(t.Context(), Request{Network: "tcp", Internal: netip.AddrPortFrom(netip.IPv4Unspecified(), 80), Policy: policy(0, protocol.PortMapPCP)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	testkit.WaitFor(t, "the listeners", func() bool { return n.ear(announcePort) != nil && n.ear(ssdpPort) != nil })
+	n.move(hostB, gwA)
+	testkit.WaitFor(t, "the new address", func() bool { fc.Advance(0); return l.Claim().Local == hostB })
+	testkit.WaitFor(t, "the listeners there", func() bool { return n.ear(announcePort) != nil && n.ear(ssdpPort) != nil })
+	n.set(func(n *lan) {
+		open := 0
+		for key, e := range n.ears {
+			select {
+			case <-e.closed:
+			default:
+				open++
+				if key.local != hostB {
+					t.Errorf("still listening at %v", key)
+				}
+			}
+		}
+		if open != 2 {
+			t.Errorf("%d listeners", open)
+		}
+	})
+}
+
 // TestListenFails: without the sockets everything else works, and they are
 // tried again.
 func TestListenFails(t *testing.T) {

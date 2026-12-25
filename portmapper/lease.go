@@ -195,7 +195,11 @@ func (l *Lease) refresh(lost bool) error {
 
 func (l *Lease) adopt(op *opening) {
 	l.op = op
+	before := l.Claim().Local
 	l.update(op.info, op.claim(), op.hosts())
+	if op.way.local != before {
+		l.m.leasesChanged()
+	}
 }
 
 // rediscover renews with the UPnP device's present control URL: many take

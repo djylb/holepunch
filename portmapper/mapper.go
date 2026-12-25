@@ -170,7 +170,8 @@ type Request struct {
 	// crash, or the zero value. When the opening is for the same Internal and
 	// the same gateway, Open takes it over. Otherwise Open removes it where it
 	// can, as [Mapper.Remove] does, and opens anew. Either way it suggests the
-	// external port of before if ExternalPort is zero.
+	// external port of before if ExternalPort is zero. An opening that a Lease
+	// of this Mapper holds is nobody's leftover and stays as it is.
 	Claim Claim
 	// Policy selects the methods and the lease, as for [Mapper.Map]. NAT-PMP
 	// cannot open IPv6 addresses or other devices and is left out for them.
@@ -195,6 +196,9 @@ func (m *Mapper) Open(ctx context.Context, req Request) (*Lease, error) {
 	}
 	if to.external == 0 && req.Claim.Network == req.Network {
 		to.external = req.Claim.External.Port()
+	}
+	if m.holds(req.Claim) {
+		to.claim = Claim{}
 	}
 	if req.Exact && to.ipv6() && req.ExternalPort != 0 && req.ExternalPort != req.Internal.Port() {
 		return nil, errors.New("portmapper: an IPv6 address keeps its port outside")
@@ -312,8 +316,8 @@ func (m *Mapper) shutdown() error {
 // boundary so that a panic fails fn and not the Mapper, and passes it the
 // cleanup context. Once Close is joining the group, fn runs in the calling
 // goroutine with a background context instead, so cleanup work is never
-// skipped; the callers (Map and Close) are not goroutines of the group, so
-// this cannot delay the join.
+// skipped. That cannot delay the join: the callers are not goroutines of the
+// group, except for the renewals, and Close has waited for those by then.
 func (m *Mapper) background(name string, fn func(ctx context.Context)) {
 	if !m.g.Go(name, func(context.Context) { _ = life.Safe(name, func() { fn(m.cleanup) }) }) {
 		_ = life.Safe(name, func() { fn(context.Background()) })

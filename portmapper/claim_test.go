@@ -203,6 +203,7 @@ func TestRemoveFromAnotherAddress(t *testing.T) {
 	}
 	l.cancel()
 	<-l.done
+	m.forget(l)
 	c := l.Claim()
 	n.set(func(n *lan) { n.host = hostB })
 	if err := m.Remove(t.Context(), c); err != nil || gw.active() != 0 {
@@ -216,5 +217,42 @@ func TestRemoveFromAnotherAddress(t *testing.T) {
 	c.Method = protocol.PortMapNATPMP
 	if err := m.Remove(t.Context(), c); err == nil {
 		t.Error("NAT-PMP removed what it cannot name")
+	}
+}
+
+// TestHeldOpening: neither Remove nor the Claim of a Request takes an opening
+// from another user of the Mapper.
+func TestHeldOpening(t *testing.T) {
+	for _, method := range preference {
+		t.Run(string(method), func(t *testing.T) {
+			gw, igd, m := claimEnv(t)
+			req := web(false, method)
+			leftover := crash(t, m, req)
+			req.Claim = leftover
+			first, err := m.Open(t.Context(), req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := m.Remove(t.Context(), leftover); err == nil {
+				t.Error("Remove() took it away")
+			}
+			req.Internal = netip.AddrPortFrom(loopback, 81)
+			second, err := m.Open(t.Context(), req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _, _, active := igd.counts()
+			if gw.active()+active != 2 {
+				t.Errorf("%d open", gw.active()+active)
+			}
+			for _, l := range []*Lease{first, second} {
+				if err := l.Close(); err != nil {
+					t.Error(err)
+				}
+			}
+			if err := m.Remove(t.Context(), leftover); err != nil {
+				t.Errorf("Remove() after Close = %v", err)
+			}
+		})
 	}
 }

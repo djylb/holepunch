@@ -81,9 +81,13 @@ func (c Claim) target() (target, error) {
 // UPnP, the same description. It asks nothing of a gateway whose [GatewayID]
 // shows that it is another one. It works from another address of this host too,
 // but many gateways then refuse. Remove takes up to Config.DiscoverTimeout
-// plus twice Config.AttemptTimeout. Do not use it for an open Lease.
+// plus twice Config.AttemptTimeout. It leaves alone what a Lease of this
+// Mapper holds, and returns an error then.
 func (m *Mapper) Remove(ctx context.Context, c Claim) error {
 	return m.call(ctx, "portmapper.Remove", func(ctx context.Context) error {
+		if m.holds(c) {
+			return errHeld
+		}
 		tctx, cancel := context.WithTimeout(ctx, m.cfg.DiscoverTimeout+2*m.cfg.AttemptTimeout)
 		defer cancel()
 		err := m.removeClaim(tctx, c)
@@ -92,6 +96,33 @@ func (m *Mapper) Remove(ctx context.Context, c Claim) error {
 		}
 		return err
 	})
+}
+
+// holds reports whether removing the opening c names would take it from a
+// Lease: a program may open its ports first and then remove what an earlier
+// run left behind.
+func (m *Mapper) holds(c Claim) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for l := range m.leases {
+		if l.Claim().names(c) {
+			return true
+		}
+	}
+	return false
+}
+
+// names reports whether a gateway takes c and other for the same opening. PCP
+// goes by the nonce, NAT-PMP has one opening per internal port, and UPnP goes by the
+// external port.
+func (c Claim) names(other Claim) bool {
+	if c.Method != other.Method || c.Network != other.Network || c.Internal != other.Internal || c.Nonce != other.Nonce {
+		return false
+	}
+	if c.Method == protocol.PortMapUPnP {
+		return c.External.Port() == other.External.Port()
+	}
+	return c.Gateway == other.Gateway
 }
 
 func (m *Mapper) removeClaim(ctx context.Context, c Claim) error {

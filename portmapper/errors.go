@@ -69,6 +69,7 @@ var (
 	errNilConn      = errors.New("portmapper: nil conn")
 	errNoSocket     = errors.New("portmapper: no request socket") // never shown: marks the error of a Network
 	errOtherGateway = errors.New("portmapper: another gateway has the address now")
+	errHeld         = errors.New("portmapper: a Lease holds the opening")
 	errNoConn       = errors.New("Network.ListenPacket returned no conn")
 	errRenewStuck   = errors.New("portmapper: renewal did not stop in time; the mapping is left to expire")
 
