@@ -9,12 +9,18 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/djylb/holepunch/internal/leak"
 	"github.com/djylb/holepunch/nattest"
 	"github.com/djylb/holepunch/protocol"
 )
+
+// The sessions below run in synctest bubbles, because the first path does not
+// wait long for the others: a pair first heard more than 60 ms after it, or
+// whose accept then takes more than 40 ms, is left out on this network without
+// delays. In real time a busy machine is enough for that.
 
 // sameNATScript punches two hosts behind one hairpinning NAT on their LAN
 // and public endpoints from the primary sockets (TestSameNATPair).
@@ -114,39 +120,41 @@ func echo(t *testing.T, from, to net.PacketConn, dst netip.AddrPort) {
 // apart by their kind. Close closes every socket once.
 func TestMultiPathLANAndPublic(t *testing.T) {
 	t.Parallel()
-	w := newWorld(t)
-	var tracks [2]*leak.TrackingNetwork
-	pr := runPairHosts(t, w, sameNATHosts(w), sameNATScript(w), func(i int, o *Options) {
-		o.Sockets.MaxPaths = 2
-		tracks[i] = leak.NewTrackingNetwork(o.Env.Net)
-		o.Env.Net = tracks[i]
+	synctest.Test(t, func(t *testing.T) {
+		w := newWorld(t)
+		var tracks [2]*leak.TrackingNetwork
+		pr := runPairHosts(t, w, sameNATHosts(w), sameNATScript(w), func(i int, o *Options) {
+			o.Sockets.MaxPaths = 2
+			tracks[i] = leak.NewTrackingNetwork(o.Env.Net)
+			o.Env.Net = tracks[i]
+		})
+		defer pr.closeAll()
+		wantSuccess(t, pr)
+		wantMirrored(t, pr, 2)
+		for i, r := range pr.res {
+			res := r.sess.Result()
+			kinds := []protocol.PathKind{res.Path.Kind, res.ExtraPaths[0].Kind}
+			if !slices.Contains(kinds, protocol.PathLAN) || !slices.Contains(kinds, protocol.PathPublic) {
+				t.Fatalf("client %d: kinds %v, want lan and public", i, kinds)
+			}
+			if r.sess.Result().ExtraPaths[0].Conn != r.sess.PacketConn() {
+				t.Fatalf("client %d: the two paths of the primary socket are on different conns", i)
+			}
+			if err := tracks[i].CheckOpen(1); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for i := range 2 {
+			echo(t, pr.res[i].sess.PacketConn(), pr.res[1-i].sess.PacketConn(), pr.res[i].sess.Result().Path.RemoteAddr)
+			echo(t, pr.res[i].sess.Result().ExtraPaths[0].Conn, pr.res[1-i].sess.Result().ExtraPaths[0].Conn, pr.res[i].sess.Result().ExtraPaths[0].RemoteAddr)
+		}
+		pr.closeAll()
+		for i := range 2 {
+			if err := tracks[i].CheckClosed(); err != nil {
+				t.Fatal(err)
+			}
+		}
 	})
-	defer pr.closeAll()
-	wantSuccess(t, pr)
-	wantMirrored(t, pr, 2)
-	for i, r := range pr.res {
-		res := r.sess.Result()
-		kinds := []protocol.PathKind{res.Path.Kind, res.ExtraPaths[0].Kind}
-		if !slices.Contains(kinds, protocol.PathLAN) || !slices.Contains(kinds, protocol.PathPublic) {
-			t.Fatalf("client %d: kinds %v, want lan and public", i, kinds)
-		}
-		if r.sess.Result().ExtraPaths[0].Conn != r.sess.PacketConn() {
-			t.Fatalf("client %d: the two paths of the primary socket are on different conns", i)
-		}
-		if err := tracks[i].CheckOpen(1); err != nil {
-			t.Fatal(err)
-		}
-	}
-	for i := range 2 {
-		echo(t, pr.res[i].sess.PacketConn(), pr.res[1-i].sess.PacketConn(), pr.res[i].sess.Result().Path.RemoteAddr)
-		echo(t, pr.res[i].sess.Result().ExtraPaths[0].Conn, pr.res[1-i].sess.Result().ExtraPaths[0].Conn, pr.res[i].sess.Result().ExtraPaths[0].RemoteAddr)
-	}
-	pr.closeAll()
-	for i := range 2 {
-		if err := tracks[i].CheckClosed(); err != nil {
-			t.Fatal(err)
-		}
-	}
 }
 
 // dualStackScript punches IPv6 (unverified, self-reported) and IPv4 from
@@ -177,21 +185,23 @@ func dualStackScript(t *testing.T, w *world) *pairScript {
 // a duplicate.
 func TestMultiPathDualStack(t *testing.T) {
 	t.Parallel()
-	w := newWorld(t)
-	hosts := [2]*nattest.Host{w.n.PublicHost(), w.n.PublicHost()}
-	pr := runPairHosts(t, w, hosts, dualStackScript(t, w), func(_ int, o *Options) { o.Sockets.MaxPaths = 3 })
-	defer pr.closeAll()
-	wantSuccess(t, pr)
-	wantMirrored(t, pr, 2)
-	for i, r := range pr.res {
-		res := r.sess.Result()
-		if res.Path.Family == res.ExtraPaths[0].Family || r.sess.Result().ExtraPaths[0].Conn == r.sess.PacketConn() {
-			t.Fatalf("client %d: paths %+v %+v", i, res.Path, res.ExtraPaths[0])
+	synctest.Test(t, func(t *testing.T) {
+		w := newWorld(t)
+		hosts := [2]*nattest.Host{w.n.PublicHost(), w.n.PublicHost()}
+		pr := runPairHosts(t, w, hosts, dualStackScript(t, w), func(_ int, o *Options) { o.Sockets.MaxPaths = 3 })
+		defer pr.closeAll()
+		wantSuccess(t, pr)
+		wantMirrored(t, pr, 2)
+		for i, r := range pr.res {
+			res := r.sess.Result()
+			if res.Path.Family == res.ExtraPaths[0].Family || r.sess.Result().ExtraPaths[0].Conn == r.sess.PacketConn() {
+				t.Fatalf("client %d: paths %+v %+v", i, res.Path, res.ExtraPaths[0])
+			}
 		}
-	}
-	for i := range 2 {
-		echo(t, pr.res[i].sess.Result().ExtraPaths[0].Conn, pr.res[1-i].sess.Result().ExtraPaths[0].Conn, pr.res[i].sess.Result().ExtraPaths[0].RemoteAddr)
-	}
+		for i := range 2 {
+			echo(t, pr.res[i].sess.Result().ExtraPaths[0].Conn, pr.res[1-i].sess.Result().ExtraPaths[0].Conn, pr.res[i].sess.Result().ExtraPaths[0].RemoteAddr)
+		}
+	})
 }
 
 // One path is today's behaviour: with MaxPaths 1 on either side the pair of
@@ -199,22 +209,24 @@ func TestMultiPathDualStack(t *testing.T) {
 // facing a side of one path neither commits an extra one nor waits for it.
 func TestMaxPathsOne(t *testing.T) {
 	t.Parallel()
-	for _, mp := range [][2]int{{0, 0}, {2, 1}, {1, 2}} {
-		w := newWorld(t)
-		ps := sameNATScript(w)
-		pr := runPairHosts(t, w, sameNATHosts(w), ps, func(i int, o *Options) { o.Sockets.MaxPaths = mp[i] })
-		wantSuccess(t, pr)
-		wantMirrored(t, pr, 1)
-		for i, r := range pr.res {
-			if len(r.sess.PacketConns()) != 1 || len(ps.results[i].ExtraPaths) != 0 {
-				t.Fatalf("MaxPaths %v, client %d: conns %v", mp, i, r.sess.PacketConns())
+	synctest.Test(t, func(t *testing.T) {
+		for _, mp := range [][2]int{{0, 0}, {2, 1}, {1, 2}} {
+			w := newWorld(t)
+			ps := sameNATScript(w)
+			pr := runPairHosts(t, w, sameNATHosts(w), ps, func(i int, o *Options) { o.Sockets.MaxPaths = mp[i] })
+			wantSuccess(t, pr)
+			wantMirrored(t, pr, 1)
+			for i, r := range pr.res {
+				if len(r.sess.PacketConns()) != 1 || len(ps.results[i].ExtraPaths) != 0 {
+					t.Fatalf("MaxPaths %v, client %d: conns %v", mp, i, r.sess.PacketConns())
+				}
 			}
+			if h := pr.res[0].sess.Diagnostics().Timing.Handover; h > 500*time.Millisecond {
+				t.Fatalf("MaxPaths %v: handover took %v", mp, h)
+			}
+			pr.closeAll()
 		}
-		if h := pr.res[0].sess.Diagnostics().Timing.Handover; h > 500*time.Millisecond {
-			t.Fatalf("MaxPaths %v: handover took %v", mp, h)
-		}
-		pr.closeAll()
-	}
+	})
 }
 
 // Close releases every port mapping before it closes any socket, closes a
