@@ -2,6 +2,8 @@ package portmapper_test
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -80,4 +82,38 @@ func ExampleMapper_Open() {
 	info, _ := lease.Info()
 	fmt.Printf("TCP %s forwards to %s via %s\n", info.External, info.Internal, info.Method)
 	// Serve connections on ln. The lease survives the setup deadline.
+}
+
+// ExampleLease_Claim insists on an external port, takes over what an earlier
+// run left behind and stores what the next one needs. It is only compiled
+// because it needs a gateway.
+func ExampleLease_Claim() {
+	ctx := context.Background()
+	m := portmapper.New(portmapper.Config{Network: osNetwork{}, Watch: true})
+	defer func() { _ = m.Close() }()
+
+	var stored portmapper.Claim // read from a file, zero in the first run
+	lease, err := m.Open(ctx, portmapper.Request{
+		Network:      "tcp",
+		Internal:     netip.MustParseAddrPort("0.0.0.0:8080"), // follows this host's address
+		ExternalPort: 443,
+		Exact:        true,
+		Description:  "my server",
+		Claim:        stored,
+	})
+	if taken, ok := errors.AsType[*portmapper.PortTakenError](err); ok {
+		fmt.Printf("%d belongs to %v %q\n", taken.Port, taken.Holder.Internal, taken.Holder.Description)
+	}
+	if err != nil {
+		return
+	}
+	defer func() { _ = lease.Close() }()
+	for {
+		info, changed := lease.Info()
+		fmt.Println(info.External, info.Method)
+		if b, err := json.Marshal(lease.Claim()); err == nil {
+			fmt.Printf("%s\n", b) // to the file
+		}
+		<-changed
+	}
 }
