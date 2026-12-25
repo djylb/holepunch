@@ -82,6 +82,13 @@ func (h sockHandle) WriteTo(b []byte, to netip.AddrPort) error {
 	return h.rt.sender.SendRaw(h.rt.g.Context(), h.sock, to, b)
 }
 
+// stunOnly reports a family that is probed by STUN servers alone: the
+// coordinator has no observer at all. Beside observers of the other family
+// they could only hold its report up.
+func (rt *runtime) stunOnly(f protocol.Family) bool {
+	return len(rt.start.Probe.Observers) == 0 && slices.ContainsFunc(rt.start.Probe.STUN, func(a netip.AddrPort) bool { return f.Matches(a.Addr().Unmap()) })
+}
+
 // probePhase binds the probing sockets of every family the server observes,
 // starts the port mappings, runs the probers in parallel within
 // probe_timeout_ms + probeSlack and writes probe_report — or, when no family
@@ -98,7 +105,7 @@ func (rt *runtime) probePhase() error {
 			continue
 		}
 		obs := nat.Observers(f, rt.start.Probe.Observers)
-		if len(obs) == 0 {
+		if len(obs) == 0 && !rt.stunOnly(f) {
 			continue
 		}
 		fs := rt.fam(f)
@@ -425,7 +432,8 @@ func (rt *runtime) writeReport(bound, unprobed []*famState, early bool, measured
 		}
 		rt.progress(progressEvent{stage: stageProbeDone, status: status, detail: protocol.Detail(res.Failure), family: fs.fam,
 			counters: map[string]uint32{"sent": uint32(res.Sent.Primary + res.Sent.Second + res.Sent.Sibling), "icmp": res.Sent.ICMP}})
-		if !ok {
+		// Without observers the addresses of the host itself may do.
+		if !ok && (len(fs.observers) != 0 || !globalAddr(fs.fam, rt.hosts).IsValid()) {
 			continue
 		}
 		fr := res.Table.Snapshot()

@@ -327,7 +327,7 @@ func (p *Prober) run(ctx context.Context) Result {
 	if p.setupErr != "" {
 		return s.finish(protocol.ReasonInternal, p.setupErr)
 	}
-	if len(s.main) == 0 {
+	if len(s.main) == 0 && len(s.stun) == 0 {
 		return s.finish(protocol.ReasonNoProbeEndpoint, "")
 	}
 	if ctx.Err() != nil { // nothing to send for a session that already ended

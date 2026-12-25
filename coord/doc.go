@@ -10,7 +10,8 @@
 // signal and waits for the result. Call [PendingPair.Abort] to end a pending
 // pairing with an explicit reason and detail. The opening context and the
 // bind deadline bound the wait for a responder. [Host.Close] cancels active
-// pairings and waits for cleanup. STUN addresses resolve in the background.
+// pairings and waits for cleanup. STUN addresses resolve in the background,
+// or when a pair opens for a host without observers.
 //
 // [PairResult] describes the UDP protocol outcome, including final reports
 // actually received in initiator, responder order. A local QUIC handshake

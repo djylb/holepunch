@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"slices"
 	"sync/atomic"
+	"time"
 
 	hp "github.com/djylb/holepunch"
 	"github.com/djylb/holepunch/hostaddr"
@@ -16,6 +17,7 @@ import (
 	"github.com/djylb/holepunch/natprobe"
 	"github.com/djylb/holepunch/protocol"
 	"github.com/djylb/holepunch/udpsock"
+	"github.com/djylb/timeshim"
 )
 
 // hostObserver owns every observer resource used by a pairing. The DNS worker
@@ -32,10 +34,42 @@ type hostObserver struct {
 }
 
 func validateNoObserver(cfg HostConfig) error {
-	if cfg.Base != nil || cfg.BasePort != 0 || cfg.PortCount != 0 || len(cfg.PublicAddrs) != 0 || len(cfg.Groups) != 0 || len(cfg.STUN) != 0 || cfg.NoExtraReply || cfg.Announce != nil || cfg.Targets != TargetsBounded {
+	if cfg.Base != nil || cfg.BasePort != 0 || cfg.PortCount != 0 || len(cfg.PublicAddrs) != 0 || len(cfg.Groups) != 0 || cfg.NoExtraReply || cfg.Announce != nil || cfg.Targets != TargetsBounded {
 		return argumentError("observer", "NoObserver requires empty observer settings and bounded targets")
 	}
 	return nil
+}
+
+// stunRefresh is how long a stunDirectory uses the addresses of its servers.
+const stunRefresh = 6 * time.Hour
+
+// stunDirectory resolves the STUN servers of a host without observers when a
+// pair needs them: nothing is looked up while nobody punches.
+type stunDirectory struct {
+	list  *natprobe.STUNList
+	clock timeshim.Clock
+	until atomic.Pointer[time.Time]
+}
+
+func newSTUNDirectory(cfg HostConfig) *stunDirectory {
+	if !cfg.NoObserver || len(cfg.STUN) == 0 {
+		return nil
+	}
+	return &stunDirectory{clock: cfg.Env.Clock,
+		list: natprobe.NewSTUNList(natprobe.STUNListConfig{Servers: cfg.STUN, Lookup: cfg.Env.Net.LookupNetIP, Clock: cfg.Env.Clock, Logger: cfg.Env.Logger})}
+}
+
+// addrs is empty when no server resolves: the peers then report the global
+// addresses of their own hosts only.
+func (d *stunDirectory) addrs(ctx context.Context) []netip.AddrPort {
+	now := d.clock.Now()
+	if until := d.until.Load(); until == nil || !now.Before(*until) {
+		_ = d.list.Refresh(ctx) // it logs, and keeps what it had
+		if next := now.Add(stunRefresh); len(d.list.Addrs()) != 0 {
+			d.until.Store(&next)
+		}
+	}
+	return d.list.Addrs()
 }
 
 func startHostObserver(ctx context.Context, cfg HostConfig) (*hostObserver, error) {

@@ -57,7 +57,7 @@ type engineConfig struct {
 	// clients. It is required unless NoObserver is set.
 	Registry *natprobe.Registry
 	// NoObserver runs the coordinator without natprobe, with a nil
-	// Registry: nothing is verified, so the plans may only aim Direct
+	// Registry: nothing is verified, STUN answers included, so the plans may only aim Direct
 	// stages at the peer's self-reported public endpoints (at most 16, 8
 	// packets each per round), the summary marks every family in
 	// pair.unverified and the Result warns unverified_targets. It needs

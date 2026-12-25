@@ -176,7 +176,7 @@ func (s *runState) onSTUN(in inbound, el time.Duration) {
 	if ip := in.mapped.Addr(); !s.p.spec.Family.Matches(ip) || ip.IsMulticast() {
 		return
 	}
-	st.mapped = true
+	st.mapped, st.answered, st.observed = true, el, in.mapped
 	s.table.Record(nat.PointKey{Socket: s.p.primaryID, Source: nat.SourceSTUN, Observer: st.idx}, in.mapped, el, max(el-st.last, 0), 0)
 }
 

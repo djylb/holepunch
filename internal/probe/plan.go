@@ -83,6 +83,9 @@ type stunTarget struct {
 	txid   stun.TransactionID
 	done   bool // it answered
 	mapped bool // its answer named an address of the family
+	// answered and observed are the time and address of that answer.
+	answered time.Duration
+	observed netip.AddrPort
 }
 
 // stunServers returns the STUN servers of spec that the family uses: at

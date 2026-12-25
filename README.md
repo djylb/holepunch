@@ -342,6 +342,14 @@ policy a remote peer can try its self-reported public STUN or mapped
 addresses with a limited packet grant. `NoObserver` explicitly selects
 bounded operation without measurements and requires `TargetsBounded`.
 
+A coordinator that must not show an address of its own, for example behind
+a proxy, sets `NoObserver` together with `STUN`. Peers that permit
+`ThirdPartySTUN` then learn their addresses from those servers on the socket
+they punch with, and report them over the signal. The host opens no socket and
+resolves the servers only when a pair opens. Nothing is verified, so only
+direct attempts at the reported addresses are planned: a NAT that maps each
+destination to another port is usually not passed.
+
 ### Deliver one QUIC connection
 
 Create a `quicpath.Endpoint` for each local identity and pass a dedicated

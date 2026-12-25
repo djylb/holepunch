@@ -133,6 +133,12 @@ func (s *runState) step(now time.Duration) (Result, bool) {
 	if r, stop := s.endBatch(); stop {
 		return r, true
 	}
+	if len(s.main) == 0 {
+		if now >= s.deadline || now >= s.stunOnlyDue() {
+			return s.finish("", ""), true
+		}
+		return Result{}, false
+	}
 	if now >= s.deadline || (mappingDone && s.filteringDone(now) && s.secondDone(now) && s.altDone(now) && s.stunDone(now)) {
 		return s.finish("", ""), true
 	}
@@ -393,6 +399,32 @@ func (s *runState) stunDone(now time.Duration) bool {
 	return true
 }
 
+// stunOnlyDue is when probing without observers ends: once every STUN server
+// answered, stunGrace after the first answer that named an address, or
+// stunLANGrace after the last request while there is none.
+func (s *runState) stunOnlyDue() time.Duration {
+	open, first, last := false, time.Duration(-1), time.Duration(0)
+	for _, st := range s.stun {
+		switch {
+		case !st.done:
+			open = true
+			if st.sends < maxOtherSends && s.stunBudget > 0 {
+				last = s.deadline
+			}
+			last = max(last, st.last)
+		case st.mapped && (first < 0 || st.answered < first):
+			first = st.answered
+		}
+	}
+	switch {
+	case !open:
+		return 0
+	case first >= 0:
+		return first + stunGrace
+	}
+	return last + stunLANGrace
+}
+
 // stunWait is how long STUN may hold DONE back after mappingDone: stunGrace,
 // so that a slow or unreachable STUN server never holds probing up; but up to
 // stunLANGrace while a LAN-observed family (the server saw only private
@@ -468,10 +500,31 @@ func (s *runState) nextWake(now time.Duration) time.Duration {
 	if s.topUp != nil && s.topUp.sends > 0 {
 		at(s.topUp.last + settleRounds*s.t1())
 	}
-	if s.mappingDoneAt >= 0 {
+	if len(s.main) == 0 {
+		at(s.stunOnlyDue())
+	} else if s.mappingDoneAt >= 0 {
 		at(s.mappingDoneAt + s.stunWait())
 	}
 	return next
+}
+
+// stunTraits adds what STUN servers alone tell: the address, and how many of
+// them answered. How the NAT maps and filters stays unknown, for nothing here
+// is verified.
+func (s *runState) stunTraits(tr *protocol.Traits) {
+	var first *stunTarget
+	for _, st := range s.stun {
+		if !st.mapped {
+			continue
+		}
+		tr.Samples++
+		if first == nil || st.answered < first.answered {
+			first = st
+		}
+	}
+	if first != nil {
+		tr.Observed, tr.PublicIP = first.observed, first.observed.Addr()
+	}
 }
 
 // finish classifies the table and builds the result. Without any answer
@@ -481,8 +534,13 @@ func (s *runState) nextWake(now time.Duration) time.Duration {
 // nothing.
 func (s *runState) finish(failure protocol.Reason, detail protocol.Detail) Result {
 	tr := s.table.Classify()
-	if failure == "" && s.mainAcked() == 0 {
+	if len(s.main) == 0 {
+		s.stunTraits(&tr)
+	}
+	if failure == "" && s.mainAcked() == 0 && tr.Samples == 0 {
 		switch {
+		case len(s.main) == 0 && s.counters.STUN > 0 && s.counters.STUNErrors == s.counters.STUN:
+			failure, detail = protocol.ReasonUDPBlocked, "send_failed"
 		case s.counters.SendErrors > 0:
 			failure, detail = protocol.ReasonUDPBlocked, "send_failed"
 		case s.serverICMP():

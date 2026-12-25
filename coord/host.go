@@ -41,6 +41,9 @@ type HostConfig struct {
 	PublicAddrs []netip.Addr
 	Groups      []natprobe.ObserverGroup
 	// STUN lists optional servers resolved and refreshed in the background.
+	// With NoObserver they are what the peers learn their addresses from:
+	// the coordinator hands them out without showing an address of its own,
+	// and resolves them only when a pair opens.
 	STUN           []string
 	Timeouts       protocol.Timeouts
 	Limits         Limits
@@ -123,6 +126,7 @@ type HostDiag struct {
 type Host struct {
 	engine    *coordinator
 	observer  *hostObserver
+	stun      *stunDirectory // NoObserver with STUN servers, else nil
 	families  []protocol.Family
 	group     *life.Group
 	policy    holepunch.Policy
@@ -226,7 +230,7 @@ func startHost(ctx context.Context, cfg HostConfig) (*Host, error) {
 		return nil, life.Cause(ctx)
 	}
 	started = true
-	return &Host{group: life.New(context.Background()), engine: engine, observer: obs, families: families, policy: cfg.Policy, maxID: cfg.MaxPeerIDBytes, occupied: make(map[holepunch.Signal]struct{})}, nil
+	return &Host{group: life.New(context.Background()), engine: engine, observer: obs, stun: newSTUNDirectory(cfg), families: families, policy: cfg.Policy, maxID: cfg.MaxPeerIDBytes, occupied: make(map[holepunch.Signal]struct{})}, nil
 }
 
 // Diagnose takes a detached snapshot of the host's observers.
@@ -484,6 +488,10 @@ func (h *Host) openSession(ctx context.Context, a Peer, responder holepunch.Peer
 				return h.observer.peerSpec(ctx, spec, addrs, Peer{ID: holepunch.PeerID(keys[1]), Addresses: addresses}, protocol.RoleResponder)
 			}
 		}
+	}
+	if h.stun != nil {
+		spec := protocol.ProbeSpec{V: protocol.ProbeSpecVersion, STUN: h.stun.addrs(ctx)}
+		opts.InitiatorProbe, opts.ResponderProbe = &spec, &spec
 	}
 	if ctx.Err() != nil {
 		return nil, nil, life.Cause(ctx)
