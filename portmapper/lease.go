@@ -30,14 +30,16 @@ type liveMapping interface {
 }
 
 // Lease is one opening in the gateway. It is renewed until it or its Mapper
-// is closed. Its methods are safe for concurrent use.
+// is closed, or until [Lease.Leave]. Its methods are safe for concurrent use.
 type Lease struct {
 	m       *Mapper
 	policy  protocol.PortMappingPolicy
 	granted protocol.PortMappingInfo // the first grant, never changed
 	to      target                   // as asked for, without a Claim
-	op      *opening                 // the renewal goroutine's, and Close's after it
+	op      *opening                 // the renewal goroutine's, and after it Leave's under end or Close's
+	expires time.Time                // as op; when the opening ends without a renewal
 	kick    chan struct{}            // holds a token when checkAt was set
+	leaving chan struct{}            // closed when no further renewal is to start
 
 	mu      sync.Mutex
 	info    protocol.PortMappingInfo // guarded by mu
@@ -50,15 +52,21 @@ type Lease struct {
 	cancel context.CancelFunc
 	done   chan struct{} // closed when the renewal goroutine has returned
 
-	once sync.Once
-	err  error
+	end      sync.Mutex // held by Leave all along; whoever sets closed or left first decides
+	once     sync.Once  // the deletion
+	closed   bool       // guarded by end
+	left     bool       // guarded by end
+	settled  bool       // as op; false while claim may not name what the gateway has
+	leaveErr error      // guarded by end; why Leave failed
+	err      error      // the result of the deletion
 }
 
 func newLease(m *Mapper, policy protocol.PortMappingPolicy, to target, op *opening) *Lease {
 	ctx, cancel := context.WithCancel(m.g.Context())
 	to.claim = Claim{}
 	return &Lease{
-		m: m, policy: policy, granted: op.info, to: to, op: op, kick: make(chan struct{}, 1),
+		m: m, policy: policy, granted: op.info, to: to, op: op, expires: m.clk.Now().Add(op.lifetime()), settled: true,
+		kick: make(chan struct{}, 1), leaving: make(chan struct{}),
 		info: op.info, claim: op.claim(), hosts: op.hosts(), changed: make(chan struct{}), ctx: ctx, cancel: cancel, done: make(chan struct{}),
 	}
 }
@@ -72,8 +80,8 @@ const (
 	// check failed that something gave rise to: the gateway may still be
 	// starting. It doubles up to what an ordinary failure waits.
 	checkRetry = 15 * time.Second
-	// leaveTimeout bounds the removal of an opening the host moved away from.
-	leaveTimeout = 500 * time.Millisecond
+	// vacateTimeout bounds the removal of an opening the host moved away from.
+	vacateTimeout = 500 * time.Millisecond
 )
 
 // start launches the renewal goroutine.
@@ -83,7 +91,7 @@ func (l *Lease) start() {
 	}
 }
 
-// renewLoop refreshes the opening at half its lifetime until release. A
+// renewLoop refreshes the opening at half its lifetime until release or Leave. A
 // failed renewal is retried at a quarter of the lifetime, and sooner at first
 // when the opening is lost. A notice of the
 // Mapper that the gateway restarted or the host moved brings the next refresh
@@ -92,14 +100,15 @@ func (l *Lease) start() {
 func (l *Lease) renewLoop() {
 	defer close(l.done)
 	lifetime := l.op.lifetime()
-	now := l.m.clk.Now()
-	expires, next := now.Add(lifetime), now.Add(renewAfter(lifetime, true))
+	next := l.m.clk.Now().Add(renewAfter(lifetime, true))
 	t := timeshim.NewTimerAt(l.m.clk, next)
 	defer t.Stop()
 	var retry time.Duration // see checkRetry, zero otherwise
 	for lost := false; ; {
 		select {
 		case <-l.ctx.Done():
+			return
+		case <-l.leaving:
 			return
 		case <-l.kick:
 			if at := l.check(false); !at.IsZero() && at.Before(next) {
@@ -109,7 +118,13 @@ func (l *Lease) renewLoop() {
 			continue
 		case <-t.C:
 		}
-		if now = l.m.clk.Now(); now.Sub(next) > maxSpread { // the machine slept, and other leases are as late
+		select {
+		case <-l.leaving: // at the same time as the timer
+			return
+		default:
+		}
+		now := l.m.clk.Now()
+		if now.Sub(next) > maxSpread { // the machine slept, and other leases are as late
 			next = now.Add(l.m.spread())
 			t.ResetAt(next)
 			continue
@@ -130,8 +145,8 @@ func (l *Lease) renewLoop() {
 		now = l.m.clk.Now()
 		if err == nil {
 			lifetime, retry, lost = l.op.lifetime(), 0, false
-			expires = now.Add(lifetime)
-		} else if lost || !now.Before(expires) || isTaken(err) || l.op.live == nil {
+			l.expires = now.Add(lifetime)
+		} else if lost || !now.Before(l.expires) || isTaken(err) || l.op.live == nil {
 			lost = true
 			retry = max(retry, checkRetry/2)
 			l.lose()
@@ -142,8 +157,8 @@ func (l *Lease) renewLoop() {
 			wait = retry
 		}
 		next = now.Add(wait)
-		if !lost && expires.Before(next) {
-			next = expires // the attempt that failed was a late one
+		if !lost && l.expires.Before(next) {
+			next = l.expires // the attempt that failed was a late one
 		}
 		if at := l.check(false); !at.IsZero() && at.Before(next) {
 			next = at
@@ -174,10 +189,11 @@ func (l *Lease) refresh(lost bool) error {
 			return renewErr
 		}
 	}
+	l.settled = false // until adopt: the attempts below also remove openings
 	old, claim := l.op, l.Claim()
 	left := moved && (to.addr != old.to.addr || way.gw != old.way.gw)
 	if left {
-		l.leave(claim)
+		l.vacate(claim)
 	}
 	next := l.to
 	if !next.exact {
@@ -202,7 +218,7 @@ func (l *Lease) refresh(lost bool) error {
 }
 
 func (l *Lease) adopt(op *opening) {
-	l.op = op
+	l.op, l.settled = op, true
 	before := l.Claim().Local
 	l.update(op.info, op.claim(), op.hosts())
 	if op.way.local != before {
@@ -215,8 +231,11 @@ func (l *Lease) adopt(op *opening) {
 func (l *Lease) rediscover(way route, to target, gwErr, renewErr error) error {
 	claim := l.Claim()
 	to.external, to.claim = claim.External.Port(), claim
+	settled := l.settled
+	l.settled = false
 	op, _, err := l.m.attempt(l.ctx, []protocol.PortMapMethod{protocol.PortMapUPnP}, way, to, gwErr, leaseDuration(l.policy))
 	if err != nil || op == nil {
+		l.settled = settled && l.ctx.Err() == nil // cut short it may have opened another port
 		return renewErr
 	}
 	l.adopt(op)
@@ -243,15 +262,15 @@ func (l *Lease) renew() error {
 	return nil
 }
 
-// leave removes, best effort, the opening of an address or at a gateway that
+// vacate removes, best effort, the opening of an address or at a gateway that
 // is no longer in use.
-func (l *Lease) leave(claim Claim) {
+func (l *Lease) vacate(claim Claim) {
 	if l.op.live == nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(l.ctx, leaveTimeout)
+	ctx, cancel := context.WithTimeout(l.ctx, vacateTimeout)
 	defer cancel()
-	_ = life.Safe("portmap.leave", func() {
+	_ = life.Safe("portmap.vacate", func() {
 		if l.op.live.remove(ctx) != nil { // the old address may be gone
 			_ = l.m.removeClaim(ctx, claim)
 		}
@@ -306,7 +325,8 @@ func (l *Lease) Info() (info protocol.PortMappingInfo, changed <-chan struct{}) 
 
 // Claim returns what a later run needs to take the opening over, or to remove
 // it, if this one ends without closing the Lease. It can change whenever Info
-// tells of a change. Store it then, as JSON for example.
+// tells of a change. Store it then, as JSON for example. A run that ends on
+// purpose gets the final one from [Lease.Leave].
 func (l *Lease) Claim() Claim {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -350,12 +370,20 @@ func renewAfter(lifetime time.Duration, ok bool) time.Duration {
 
 // Close stops the renewals and then deletes the opening at the gateway. It
 // is idempotent, returns within 2 s, and every call returns the result of
-// the first.
+// the first. After a successful [Lease.Leave] it does nothing and returns nil.
 func (l *Lease) Close() error { return l.releaseBy(time.Now().Add(releaseTimeout)) }
 
 // releaseBy is Close with an explicit deadline. It is idempotent and safe
 // for concurrent use; every call returns the result of the first.
 func (l *Lease) releaseBy(deadline time.Time) error {
+	l.cancel() // a Leave that waits for an answer gives up
+	l.end.Lock()
+	left := l.left
+	l.closed = !left
+	l.end.Unlock()
+	if left {
+		return nil
+	}
 	l.once.Do(func() {
 		if perr := life.Safe("portmap.release", func() { l.err = l.stopAndDelete(deadline) }); perr != nil {
 			l.err = perr
@@ -363,6 +391,75 @@ func (l *Lease) releaseBy(deadline time.Time) error {
 		l.m.forget(l)
 	})
 	return l.err
+}
+
+// Leave ends the Lease and leaves the opening at the gateway, for a program
+// that restarts on purpose: the next run takes it over with the returned
+// Claim in Request.Claim. Nobody renews the opening until then, so it ends
+// when its lifetime runs out, at the latest Info's Lease from now and usually
+// after half of that; a permanent UPnP mapping stays until it is removed.
+//
+// Leave starts no request. It waits up to a second for a renewal that is under
+// way, so that the Claim has its outcome, and returns within 2 s. Then nothing
+// of the Lease runs any more, and closing it or the Mapper does not touch the
+// opening. The Claim names the opening as the gateway last confirmed it. If a
+// renewal went unanswered, a gateway that restarted meanwhile may have it
+// under another external port; Open with the Claim finds that out.
+//
+// Leave fails, with the zero Claim, when there is no opening to name: it is
+// lost or its lifetime is over, or its replacement, as after a move of this
+// host, failed or did not finish in time. The renewals have stopped then too,
+// but the Lease still has to be closed, by Close or with the Mapper, which
+// deletes what may be left. After Close the error wraps net.ErrClosed.
+//
+// Of concurrent calls of Leave and Close, or Mapper.Close, one comes first and
+// decides whether the opening stays; Leave tells which by its error. Further
+// calls of Leave return the result of the first until the Lease is closed.
+func (l *Lease) Leave() (Claim, error) { return l.leaveWithin(releaseTimeout/2, releaseTimeout/2) }
+
+// leaveWithin is Leave with explicit bounds: answer for the refresh under way
+// to end by itself, and stop for it to end after its cancellation.
+func (l *Lease) leaveWithin(answer, stop time.Duration) (Claim, error) {
+	l.end.Lock()
+	defer l.end.Unlock()
+	switch {
+	case l.left:
+		return l.Claim(), nil
+	case l.closed:
+		return Claim{}, errLeaseClosed
+	case l.leaveErr != nil:
+		return Claim{}, l.leaveErr
+	}
+	if l.leaveErr = l.stopAndKeep(answer, stop); l.leaveErr != nil {
+		return Claim{}, l.leaveErr
+	}
+	l.left = true
+	l.m.forget(l)
+	return l.Claim(), nil
+}
+
+// stopAndKeep joins the renewal goroutine and reports why the Claim does not
+// name an opening, if so.
+func (l *Lease) stopAndKeep(answer, stop time.Duration) error {
+	close(l.leaving)
+	t := time.NewTimer(answer)
+	defer t.Stop()
+	select {
+	case <-l.done:
+	case <-l.ctx.Done(): // Close, or the Mapper's
+	case <-t.C:
+	}
+	l.cancel()
+	t.Reset(stop)
+	select {
+	case <-l.done:
+	case <-t.C:
+		return errRenewStuck
+	}
+	if info, _ := l.Info(); !l.settled || !info.External.IsValid() || !l.m.clk.Now().Before(l.expires) {
+		return errNoOpening
+	}
+	return nil
 }
 
 func (l *Lease) stopAndDelete(deadline time.Time) error {

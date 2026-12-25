@@ -51,6 +51,7 @@ type fakeIGD struct {
 	firewall      string            // FirewallEnabled
 	adds          int
 	renews        int
+	hanging       int // requests that hangAdds holds or held
 	deletes       int
 	permanentCode int // the error for a lease with permanentOnly, 725 if 0
 	maxDesc       int // descriptions are cut to it, unless 0
@@ -257,6 +258,9 @@ func (f *fakeIGD) serveSOAP(w http.ResponseWriter, r *http.Request) {
 	}
 	f.mu.Lock()
 	hang := f.hangAdds && strings.HasPrefix(action, "Add")
+	if hang {
+		f.hanging++
+	}
 	f.mu.Unlock()
 	if hang {
 		select {

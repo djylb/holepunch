@@ -71,6 +71,8 @@ var (
 	errOtherGateway = errors.New("portmapper: another gateway has the address now")
 	errHeld         = errors.New("portmapper: a Lease holds the opening")
 	errNoConn       = errors.New("Network.ListenPacket returned no conn")
+	errLeaseClosed  = fmt.Errorf("portmapper: lease closed: %w", net.ErrClosed)
+	errNoOpening    = errors.New("portmapper: the lease has no opening to leave")
 	errRenewStuck   = errors.New("portmapper: renewal did not stop in time; the mapping is left to expire")
 
 	// errDiscoverTimeout is the cause of a Map's discovery deadline.

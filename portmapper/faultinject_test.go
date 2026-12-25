@@ -150,6 +150,27 @@ func TestFaultPortmapRenew(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
+	t.Run("renewal stuck: Leave fails and Close deletes", func(t *testing.T) {
+		faultinject.Reset()
+		gw := newFakeGW(t)
+		fc := timeshim.NewFake(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+		m := newTestMapper(t, Config{}, testEnv{gw: gw, clk: fc})
+		disarm := faultinject.Arm(pointRenew, faultinject.Stall(0), 1)
+		l, err := m.Open(t.Context(), web(false, protocol.PortMapPCP))
+		if err != nil {
+			t.Fatal(err)
+		}
+		waitPending(t, fc)
+		fc.Advance(5 * time.Minute)
+		testkit.WaitFor(t, "stalled renewal", func() bool { return faultinject.Fired(pointRenew) == 1 })
+		if c, err := l.leaveWithin(0, 0); !errors.Is(err, errRenewStuck) || c != (Claim{}) {
+			t.Fatalf("Leave() = %+v, %v; want errRenewStuck", c, err)
+		}
+		disarm()
+		if err := l.Close(); err != nil || gw.active() != 0 {
+			t.Fatalf("Close() = %v, %d left", err, gw.active())
+		}
+	})
 	t.Run("renewal stuck: release still bounded", func(t *testing.T) {
 		faultinject.Reset()
 		gw := newFakeGW(t)

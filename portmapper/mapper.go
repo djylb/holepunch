@@ -174,8 +174,8 @@ type Request struct {
 	// It also tells the opening from what others made for the same port, so
 	// keep it the same from one run to the next. Empty means "holepunch".
 	Description string
-	// Claim is that of an opening an earlier Lease left behind, as after a
-	// crash, or the zero value. When the opening is for the same Internal and
+	// Claim is that of an opening an earlier Lease left behind, by
+	// [Lease.Leave] or in a crash, or the zero value. When the opening is for the same Internal and
 	// the same gateway, Open takes it over. Otherwise Open removes it where it
 	// can, as [Mapper.Remove] does, and opens anew. Either way it suggests the
 	// external port of before if ExternalPort is zero. An opening that a Lease
@@ -187,7 +187,7 @@ type Request struct {
 }
 
 // Open asks the gateway for the opening req describes and keeps it renewed
-// until the Lease or the Mapper is closed. ctx bounds the setup only. Open
+// until the Lease or the Mapper is closed, or [Lease.Leave]. ctx bounds the setup only. Open
 // has the time bounds and errors of [Mapper.Map]; a Claim can take it twice
 // Config.AttemptTimeout more. The caller owns the socket
 // behind req.Internal and should close the Lease before it. TCP and UDP may
@@ -263,7 +263,8 @@ func (m *Mapper) call(ctx context.Context, where string, fn func(ctx context.Con
 	return err
 }
 
-// Close deletes every mapping the Mapper still holds, makes in-flight calls
+// Close deletes every mapping the Mapper still holds, which those that
+// [Lease.Leave] left are not, makes in-flight calls
 // to Map and Open return net.ErrClosed (each deletes what it created) and joins
 // the Mapper's goroutines. It is idempotent and safe for concurrent use,
 // returns within about 2 s, and every call returns the first error.

@@ -41,8 +41,10 @@
 // nonce for this. A gateway that shows no mappings is believed when it accepts
 // one, and only what this Mapper made is then deleted.
 //
-// A program that may crash stores [Lease.Claim]. The next run hands it to
-// Request.Claim to take the opening over, or to [Mapper.Remove]. Neither touches
+// A program that may crash stores [Lease.Claim]. One that restarts on purpose
+// ends its leases with [Lease.Leave] instead of Close and stores the Claims it
+// returns. The next run hands them to
+// Request.Claim to take the openings over, or to [Mapper.Remove]. Neither touches
 // what a Lease of the same Mapper holds, so that the parts of a program can
 // share one.
 //

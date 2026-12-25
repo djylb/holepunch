@@ -230,6 +230,9 @@ for {
 - `Lease.Claim` is a small value to store as JSON. After a crash the next run
   takes the opening over with it, or removes it with `Mapper.Remove`. What
   cannot be shown to be yours stays.
+- `Lease.Leave` ends a lease before a planned restart: the opening stays in
+  the router for the rest of its lifetime, and the call returns the `Claim`
+  to store for the next run.
 - `Mapper.Probe` opens nothing and tells which methods the router answers,
   its external address and why a method does not work. `GatewayID` tells one
   router from another at the same address.
