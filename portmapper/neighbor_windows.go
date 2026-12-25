@@ -32,6 +32,7 @@ func neighbor(index int, addr netip.Addr) []byte {
 		row.family = syscall.AF_INET6
 		copy(row.data[4:20], addr.AsSlice())
 	}
+	//nolint:gosec // G103: the call fills row and keeps no pointer.
 	if r, _, _ := procIPNetEntry.Call(uintptr(unsafe.Pointer(&row))); r != 0 || row.macLen > uint32(len(row.mac)) {
 		return nil
 	}
