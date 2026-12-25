@@ -29,7 +29,10 @@ type State struct {
 	// forward.
 	Router protocol.PortMappingInfo
 	// Claim is that of the opening. Store it, and hand it to the next run in
-	// Config.Request, which then takes over what a crash left behind.
+	// Config.Request, which then takes over what a crash left behind. Without
+	// an opening it names what may be left in the router: that of
+	// Config.Request until it is used, and after Close the port's own if the
+	// router did not confirm the removal.
 	Claim portmapper.Claim
 	// Observer is the server Observed comes from.
 	Observer string

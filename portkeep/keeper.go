@@ -75,16 +75,13 @@ type keeper struct {
 	links   [maxLinks]answer
 	cursor  int    // the observer to try next
 	epoch   uint64 // counts the changes that make a verdict void
-
-	claim portmapper.Claim // until it is used; only keepRouter's, one of which runs at a time
 }
 
 func newKeeper(cfg Config, network string) *keeper {
 	return &keeper{
 		cfg: cfg, network: network, g: life.New(context.Background()),
-		check: make(chan struct{}, 1), changed: make(chan struct{}), state: State{Err: errStarting},
+		check: make(chan struct{}, 1), changed: make(chan struct{}), state: State{Claim: cfg.Request.Claim, Err: errStarting},
 		asker: &Asker{Network: cfg.Network, ListenTCP: cfg.ListenTCP, DialChecker: cfg.DialChecker, Checkers: cfg.Checkers},
-		claim: cfg.Request.Claim,
 	}
 }
 
@@ -113,7 +110,7 @@ func (k *keeper) stop() error {
 		err = fmt.Errorf("portkeep: close: %d goroutines still running", n)
 	}
 	k.update(func(s *State) {
-		*s = State{Local: s.Local, Generation: s.Generation, Err: net.ErrClosed}
+		*s = State{Local: s.Local, Claim: s.Claim, Generation: s.Generation, Err: net.ErrClosed}
 	})
 	return err
 }
@@ -185,7 +182,7 @@ func (k *keeper) run(ctx context.Context, s socket) {
 		for s = nil; s == nil; {
 			k.update(func(st *State) {
 				k.links = [maxLinks]answer{}
-				*st = State{Local: st.Local, Generation: st.Generation, Err: err}
+				*st = State{Local: st.Local, Claim: st.Claim, Generation: st.Generation, Err: err}
 			})
 			if !retry.wait(ctx) {
 				return
@@ -250,14 +247,14 @@ func (k *keeper) keepRouter(ctx context.Context, local netip.AddrPort, ready cha
 	req := k.cfg.Request
 	req.Network, req.Internal = k.network, local
 	for {
-		req.Claim = k.claim
+		before, _ := k.State()
+		req.Claim = before.Claim
 		lease, err := k.cfg.Mapper.Open(ctx, req)
 		if err == nil {
-			k.claim = portmapper.Claim{}
 			k.holdLease(ctx, lease, first)
 			return
 		}
-		k.setRouter(protocol.PortMappingInfo{}, portmapper.Claim{}, err)
+		k.setRouter(protocol.PortMappingInfo{}, req.Claim, err)
 		first()
 		if !sleep(ctx, routerRetry) {
 			return
@@ -268,7 +265,11 @@ func (k *keeper) keepRouter(ctx context.Context, local netip.AddrPort, ready cha
 // holdLease reports what becomes of the lease until ctx ends, and closes it.
 // A lost one keeps asking whichever gateway there is.
 func (k *keeper) holdLease(ctx context.Context, lease *portmapper.Lease, reported func()) {
-	defer func() { _ = lease.Close() }()
+	defer func() {
+		if lease.Close() == nil {
+			k.update(func(s *State) { s.Claim = portmapper.Claim{} })
+		}
+	}()
 	for {
 		info, changed := lease.Info()
 		var err error

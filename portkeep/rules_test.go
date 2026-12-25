@@ -312,6 +312,38 @@ func TestRouterClaim(t *testing.T) {
 	})
 }
 
+// TestRouterLeftover: the claim on what may be left in the router stays in the
+// State while the router does not answer, before the opening and after Close.
+func TestRouterLeftover(t *testing.T) {
+	simulate(t, func(t *testing.T, w *world, network string) {
+		t.Helper()
+		router := w.n.NAT(patient(nattest.PortRestricted()))
+		gateway, stop := w.serveNATPMP(router, func(p uint16) uint16 { return p })
+		h := router.Host()
+		cfg := w.config(h)
+		cfg.Mapper = w.mapper(h, func() netip.Addr { return gateway })
+		k := w.keep(network, cfg)
+		s := w.await(k, "opening", func(s State) bool { return s.Router.External.IsValid() })
+		stop()
+		if err := k.Close(); err != nil {
+			t.Fatal(err)
+		}
+		left := s.Claim
+		if s, _ = k.State(); s.Claim != left {
+			t.Fatalf("after Close: %+v, want %+v", s.Claim, left)
+		}
+		cfg.Request.Claim = left
+		k = w.keep(network, cfg)
+		s, _ = k.State()
+		if s.Claim != left {
+			t.Fatalf("at the start: %+v", s.Claim)
+		}
+		if s = w.await(k, "failure", func(s State) bool { return s.RouterErr != nil }); s.Claim != left {
+			t.Fatalf("without an answer: %+v", s.Claim)
+		}
+	})
+}
+
 // TestRouterReplaced: the opening ran out because there is another gateway.
 func TestRouterReplaced(t *testing.T) {
 	simulate(t, func(t *testing.T, w *world, network string) {
