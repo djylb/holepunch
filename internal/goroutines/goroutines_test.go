@@ -12,12 +12,13 @@ func TestMain(m *testing.M) { VerifyTestMain(m) }
 // stack while it runs, and no longer once it ended.
 func TestFind(t *testing.T) {
 	base := IgnoreCurrent()
-	stop := make(chan struct{})
+	started, stop := make(chan struct{}), make(chan struct{})
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		parkedForTest(stop)
+		parkedForTest(started, stop)
 	}()
+	<-started
 	err := Find(base, func(o *findOptions) { o.wait = 50 * time.Millisecond })
 	if err == nil || !strings.Contains(err.Error(), "parkedForTest") {
 		t.Fatalf("a running goroutine: %v", err)
@@ -29,7 +30,10 @@ func TestFind(t *testing.T) {
 	}
 }
 
-func parkedForTest(stop chan struct{}) { <-stop }
+func parkedForTest(started, stop chan struct{}) {
+	close(started)
+	<-stop
+}
 
 // TestParse: the id and the running function, without its arguments.
 func TestParse(t *testing.T) {
