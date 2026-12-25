@@ -1,9 +1,9 @@
-github.com/djylb/lifecycle v0.0.0-20261225171941-4e3d09230e74 h1:jF+2Gz3fK6qjfxJJ2XVMlcTlfm6PBQvElMmd34wEgF8=
-github.com/djylb/lifecycle v0.0.0-20261225171941-4e3d09230e74/go.mod h1:hphj97ainlEljuZPZWE4h25R/gLu5pKbQXdw0ixGw/c=
-github.com/djylb/netmon v0.0.0-20261225171941-2dfd5e3aaa23 h1:OQK5iGX+IeGXGvyQFSg4pRNeIiyKfk6cFktL3trwNRc=
-github.com/djylb/netmon v0.0.0-20261225171941-2dfd5e3aaa23/go.mod h1:naiKFsBv7is49XNJ1PKYvEqGcWKwSSQ0MVW+5Wpm9w0=
-github.com/djylb/timeshim v0.0.0-20261225171930-a41869bc9610 h1:1VLZIc6y4NYvpFD4BA1C5Dy4mI7yxRnNj1Z8HNOzgLo=
-github.com/djylb/timeshim v0.0.0-20261225171930-a41869bc9610/go.mod h1:j7cDAWjZ1mtzrSZo+g7lGl66eP83TSPR9iei3Wtz75Q=
+github.com/djylb/lifecycle v0.0.0-20261225174533-383341ccafd1 h1:90cuUz6iX8/0Jf3Z54jvFd7Uyo84Idif5LKk5JkzV8c=
+github.com/djylb/lifecycle v0.0.0-20261225174533-383341ccafd1/go.mod h1:yzTOEMNA1ZgXbjlDnSRwZ5xcjjU6SWEHSVuVghAEZJ8=
+github.com/djylb/netmon v0.0.0-20261225174533-96869e38f2ec h1:s0xaXCrSwhS/h42V9dRdKZ/+XaIWhfw5mstQ9A5NgRY=
+github.com/djylb/netmon v0.0.0-20261225174533-96869e38f2ec/go.mod h1:UsNafiE0M4M/LwjzMjz4u7YAhyLvd6ul9FlfDbbPiUk=
+github.com/djylb/timeshim v0.0.0-20261225173207-65a8d66db61f h1:u7uA7T3Tl4zbE5VEv6QWD2r4sAzv3npW/FafdvvDPnA=
+github.com/djylb/timeshim v0.0.0-20261225173207-65a8d66db61f/go.mod h1:j7cDAWjZ1mtzrSZo+g7lGl66eP83TSPR9iei3Wtz75Q=
 github.com/quic-go/go-ossfuzz-seeds v0.1.0 h1:APacT+iIaNF6fd8AGEiN3bT/Jtkd2jz4v4TzM7MFjy0=
 github.com/quic-go/go-ossfuzz-seeds v0.1.0/go.mod h1:3IOHRbJIc+L6YKMwfDtJAM9Vj9k0YY4muhuyUYk5tbk=
 github.com/quic-go/quic-go v0.67.0 h1:Hkbp3hI0oyGE3yAo/+HlqLNnxhoxwdW397waplyrXCQ=
