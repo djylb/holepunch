@@ -60,6 +60,12 @@
 // nor tells that it started anew, the next renewal finds out, at half the lease
 // at the latest: a shorter lease then is the remedy.
 //
+// Leases run on while this machine sleeps. The Mapper counts that time where the
+// system tells it (Linux, Android, macOS, iOS, OpenBSD and Windows) and renews
+// within a minute of waking up, or, with Config.Watch, as soon as the system
+// reports a change of its network. Until then Info shows the opening as it was.
+// Setting the wall clock has no effect.
+//
 // Each refresh looks up this host's address and gateway. An opening
 // whose Request left the internal address unspecified moves along to a new
 // address, and every opening to a new gateway. The old one is removed if that
@@ -107,9 +113,10 @@
 // typically creates one Mapper per process.
 //
 // Network waits (retransmissions, attempt and release bounds) use real time,
-// because socket deadlines are wall-clock times. The renewal schedule and the
-// gateway cache use the Mapper's clock, which is timeshim.Real
-// outside tests.
+// because socket deadlines need it. The renewal schedule, the gateway cache and
+// the comparison of a gateway's epochs use the Mapper's clock, which goes by
+// the time that passes, sleep included. While there is a Lease its timer
+// fires at least once a minute.
 //
 // # Resource ownership
 //

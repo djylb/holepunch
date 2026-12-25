@@ -109,6 +109,11 @@ func (l *Lease) renewLoop() {
 			continue
 		case <-t.C:
 		}
+		if now = l.m.clk.Now(); now.Sub(next) > maxSpread { // the machine slept, and other leases are as late
+			next = now.Add(l.m.spread())
+			t.ResetAt(next)
+			continue
+		}
 		if !l.check(true).IsZero() {
 			retry = max(retry, checkRetry/2)
 		}
@@ -137,6 +142,9 @@ func (l *Lease) renewLoop() {
 			wait = retry
 		}
 		next = now.Add(wait)
+		if !lost && expires.Before(next) {
+			next = expires // the attempt that failed was a late one
+		}
 		if at := l.check(false); !at.IsZero() && at.Before(next) {
 			next = at
 		}

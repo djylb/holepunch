@@ -190,10 +190,22 @@ func (m *Mapper) notice(gateway netip.Addr) {
 	}
 	at := d.next(now, gap)
 	n.mu.Unlock()
-	spread := min(time.Duration(len(leases)-1)*checkSpread, maxSpread)
 	for _, l := range leases {
-		l.checkBy(at.Add(rand.N(spread + 1)))
+		l.checkBy(at.Add(spread(len(leases))))
 	}
+}
+
+// spread returns a random delay for one of n leases that would ask at the
+// same time.
+func spread(n int) time.Duration {
+	return rand.N(min(time.Duration(max(n-1, 0))*checkSpread, maxSpread) + 1)
+}
+
+// spread is for all leases of the Mapper.
+func (m *Mapper) spread() time.Duration {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return spread(len(m.leases))
 }
 
 // damper spaces checks: the first comes at once and each further one after

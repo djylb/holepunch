@@ -12,6 +12,7 @@ import (
 	"github.com/djylb/holepunch/internal/life"
 	"github.com/djylb/holepunch/internal/netaddr"
 	"github.com/djylb/netmon"
+	"github.com/djylb/timeshim"
 )
 
 // watchPoll is how often watch looks without being told of a change, for
@@ -59,6 +60,7 @@ func (m *Mapper) watch(ctx context.Context) {
 			m.forgetGateways()
 			m.notice(netip.Addr{})
 		}
+		timeshim.Wake(m.clk) // a machine that wakes up finds its network again
 		m.tendEars(ears)
 		return time.Time{}
 	})

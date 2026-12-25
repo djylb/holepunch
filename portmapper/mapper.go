@@ -39,6 +39,14 @@ const (
 	pointRenew = "portmap.renew" // before each renewal
 )
 
+// elapsedClock returns a clock on base whose time and timers count the time
+// the machine sleeps, as leases do at the gateway, and that changes of the wall
+// clock do not move. Timers notice a sleep within a minute or by timeshim.Wake.
+// Without a pending timer the clock has none of its own.
+func elapsedClock(base timeshim.Clock) timeshim.Clock {
+	return timeshim.Wall(timeshim.NewAlarms(base, timeshim.NewTimeline(base).Check))
+}
+
 // Mapper creates port mappings on the local gateway and renews them until
 // they are released or the Mapper is closed. It satisfies
 // holepunch.PortMapper and is safe for concurrent use.
@@ -47,7 +55,7 @@ const (
 type Mapper struct {
 	cfg Config
 	g   *life.Group    // every goroutine of the Mapper; its context ends when Close starts
-	clk timeshim.Clock // renewal schedule and gateway cache expiry
+	clk timeshim.Clock // see elapsedClock; every time but the bounds of requests
 	gw  gatewayCache
 
 	// cleanup bounds the deletes that run in the group after Map has moved
@@ -86,7 +94,7 @@ func New(cfg Config) *Mapper {
 	m := &Mapper{
 		cfg:           cfg,
 		g:             life.New(context.Background()),
-		clk:           timeshim.Real,
+		clk:           elapsedClock(timeshim.Real),
 		leases:        make(map[*Lease]struct{}),
 		discover:      cfg.Gateway,
 		pcpPort:       pcpServerPort,
