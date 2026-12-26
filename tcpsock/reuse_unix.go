@@ -3,6 +3,8 @@
 package tcpsock
 
 import (
+	"context"
+	"net"
 	"net/netip"
 	"os"
 	"strconv"
@@ -12,14 +14,33 @@ import (
 )
 
 func prepare(local netip.AddrPort, _ bool) (binding, error) {
-	return binding{local: local, control: reuse, release: func() error { return nil }}, nil
+	b := binding{local: local, release: func() error { return nil }}
+	if !local.Addr().IsUnspecified() {
+		b.control = reuse
+	}
+	return b, nil
+}
+
+func (b *binding) listen(ctx context.Context) (net.Listener, error) {
+	if !b.local.Addr().IsUnspecified() {
+		return b.listenTCP(ctx)
+	}
+	// Bind before opting into port reuse so we cannot join another
+	// listener's reuse group. Outgoing sockets still need both options.
+	listener := *b
+	b.control = netmon.JoinControls(reuse, b.control)
+	return listener.listenWildcard(ctx)
 }
 
 func reuse(_, _ string, c syscall.RawConn) error {
+	return setOptions(c, 1, syscall.SO_REUSEADDR, reusePort)
+}
+
+func setOptions(c syscall.RawConn, value int, options ...int) error {
 	var sockErr error
 	err := c.Control(func(fd uintptr) {
-		for _, opt := range [...]int{syscall.SO_REUSEADDR, reusePort} {
-			if sockErr = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, opt, 1); sockErr != nil {
+		for _, opt := range options {
+			if sockErr = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, opt, value); sockErr != nil {
 				return
 			}
 		}

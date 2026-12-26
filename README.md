@@ -165,7 +165,12 @@ kind, `ReasonPeer` a peer failure without a local failure, and
 For single rounds use [`tcppath.Connect`](tcppath/example_test.go).
 For custom lifetimes use `tcpsock.Listen` or `tcpsock.NewDialer`. Both
 hold the chosen port until Close and leave returned streams open. Use a
-dedicated port. `tcpsock.Config.Interface` selects the egress interface.
+dedicated port. `Listen` accepts a wildcard. The IPv4 wildcard serves
+IPv4 only and the IPv6 wildcard serves both families where supported.
+Each wildcard dial uses the system route or `tcpsock.Config.Source` to
+select a concrete source. `NewDialer` requires a concrete address.
+
+`tcpsock.Config.Interface` selects the egress interface.
 `Control` can apply additional socket policy. System keepalives are off
 unless `KeepAlive.Enable` is set. Provide application probes as needed.
 

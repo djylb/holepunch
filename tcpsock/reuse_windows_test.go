@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"syscall"
@@ -13,20 +14,35 @@ import (
 // A socket without the reservation token must not be able to share
 // the listener, even when it explicitly requests Winsock address reuse.
 func TestReservation(t *testing.T) {
-	if len(os.Args) >= 3 && os.Args[len(os.Args)-2] == "--tcpsock-probe" {
-		checkReservedPort(t, os.Args[len(os.Args)-1])
-		return
+	if len(os.Args) >= 3 {
+		addr := os.Args[len(os.Args)-1]
+		switch os.Args[len(os.Args)-2] {
+		case "--tcpsock-probe":
+			checkReservedPort(t, addr)
+			return
+		case "--tcpsock-busy":
+			assertBusy(t, netip.MustParseAddrPort(addr))
+			return
+		}
 	}
 	e := listen(t, loopback())
+	probeReservation(t, "--tcpsock-probe", e.LocalAddr())
+	assertBusy(t, e.LocalAddr())
+
+	dual := listen(t, netip.AddrPortFrom(netip.IPv6Unspecified(), 0))
+	probeReservation(t, "--tcpsock-probe", netip.AddrPortFrom(loopback().Addr(), dual.LocalAddr().Port()))
+	plain := server(t, netip.AddrPortFrom(netip.IPv4Unspecified(), 0))
+	port := plain.Addr().(*net.TCPAddr).AddrPort().Port()
+	probeReservation(t, "--tcpsock-busy", netip.AddrPortFrom(netip.IPv6Unspecified(), port))
+}
+
+func probeReservation(t *testing.T, mode string, addr netip.AddrPort) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), guard)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestReservation$", "-test.timeout=5s", "--", "--tcpsock-probe", e.LocalAddr().String())
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestReservation$", "-test.timeout=5s", "--", mode, addr.String())
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("reservation probe: %v, %s", err, out)
-	}
-	if dup, err := Listen(t.Context(), e.LocalAddr()); err == nil {
-		_ = dup.Close()
-		t.Fatal("obtained a second reservation")
 	}
 }
 

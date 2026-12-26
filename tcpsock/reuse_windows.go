@@ -24,6 +24,8 @@ func prepare(local netip.AddrPort, shared bool) (binding, error) {
 		// over another application's socket with SO_REUSEADDR.
 		return binding{local: local}, nil
 	}
+	// One TCP reservation covers both families, including IPv4 dials
+	// from a dual-stack listener.
 	family := syscall.AF_INET
 	if local.Addr().Is6() {
 		family = syscall.AF_INET6
@@ -88,11 +90,15 @@ func (token reservationToken) associate(_, _ string, c syscall.RawConn) error {
 }
 
 func portError(op string, err error) error {
-	const wsaEOPNOTSUPP syscall.Errno = 10045
-	if errors.Is(err, wsaEOPNOTSUPP) {
+	const (
+		wsaEOPNOTSUPP syscall.Errno = 10045
+		wsaEADDRINUSE syscall.Errno = 10048
+	)
+	switch {
+	case errors.Is(err, wsaEOPNOTSUPP):
 		return fmt.Errorf("%s: %w: %w", op, errors.ErrUnsupported, err)
+	case errors.Is(err, wsaEADDRINUSE):
+		return fmt.Errorf("%w: %w", os.NewSyscallError(op, err), syscall.EADDRINUSE)
 	}
 	return os.NewSyscallError(op, err)
 }
-
-func (*binding) hold() error { return nil }

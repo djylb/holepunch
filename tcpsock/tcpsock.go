@@ -1,6 +1,7 @@
-// Package tcpsock opens TCP connections from a specific local address.
+// Package tcpsock opens TCP connections from a chosen local port.
 // Use Listen for concurrent passive and active opens, NewDialer for multiple
 // outbound connections, or DialContext for a single connection.
+// A wildcard listener selects a concrete source address for each dial.
 // Coordinate simultaneous opens over a measured signaling path.
 //
 // Linux and Darwin use SO_REUSEADDR and SO_REUSEPORT. Choose a dedicated
@@ -26,7 +27,7 @@ import (
 	"github.com/djylb/netmon"
 )
 
-// Endpoint is a TCP listener that can also dial from its listening address.
+// Endpoint is a TCP listener that can also dial from its listening port.
 // Its methods may be called concurrently. Create one with Listen.
 type Endpoint struct {
 	listener net.Listener // nil for outbound-only use
@@ -44,7 +45,8 @@ var _ net.Listener = (*Endpoint)(nil)
 type binding struct {
 	keepAlive net.KeepAliveConfig
 	local     netip.AddrPort
-	control   func(string, string, syscall.RawConn) error
+	control   netmon.Control
+	source    func(context.Context, netip.Addr) (netip.Addr, error)
 	release   func() error
 }
 
@@ -58,7 +60,15 @@ type Config struct {
 	// streams. Leave Enable false when the application probes the path.
 	KeepAlive net.KeepAliveConfig
 
-	// Control runs after port sharing is configured and before binding.
+	// Source selects a local unicast address of the remote's family for
+	// each dial from a wildcard listener. Nil uses the system route.
+	// An invalid result fails the dial with syscall.EADDRNOTAVAIL.
+	// Calls may overlap. Honor ctx and do not wait for Endpoint.Close,
+	// which waits for pending dials, including Source.
+	//holepunch:callback
+	Source func(ctx context.Context, remote netip.Addr) (netip.Addr, error)
+
+	// Control runs before binding, after any interface selection.
 	// Like net.Dialer.Control it receives tcp4 or tcp6 and the remote
 	// address for a dial, or the local address for a listener or Unix port holder. It may run
 	// concurrently. Do not retain or close the socket. An error aborts
@@ -82,28 +92,36 @@ func (cfg Config) prepare(local netip.AddrPort, shared bool) (binding, error) {
 		}
 	}
 	b, err := prepare(local, shared)
-	b.keepAlive = cfg.KeepAlive
-	b.control = netmon.JoinControls(b.control, bind)
-	if err != nil || cfg.Control == nil {
-		return b, err
+	if err != nil {
+		return binding{}, err
 	}
-	setup := b.control
-	b.control = func(network, address string, conn syscall.RawConn) error {
-		if setup != nil {
-			if setupErr := setup(network, address, conn); setupErr != nil {
-				return setupErr
+	if local.Addr().IsUnspecified() {
+		b.source = cfg.Source
+		if b.source == nil {
+			b.source = func(ctx context.Context, remote netip.Addr) (netip.Addr, error) {
+				path, err := netmon.Lookup(ctx, remote, netmon.LookupOptions{Control: bind})
+				return path.Source, err
 			}
 		}
-		var controlErr error
-		panicErr := life.Safe("tcpsock.Control", func() {
-			controlErr = cfg.Control(network, address, conn)
-		})
-		if panicErr != nil {
-			return panicErr
-		}
-		return controlErr
 	}
+	b.keepAlive = cfg.KeepAlive
+	var control netmon.Control
+	if cfg.Control != nil {
+		control = cfg.control
+	}
+	b.control = netmon.JoinControls(b.control, bind, control)
 	return b, nil
+}
+
+func (cfg Config) control(network, address string, conn syscall.RawConn) error {
+	var err error
+	panicErr := life.Safe("tcpsock.Control", func() {
+		err = cfg.Control(network, address, conn)
+	})
+	if panicErr != nil {
+		return panicErr
+	}
+	return err
 }
 
 // Dialer connects to distinct destinations from one fixed source address
@@ -123,7 +141,7 @@ func NewDialer(ctx context.Context, local netip.AddrPort) (*Dialer, error) {
 // NewDialer applies the policy to each connection from the reserved port.
 func (cfg Config) NewDialer(ctx context.Context, local netip.AddrPort) (*Dialer, error) {
 	local = netaddr.Unmap(local)
-	if err := checkLocal(ctx, local); err != nil {
+	if err := checkLocal(ctx, local, false); err != nil {
 		return nil, err
 	}
 	b, err := cfg.prepare(local, true)
@@ -152,34 +170,30 @@ func (d *Dialer) DialContext(ctx context.Context, remote netip.AddrPort) (net.Co
 // Close cancels pending dials and leaves returned connections open.
 func (d *Dialer) Close() error { return d.endpoint.Close() }
 
-// Listen binds a specific local unicast IP. Port zero requests a free port.
+// Listen binds a local unicast or unspecified IP. The IPv4 wildcard is
+// IPv4-only. The IPv6 wildcard listens on both families where supported.
+// Port zero requests a free port. LocalAddr preserves the wildcard.
 // The context controls setup only. The caller must close the endpoint.
 func Listen(ctx context.Context, local netip.AddrPort) (*Endpoint, error) {
 	return Config{}.Listen(ctx, local)
 }
 
 // Listen applies the policy to the listener and its outbound dials.
-//
-//holepunch:netimpl
 func (cfg Config) Listen(ctx context.Context, local netip.AddrPort) (*Endpoint, error) {
 	local = netaddr.Unmap(local)
-	if err := checkLocal(ctx, local); err != nil {
+	if err := checkLocal(ctx, local, true); err != nil {
 		return nil, err
 	}
 	b, err := cfg.prepare(local, true)
 	if err != nil {
 		return nil, err
 	}
-	lc := net.ListenConfig{Control: b.control, KeepAlive: -1, KeepAliveConfig: b.keepAlive}
-	// Keep the listener and outbound sockets on plain TCP. Some Linux
-	// kernels cannot share a port across MPTCP and TCP sockets.
-	lc.SetMultipathTCP(false)
-	ln, err := lc.Listen(ctx, networkFor(local), b.local.String())
+	ln, err := b.listen(ctx)
 	if err != nil {
 		_ = b.release()
 		return nil, err
 	}
-	actual, err := b.check(ctx, ln.Addr())
+	actual, err := checkBound(ctx, b.local, ln.Addr())
 	if err != nil {
 		_ = ln.Close()
 		_ = b.release()
@@ -187,6 +201,14 @@ func (cfg Config) Listen(ctx context.Context, local netip.AddrPort) (*Endpoint, 
 	}
 	b.local = actual
 	return b.endpoint(ln), nil
+}
+
+//holepunch:netimpl
+func (b *binding) listenTCP(ctx context.Context) (net.Listener, error) {
+	lc := net.ListenConfig{Control: b.control, KeepAlive: -1, KeepAliveConfig: b.keepAlive}
+	// Some Linux kernels cannot share a port across MPTCP and TCP sockets.
+	lc.SetMultipathTCP(false)
+	return lc.Listen(ctx, networkFor(b.local), b.local.String())
 }
 
 func (b *binding) endpoint(ln net.Listener) *Endpoint {
@@ -214,7 +236,7 @@ func (e *Endpoint) Accept() (net.Conn, error) {
 	return e.handoff(c, err)
 }
 
-// DialContext connects to remote from the listening address. Concurrent
+// DialContext connects to remote from the listening port. Concurrent
 // connections must have distinct remote addresses. The caller owns the
 // returned connection.
 func (e *Endpoint) DialContext(ctx context.Context, remote netip.AddrPort) (net.Conn, error) {
@@ -277,7 +299,7 @@ func DialContext(ctx context.Context, local, remote netip.AddrPort) (net.Conn, e
 // DialContext makes a single connection under the configured policy.
 func (cfg Config) DialContext(ctx context.Context, local, remote netip.AddrPort) (net.Conn, error) {
 	local = netaddr.Unmap(local)
-	if err := checkLocal(ctx, local); err != nil {
+	if err := checkLocal(ctx, local, false); err != nil {
 		return nil, err
 	}
 	b, err := cfg.prepare(local, false)
@@ -293,25 +315,58 @@ func (b *binding) dial(ctx context.Context, remote netip.AddrPort) (net.Conn, er
 		return nil, err
 	}
 	remote = netaddr.Unmap(remote)
-	if !unicast(remote.Addr()) || !netaddr.TCPDestination(b.local, remote) {
-		return nil, fmt.Errorf("tcpsock: invalid destination %v for %v", remote, b.local)
+	local := b.local
+	if !unicast(remote.Addr()) || remote.Port() == 0 || local.Addr().Is4() && remote.Addr().Is6() {
+		return nil, fmt.Errorf("tcpsock: invalid destination %v for %v", remote, local)
+	}
+	if b.source != nil {
+		ip, err := b.sourceFor(ctx, remote.Addr())
+		if err != nil {
+			return nil, err
+		}
+		local = netip.AddrPortFrom(ip, local.Port())
+	}
+	if !netaddr.TCPDestination(local, remote) {
+		return nil, fmt.Errorf("tcpsock: invalid destination %v for %v", remote, local)
 	}
 	d := net.Dialer{Control: b.control, KeepAlive: -1, KeepAliveConfig: b.keepAlive}
 	d.SetMultipathTCP(false)
-	c, err := d.DialTCP(ctx, networkFor(b.local), b.local, remote)
+	c, err := d.DialTCP(ctx, networkFor(local), local, remote)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := b.check(ctx, c.LocalAddr()); err != nil {
+	if _, err := checkBound(ctx, local, c.LocalAddr()); err != nil {
 		_ = c.Close()
 		return nil, err
 	}
 	return c, nil
 }
 
-func checkLocal(ctx context.Context, local netip.AddrPort) error {
-	if !unicast(local.Addr()) {
-		return fmt.Errorf("tcpsock: need a concrete local IP, got %v", local)
+func (b *binding) sourceFor(ctx context.Context, remote netip.Addr) (netip.Addr, error) {
+	var ip netip.Addr
+	var err error
+	panicErr := life.Safe("tcpsock.Source", func() {
+		ip, err = b.source(ctx, remote)
+	})
+	if panicErr != nil {
+		return netip.Addr{}, panicErr
+	}
+	if err != nil {
+		return netip.Addr{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return netip.Addr{}, err
+	}
+	ip = ip.Unmap()
+	if !unicast(ip) || ip.BitLen() != remote.BitLen() {
+		return netip.Addr{}, fmt.Errorf("tcpsock: invalid source %v for %v: %w", ip, remote, syscall.EADDRNOTAVAIL)
+	}
+	return ip, nil
+}
+
+func checkLocal(ctx context.Context, local netip.AddrPort, listen bool) error {
+	if !unicast(local.Addr()) && (!listen || !local.Addr().IsUnspecified()) {
+		return fmt.Errorf("tcpsock: invalid local IP %v", local)
 	}
 	return ctx.Err()
 }
@@ -324,13 +379,16 @@ func networkFor(local netip.AddrPort) string {
 	if local.Addr().Is4() {
 		return "tcp4"
 	}
+	if local.Addr().IsUnspecified() {
+		return "tcp"
+	}
 	return "tcp6"
 }
 
-func (b *binding) check(ctx context.Context, addr net.Addr) (netip.AddrPort, error) {
+func checkBound(ctx context.Context, local netip.AddrPort, addr net.Addr) (netip.AddrPort, error) {
 	got := netaddr.Unmap(netaddr.AddrPortOf(addr))
-	if got.Addr() != b.local.Addr() || got.Port() == 0 || (b.local.Port() != 0 && got.Port() != b.local.Port()) {
-		return netip.AddrPort{}, fmt.Errorf("tcpsock: requested %v, bound %v", b.local, got)
+	if got.Addr() != local.Addr() || got.Port() == 0 || (local.Port() != 0 && got.Port() != local.Port()) {
+		return netip.AddrPort{}, fmt.Errorf("tcpsock: requested %v, bound %v", local, got)
 	}
 	return got, ctx.Err()
 }
