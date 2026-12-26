@@ -47,6 +47,8 @@ func (b *binding) listenOnly(ctx context.Context, share netmon.Control) (net.Lis
 }
 
 // holdEach briefly binds the port at every local address a wildcard covers.
+//
+//holepunch:netimpl
 func holdEach(at netip.AddrPort) error {
 	addrs, err := net.InterfaceAddrs()
 	if err != nil {
