@@ -14,5 +14,11 @@
 // -probe-alt-ip adds a second public IP for change-IP replies. Without
 // -cert/-key the server makes a self-signed certificate at every start and
 // logs its pin for the clients' -pin; a certificate of your own keeps the pin
-// stable. SIGINT or SIGTERM shuts the server down.
+// stable.
+//
+// The observers listen on -probe-ports UDP ports from -probe-port on, three from
+// 3478 if not set. -stun names a public STUN server that clients with
+// -third-party-stun ask as well. -ipv4-only restricts punching to IPv4.
+//
+// SIGINT or SIGTERM shuts the server down.
 package main

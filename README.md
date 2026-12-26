@@ -85,7 +85,7 @@ holepunch connect -server "$SERVER_IP:4343" -pin "$PIN" -auth-token "$TOKEN" -id
 ```
 
 `holepunch-diag` shows what kind of NAT a machine is behind. More options are
-[below](#standalone-server-and-clients).
+in the [guide to the programs](standalone/README.md).
 
 ## Use the library
 
@@ -143,96 +143,24 @@ peers in one process.
 | A port opened in the router | [`portmapper`](portmapper/README.md) |
 | A port strangers can reach through a NAT | [`portkeep`](portkeep/README.md) |
 | All server settings and failure diagnostics | [`coord`](coord/README.md) |
+| A listener that also dials from its own port | [`tcpsock`](https://pkg.go.dev/github.com/djylb/holepunch/tcpsock) |
+| The public address of a socket, or a small STUN server | [`stun`](https://pkg.go.dev/github.com/djylb/holepunch/stun) |
+| The addresses of this machine: LAN, public or overlay | [`hostaddr`](https://pkg.go.dev/github.com/djylb/holepunch/hostaddr) |
+| UDP sockets that survive ICMP errors on Windows, TTL and hop limit | [`udpsock`](https://pkg.go.dev/github.com/djylb/holepunch/udpsock) |
+| A NAT measured from your own server, without the rest | [`natprobe`](https://pkg.go.dev/github.com/djylb/holepunch/natprobe) |
+| Your own choice of punching method | [`plan`](https://pkg.go.dev/github.com/djylb/holepunch/plan) |
+| Tests across simulated NATs, on a virtual clock | [`nattest`](https://pkg.go.dev/github.com/djylb/holepunch/nattest), [`holepunchtest`](https://pkg.go.dev/github.com/djylb/holepunch/holepunchtest) |
 
-## Packages
+## Good to know
 
-| Package                                     | Contents                                                              |
-|---------------------------------------------|-----------------------------------------------------------------------|
-| `github.com/djylb/holepunch`                | client: `Punch`, `Options`, `Session`, `Result`, `Error`              |
-| `github.com/djylb/holepunch/coord`          | `CoordinateTCP`, `Host.IntroduceTCP`, UDP pairing and observer configuration    |
-| `github.com/djylb/holepunch/natprobe`       | standalone NAT observer, observer groups and address discovery        |
-| `github.com/djylb/holepunch/plan`           | the planner contract: `Planner` and the values it reads and returns   |
-| `github.com/djylb/holepunch/portkeep`       | TCP and UDP ports held open through a NAT, and the reachability check |
-| `github.com/djylb/holepunch/portmapper`     | UPnP IGD, NAT-PMP and PCP port mapping and IPv6 firewall openings     |
-| `github.com/djylb/holepunch/protocol`       | control messages, NAT traits, plans and reasons shared by both sides  |
-| `github.com/djylb/holepunch/stun`           | STUN Binding messages, client queries and minimal servers             |
-| `github.com/djylb/holepunch/tcppath`        | authenticated TCP attempts, round diagnostics and single opens |
-| `github.com/djylb/holepunch/tcpsock`        | same-port TCP listeners and outgoing connections |
-| `github.com/djylb/holepunch/udpsock`        | UDP socket helpers: ICMP error reports, TTL / hop limit, truncation   |
-| `github.com/djylb/holepunch/hostaddr`       | the host's addresses classified as loopback, LAN, public or overlay   |
-| `github.com/djylb/holepunch/nattest`        | in-process NAT and network simulator for tests                        |
-| `github.com/djylb/holepunch/holepunchtest`  | bounded in-memory signaling and an explicit test authorization policy |
-| `github.com/djylb/holepunch/standalone/quicpath`       | part of the standalone module: QUIC over the punched paths, with pinned peers       |
-| `github.com/djylb/holepunch/standalone/...` | separate module: a complete server and clients built on the library   |
+- `Punch` uses the signal up and closes it. Send your own headers before, and give each attempt a fresh stream.
+- The signal must be protected, with TLS for example: whoever can change it decides where the packets go.
+- The confirmed path is a bare UDP path. Encrypt what you send over it, or use QUIC.
+- Keep the path alive. NATs forget quiet mappings; `Result().Keepalive` says how often.
+- Upgrade the root module, `quicpath` and the standalone programs together.
 
-`stun`, `udpsock` and `hostaddr` are useful on their own; `hostaddr` and the
-`portmapper` gateway lookup read the host's interfaces and routes with
-`github.com/djylb/netmon`. The time source is a `timeshim.Clock` from
-`github.com/djylb/timeshim`. A nil clock is the real one.
-
-## Tools
-
-The building blocks are packages of their own:
-
-```go
-// The public address of a UDP socket, from a STUN server.
-mapped, err := stun.Query(ctx, conn, stunServer)
-
-// Windows reports ICMP errors on unconnected UDP sockets; switch them off,
-// and read past them when a socket keeps them on.
-_ = udpsock.DisableICMPReports(conn)
-if udpsock.IsICMPReport(err) { /* an earlier datagram's fate: read on */ }
-
-// The host's addresses, and which ones are on an overlay network.
-addrs, err := hostaddr.List()
-for _, a := range addrs {
-	fmt.Println(a.Addr(), a.Interface, a.Kind) // lan, public, overlay or loopback
-}
-
-// A network change: the usable addresses differ from the last read.
-go hostaddr.Watch(ctx, 0, func(now []hostaddr.Addr) { /* find new paths */ })
-```
-
-## Standalone server and clients
-
-[Try it](#try-it) shows the shortest setup. The module builds three commands:
-
-- `holepunchd`: TLS control server with coordinator and NAT observer;
-- `holepunch`: TCP forwarding over QUIC on the punched path;
-- `holepunch-diag`: connectivity diagnostics, among them `keep` and
-  `checker` to try whether a NAT lets strangers in.
-
-Pass `-ipv4-only` to `holepunchd` to restrict punching to IPv4.
-
-The server needs TCP 4343 and UDP 3478-3480 (`-probe-port`, `-probe-ports`)
-open. For optional third-party measurements set `-stun HOST:PORT` on the server
-and `-third-party-stun` on participating clients. Run
-any command with `-h` for all flags.
-
-Set `-accept-background` on both `holepunch host` and `holepunch connect` to
-accept extended background reconnect attempts. Both default to foreground operation.
-
-Upgrade the root module, QUIC module and standalone programs together. The
-standalone request ID correlates registration, matchmaking and transport
-reports. Each attempt receives its own internal UDP session identifier.
-
-## Testing
-
-`nattest` simulates NATs, routers and links in process: a test runs real
-clients, a coordinator and natprobe across it, and with a `timeshim.Fake`
-(`nattest.WithClock` and the same `Env.Clock` on hosts and endpoints)
-tests can advance protocol time explicitly. QUIC uses its own transport
-clock. `holepunchtest.SignalPair()` provides a bounded, full-duplex message
-channel for one client–host link. Use a separate pair for each side.
-`holepunchtest.AllowAll()` supplies an explicit test host policy.
-
-```bash
-make static                                   # pinned linters, field alignment and 32-bit checks
-make ci                                       # fmt, build, vet, lintcheck, static and race tests
-go test ./e2e/                                # end-to-end matrix on simulated NATs
-HOLEPUNCH_E2E_LEVEL=nightly go test ./e2e/    # full matrix, ablation and fault runs
-```
+See the [API reference](https://pkg.go.dev/github.com/djylb/holepunch) for the rest.
 
 ## License
 
-Apache License 2.0. See [LICENSE](LICENSE).
+[Apache-2.0](LICENSE)
