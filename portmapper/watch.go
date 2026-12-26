@@ -39,21 +39,21 @@ type ear struct {
 }
 
 // watch follows this host's addresses and default routes and listens for the
-// gateways' announcements where there are leases, until ctx ends.
-func (m *Mapper) watch(ctx context.Context) {
+// gateways' announcements where there are leases, until ctx ends. last is the
+// state to compare with first, empty when not known.
+func (m *Mapper) watch(ctx context.Context, last string) {
 	ears := make(map[earKey]ear)
 	defer func() {
 		for _, e := range ears {
 			_ = e.pc.Close()
 		}
 	}()
-	var last string
 	away := false
 	netmon.Watch(ctx, netmon.WatchOptions{Clock: m.clk, Kick: m.rewatch, Subscribe: m.subscribe, Poll: watchPoll}, func(c netmon.Check) time.Time {
 		switch state := m.hostState(); {
 		case state == "":
 			away = true // nobody to ask
-		case c.First:
+		case c.First && last == "":
 			last = state
 		case state != last || away:
 			last, away = state, false

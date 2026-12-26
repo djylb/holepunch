@@ -222,6 +222,18 @@ func (m *Mapper) Open(ctx context.Context, req Request) (*Lease, error) {
 	return m.open(ctx, "portmapper.Open", req.Policy, func() (target, error) { return to, nil })
 }
 
+// stateBefore is the host's state ahead of the opening that starts the watch,
+// which compares with it: a move during the opening counts as one.
+func (m *Mapper) stateBefore() string {
+	m.mu.Lock()
+	watched := !m.cfg.Watch || m.watching
+	m.mu.Unlock()
+	if watched {
+		return ""
+	}
+	return m.hostState()
+}
+
 func (m *Mapper) open(ctx context.Context, where string, policy protocol.PortMappingPolicy, resolve func() (target, error)) (l *Lease, err error) {
 	err = m.call(ctx, where, func(ctx context.Context) error {
 		to, err := resolve()
@@ -234,11 +246,12 @@ func (m *Mapper) open(ctx context.Context, where string, policy protocol.PortMap
 		if to.description == "" {
 			to.description = upnpMappingDescription
 		}
+		before := m.stateBefore()
 		op, err := m.obtain(ctx, policy, to)
 		if err != nil {
 			return err
 		}
-		l, err = m.register(policy, to, op)
+		l, err = m.register(policy, to, op, before)
 		return err
 	})
 	return l, err
@@ -349,7 +362,7 @@ func (m *Mapper) discard(r remover) {
 
 // register hands a created mapping to a new lease, or deletes it when Close
 // has started meanwhile.
-func (m *Mapper) register(policy protocol.PortMappingPolicy, to target, op *opening) (*Lease, error) {
+func (m *Mapper) register(policy protocol.PortMappingPolicy, to target, op *opening, before string) (*Lease, error) {
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
@@ -365,7 +378,7 @@ func (m *Mapper) register(policy protocol.PortMappingPolicy, to target, op *open
 	m.mu.Unlock()
 	l.start()
 	if first {
-		m.g.Go("portmap.watch", m.watch)
+		m.g.Go("portmap.watch", func(ctx context.Context) { m.watch(ctx, before) })
 	}
 	m.leasesChanged()
 	return l, nil

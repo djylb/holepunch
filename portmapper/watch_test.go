@@ -456,10 +456,11 @@ func TestSameGateway(t *testing.T) {
 	}
 }
 
-// TestSameGatewayStays: another address of this host behind the same router
-// is no other network, and Close deletes the opening.
+// TestSameGatewayStays: without a watch, a renewal from another address of
+// this host behind the same router keeps the Lease.
 func TestSameGatewayStays(t *testing.T) {
 	n, m, fc := newLAN(t)
+	m.cfg.Watch = false
 	m.neighbor = func(netip.Addr, netip.Addr) string { return "02:00:5e:00:53:01" }
 	l, err := m.Open(t.Context(), Request{Network: "tcp", Internal: netip.AddrPortFrom(netip.IPv4Unspecified(), 80), SameGateway: true, Policy: policy(0, protocol.PortMapPCP)})
 	if err != nil {
@@ -469,5 +470,30 @@ func TestSameGatewayStays(t *testing.T) {
 	passes(t, fc, 40*time.Minute, "the new address", func() bool { info, _ := l.Info(); return info.Internal.Addr() == hostB })
 	if err = l.Close(); err != nil || n.gateways[gwA].active() != 0 {
 		t.Errorf("Close() = %v, %d left", err, n.gateways[gwA].active())
+	}
+}
+
+// TestMoveDuringOpen: the watch that starts with the first Lease notices what
+// changed while that one was being opened.
+func TestMoveDuringOpen(t *testing.T) {
+	n, m, _ := newLAN(t)
+	m.neighbor = func(netip.Addr, netip.Addr) string {
+		n.set(func(n *lan) { n.host = hostB })
+		return ""
+	}
+	l, err := m.Open(t.Context(), Request{Network: "tcp", Internal: netip.AddrPortFrom(netip.IPv4Unspecified(), 80), SameGateway: true, Policy: policy(0, protocol.PortMapPCP)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	testkit.WaitFor(t, "the end of the lease", func() bool {
+		select {
+		case <-l.Done():
+			return true
+		default:
+			return false
+		}
+	})
+	if _, err := l.Leave(); err != nil {
+		t.Error(err)
 	}
 }
