@@ -58,6 +58,8 @@
 // or default gateway. Anybody on the network can send an announcement, so it
 // only causes a check, the first at once and further ones at growing intervals,
 // from a minute up to an hour. Several openings are checked up to 5 s apart.
+// A Lease follows this host to another network, unless Request.SameGateway ends
+// it there.
 // Without any of these signs, as with a UPnP gateway that neither says goodbye
 // nor tells that it started anew, the next renewal finds out, at half the lease
 // at the latest: a shorter lease then is the remedy.

@@ -233,6 +233,9 @@ for {
 - `Lease.Leave` ends a lease before a planned restart: the opening stays in
   the router for the rest of its lifetime, and the call returns the `Claim`
   to store for the next run.
+- `Request.SameGateway` ends the lease when the host is in another network,
+  for programs that ask their user before they open a port there. By default
+  a lease follows the host.
 - `Mapper.Probe` opens nothing and tells which methods the router answers,
   its external address and why a method does not work. `GatewayID` tells one
   router from another at the same address.

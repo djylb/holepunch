@@ -378,3 +378,96 @@ func TestSystemHostState(t *testing.T) {
 		t.Errorf("interfaceOf(foreign address) = %v", err)
 	}
 }
+
+// TestSameGateway: a Lease that stays ends in another network, asks nobody
+// there, and its opening can be taken over back home.
+func TestSameGateway(t *testing.T) {
+	const macA, macB = "02:00:5e:00:53:01", "02:00:5e:00:53:02"
+	for _, method := range preference[:2] {
+		for _, tc := range []struct {
+			name string
+			// told: the change of the host is seen, not only a renewal due.
+			told bool
+			host netip.Addr
+			gw   netip.Addr
+			mac  string
+		}{
+			{"another gateway", true, hostB, gwB, macB},
+			{"the same addresses", false, hostA, gwA, macB},
+			{"another gateway at a renewal", false, hostA, gwB, ""},
+		} {
+			t.Run(string(method)+"/"+tc.name, func(t *testing.T) {
+				n, m, fc := newLAN(t)
+				mac := macA
+				m.neighbor = func(netip.Addr, netip.Addr) string {
+					n.mu.Lock()
+					defer n.mu.Unlock()
+					return mac
+				}
+				req := Request{Network: "tcp", Internal: netip.AddrPortFrom(netip.IPv4Unspecified(), 80), ExternalPort: 8080, SameGateway: true, Policy: policy(0, method)}
+				l, err := m.Open(t.Context(), req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				testkit.WaitFor(t, "the subscription", func() bool { return n.ear(announcePort) != nil })
+				home, abroad := n.gateways[gwA], newFakeGW(t)
+				abroad.use(fc)
+				n.set(func(n *lan) { n.gateways, mac = map[netip.Addr]*fakeGW{tc.gw: abroad}, tc.mac })
+				if tc.told {
+					n.move(tc.host, tc.gw)
+				} else {
+					n.set(func(n *lan) { n.host, n.gateway = tc.host, tc.gw })
+				}
+				passes(t, fc, 40*time.Minute, "the end", func() bool {
+					select {
+					case <-l.Done():
+						return true
+					default:
+						return false
+					}
+				})
+				if info, _ := l.Info(); info.External.IsValid() {
+					t.Errorf("Info() = %+v", info)
+				}
+				claim, err := l.Leave()
+				if err != nil || claim.Gateway != gwA || claim.External.Port() != 8080 {
+					t.Fatalf("Leave() = %+v, %v", claim, err)
+				}
+				if err = l.Close(); err != nil || home.active() != 1 {
+					t.Fatalf("Close() = %v, %d openings at home", err, home.active())
+				}
+				abroad.set(func(f *fakeGW) {
+					if f.received != 0 {
+						t.Errorf("%d requests in another network", f.received)
+					}
+				})
+
+				n.set(func(n *lan) { n.gateways, mac = map[netip.Addr]*fakeGW{gwA: home}, macA })
+				n.move(hostA, gwA)
+				req.Claim = claim
+				if l, err = m.Open(t.Context(), req); err != nil {
+					t.Fatal(err)
+				}
+				if info, _ := l.Info(); info.External.Port() != 8080 || home.active() != 1 {
+					t.Errorf("Info() = %+v, %d openings", info, home.active())
+				}
+			})
+		}
+	}
+}
+
+// TestSameGatewayStays: another address of this host behind the same router
+// is no other network, and Close deletes the opening.
+func TestSameGatewayStays(t *testing.T) {
+	n, m, fc := newLAN(t)
+	m.neighbor = func(netip.Addr, netip.Addr) string { return "02:00:5e:00:53:01" }
+	l, err := m.Open(t.Context(), Request{Network: "tcp", Internal: netip.AddrPortFrom(netip.IPv4Unspecified(), 80), SameGateway: true, Policy: policy(0, protocol.PortMapPCP)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.set(func(n *lan) { n.host = hostB })
+	passes(t, fc, 40*time.Minute, "the new address", func() bool { info, _ := l.Info(); return info.Internal.Addr() == hostB })
+	if err = l.Close(); err != nil || n.gateways[gwA].active() != 0 {
+		t.Errorf("Close() = %v, %d left", err, n.gateways[gwA].active())
+	}
+}

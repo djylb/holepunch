@@ -191,6 +191,10 @@ func (m *Mapper) notice(gateway netip.Addr) {
 	at := d.next(now, gap)
 	n.mu.Unlock()
 	for _, l := range leases {
+		if l.to.stay && !gateway.IsValid() {
+			l.depart()
+			continue
+		}
 		l.checkBy(at.Add(spread(len(leases))))
 	}
 }

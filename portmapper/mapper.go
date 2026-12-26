@@ -170,6 +170,14 @@ type Request struct {
 	// device's behalf. PCP does so with its THIRD_PARTY option and UPnP by
 	// naming the device. Many gateways refuse either.
 	OtherDevice bool
+	// SameGateway holds the Lease to the gateway that has the opening, for a
+	// program that has to decide anew whether to ask in another network. When
+	// this host changed its network, or the gateway turns out to be another
+	// one, the Lease ends as by [Lease.Leave], without a request, and closes
+	// [Lease.Done]. Only Config.Watch tells of a change at once; otherwise it
+	// shows when the next renewal is due. It may have been the same network
+	// after all: Open with the Claim takes the opening over then.
+	SameGateway bool
 	// Description is what a UPnP gateway shows as the name of the opening.
 	// It also tells the opening from what others made for the same port, so
 	// keep it the same from one run to the next. Empty means "holepunch".
@@ -193,7 +201,7 @@ type Request struct {
 // behind req.Internal and should close the Lease before it. TCP and UDP may
 // share a port number. Open each transport only once per internal endpoint.
 func (m *Mapper) Open(ctx context.Context, req Request) (*Lease, error) {
-	to := target{addr: req.Internal.Addr(), port: mappedPort{number: req.Internal.Port()}, external: req.ExternalPort, exact: req.Exact, device: req.OtherDevice, description: req.Description, claim: req.Claim}
+	to := target{addr: req.Internal.Addr(), port: mappedPort{number: req.Internal.Port()}, external: req.ExternalPort, exact: req.Exact, device: req.OtherDevice, stay: req.SameGateway, description: req.Description, claim: req.Claim}
 	switch req.Network {
 	case "tcp":
 		to.port.proto = tcp

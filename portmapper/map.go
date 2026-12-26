@@ -29,6 +29,7 @@ type target struct {
 	external uint16 // suggested external port
 	exact    bool   // no other external port will do
 	device   bool   // addr belongs to another device
+	stay     bool   // at one gateway, see Request.SameGateway
 
 	description string // for UPnP
 	claim       Claim  // an opening to take over, zero when there is none

@@ -38,7 +38,7 @@ type Lease struct {
 	to      target                   // as asked for, without a Claim
 	op      *opening                 // the renewal goroutine's, and after it Leave's under end or Close's
 	expires time.Time                // as op; when the opening ends without a renewal
-	kick    chan struct{}            // holds a token when checkAt was set
+	kick    chan struct{}            // holds a token when checkAt or away was set
 	leaving chan struct{}            // closed when no further renewal is to start
 
 	mu      sync.Mutex
@@ -47,6 +47,7 @@ type Lease struct {
 	hosts   [2]netip.Addr            // guarded by mu; whose word on a restart counts
 	changed chan struct{}            // guarded by mu; closed when info or claim changes
 	checkAt time.Time                // guarded by mu; when to confirm the opening, zero if not asked to
+	away    bool                     // guarded by mu; this host may be in another network, which ends the Lease
 
 	ctx    context.Context // child of the group's context; cancelled when release starts
 	cancel context.CancelFunc
@@ -57,6 +58,7 @@ type Lease struct {
 	closed   bool       // guarded by end
 	left     bool       // guarded by end
 	settled  bool       // as op; false while claim may not name what the gateway has
+	departed bool       // as op; the renewals ended because of Request.SameGateway
 	leaveErr error      // guarded by end; why Leave failed
 	err      error      // the result of the deletion
 }
@@ -111,6 +113,10 @@ func (l *Lease) renewLoop() {
 		case <-l.leaving:
 			return
 		case <-l.kick:
+			if l.isAway() {
+				l.endAway()
+				return
+			}
 			if at := l.check(false); !at.IsZero() && at.Before(next) {
 				next = at
 				t.ResetAt(next)
@@ -122,6 +128,10 @@ func (l *Lease) renewLoop() {
 		case <-l.leaving: // at the same time as the timer
 			return
 		default:
+		}
+		if l.isAway() {
+			l.endAway()
+			return
 		}
 		now := l.m.clk.Now()
 		if now.Sub(next) > maxSpread { // the machine slept, and other leases are as late
@@ -140,6 +150,10 @@ func (l *Lease) renewLoop() {
 		})
 		if perr != nil {
 			l.lose()
+			return
+		}
+		if l.to.stay && errors.Is(err, errOtherGateway) {
+			l.endAway()
 			return
 		}
 		now = l.m.clk.Now()
@@ -175,6 +189,11 @@ func (l *Lease) refresh(lost bool) error {
 	way, gwErr, err := l.m.locate(l.ctx, &to)
 	if l.ctx.Err() != nil {
 		return l.ctx.Err()
+	}
+	if l.to.stay {
+		if other := l.checkGateway(way, to, gwErr, err); other != nil {
+			return other
+		}
 	}
 	moved := err == nil && gwErr == nil && (way != l.op.way || to.addr != l.op.to.addr)
 	if !moved && !lost {
@@ -213,6 +232,26 @@ func (l *Lease) refresh(lost bool) error {
 	if !left && old.live != nil && old.info.Method == protocol.PortMapUPnP &&
 		(op.info.Method != old.info.Method || op.info.External.Port() != old.info.External.Port()) {
 		l.m.discard(old.live) // it may be permanent
+	}
+	return nil
+}
+
+// checkGateway reports why a Lease with SameGateway must not ask the gateway
+// of now. An address of this host that is new says another network, unless the
+// gateway is known to be the same.
+func (l *Lease) checkGateway(way route, to target, gwErr, err error) error {
+	claim := l.Claim()
+	switch {
+	case err != nil:
+		return err
+	case gwErr != nil && claim.Gateway.IsValid():
+		return gwErr
+	case way.gw != claim.Gateway:
+		return errOtherGateway
+	}
+	same := GatewayID{MAC: claim.GatewayID.MAC}.Same(GatewayID{MAC: l.m.neighbor(way.local, way.gw)})
+	if same == protocol.TriFalse || same == protocol.TriUnknown && (way.local != claim.Local || to.addr != claim.Internal.Addr()) {
+		return errOtherGateway
 	}
 	return nil
 }
@@ -257,7 +296,13 @@ func (l *Lease) renew() error {
 	if granted > 0 {
 		l.op.info.Lease = granted
 	}
+	known := l.op.id.MAC
 	l.m.identify(l.op)
+	if l.to.stay && known != "" && known != l.op.id.MAC { // the request made it known
+		l.op.id.MAC = known
+		removeWithin(l.ctx, l.op.live, compensateTimeout)
+		return errOtherGateway
+	}
 	l.adopt(l.op)
 	return nil
 }
@@ -294,6 +339,34 @@ func (l *Lease) checkBy(at time.Time) {
 	default:
 	}
 }
+
+// depart ends the renewals of a Lease with SameGateway.
+func (l *Lease) depart() {
+	l.mu.Lock()
+	l.away = true
+	l.mu.Unlock()
+	select {
+	case l.kick <- struct{}{}:
+	default:
+	}
+}
+
+func (l *Lease) isAway() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.away
+}
+
+// endAway notes why the renewal goroutine ends.
+func (l *Lease) endAway() {
+	l.departed = true
+	l.lose()
+}
+
+// Done is closed when nobody renews the opening any more: after Close, Leave
+// or the end that Request.SameGateway brings. The Lease still has to be closed
+// or left then.
+func (l *Lease) Done() <-chan struct{} { return l.done }
 
 // check returns when the opening is to be confirmed, zero for no such wish.
 // With take the refresh that follows grants the wish.
@@ -370,7 +443,8 @@ func renewAfter(lifetime time.Duration, ok bool) time.Duration {
 
 // Close stops the renewals and then deletes the opening at the gateway. It
 // is idempotent, returns within 2 s, and every call returns the result of
-// the first. After a successful [Lease.Leave] it does nothing and returns nil.
+// the first. After a successful [Lease.Leave], or the end that
+// Request.SameGateway brings, it asks nothing and returns nil.
 func (l *Lease) Close() error { return l.releaseBy(time.Now().Add(releaseTimeout)) }
 
 // releaseBy is Close with an explicit deadline. It is idempotent and safe
@@ -456,7 +530,7 @@ func (l *Lease) stopAndKeep(answer, stop time.Duration) error {
 	case <-t.C:
 		return errRenewStuck
 	}
-	if info, _ := l.Info(); !l.settled || !info.External.IsValid() || !l.m.clk.Now().Before(l.expires) {
+	if info, _ := l.Info(); !l.settled || !info.External.IsValid() && !l.departed || !l.m.clk.Now().Before(l.expires) {
 		return errNoOpening
 	}
 	return nil
@@ -474,8 +548,8 @@ func (l *Lease) stopAndDelete(deadline time.Time) error {
 	case <-ctx.Done():
 		return errRenewStuck
 	}
-	if l.op.live == nil {
-		return nil
+	if l.op.live == nil || l.departed || l.isAway() {
+		return nil // or it would ask in another network
 	}
 	return l.op.live.remove(ctx)
 }
