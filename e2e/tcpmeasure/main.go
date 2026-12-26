@@ -303,17 +303,21 @@ func (c *config) secure(ctx context.Context, raw net.Conn, server bool, peer str
 	return conn, id, nil
 }
 
-func (c *config) dial(ctx context.Context) (net.Conn, error) {
+func (c *config) dial(ctx context.Context) (conn net.Conn, err error) {
 	raw, err := tcpsock.DialContext(ctx, netip.AddrPortFrom(c.local, 0), c.server)
 	if err != nil {
 		return nil, err
 	}
-	conn, _, err := c.secure(ctx, raw, false, "coord")
+	defer func() {
+		if err != nil {
+			_ = raw.Close()
+		}
+	}()
+	secured, _, err := c.secure(ctx, raw, false, "coord")
 	if err != nil {
-		_ = raw.Close()
 		return nil, err
 	}
-	return conn, nil
+	return secured, nil
 }
 func (c *config) accept(ctx context.Context, ln *net.TCPListener) (net.Conn, string, error) {
 	end, _ := ctx.Deadline()

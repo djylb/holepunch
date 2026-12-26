@@ -195,7 +195,9 @@ func serveStream(ctx context.Context, g *life.Group, d *quicpath.Direct, ch *cli
 	if d.Confirm() {
 		reportTransport(cfg.Endpoint.Env.Logger, ch, proto.TransportConfirmed, "quic")
 	}
-	relay(g, local, newStreamConn(st, d.QUIC()))
+	stream := newStreamConn(st, d.QUIC())
+	defer func() { _ = stream.Close() }()
+	relay(g, local, stream)
 }
 
 // answer completes stream setup. The first exchanges include a fresh
