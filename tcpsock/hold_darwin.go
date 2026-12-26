@@ -85,4 +85,4 @@ func readdress(_, _ string, c syscall.RawConn) error {
 	return setOptions(c, 1, syscall.SO_REUSEADDR)
 }
 
-func limitSharing(int) error { return nil }
+func limitSharing(_ int) error { return nil }

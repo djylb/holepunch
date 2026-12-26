@@ -21,20 +21,20 @@ var (
 // Why a method does not work. The errors of Open, Map and List and the ones
 // in MethodStatus match them where the gateway's behavior is that clear.
 var (
-	// ErrNoAnswer: nothing answered the method's requests.
+	// ErrNoAnswer means that nothing answered the method's requests.
 	ErrNoAnswer = errors.New("portmapper: no answer")
-	// ErrRefused: the gateway answered and declined.
+	// ErrRefused means that the gateway answered and declined.
 	ErrRefused = errors.New("portmapper: refused by the gateway")
-	// ErrDisabled: the gateway has the method, but it is switched off there.
+	// ErrDisabled means that the gateway has the method, but it is switched off there.
 	ErrDisabled = errors.New("portmapper: disabled on the gateway")
-	// ErrNoService: the gateway answered but does not have the method.
+	// ErrNoService means that the gateway answered but does not have the method.
 	ErrNoService = errors.New("portmapper: no such service on the gateway")
-	// ErrAddressFamily: the method does not exist for the address's family.
+	// ErrAddressFamily means that the method does not exist for the address's family.
 	ErrAddressFamily = errors.New("portmapper: not for this address family")
-	// ErrNoAddress: the method works, but the gateway has no usable external
+	// ErrNoAddress means that the method works, but the gateway has no usable external
 	// address, as when its own uplink is down.
 	ErrNoAddress = errors.New("portmapper: gateway has no external address")
-	// ErrNoList: the gateway's methods cannot list what is open.
+	// ErrNoList means that the gateway's methods cannot list what is open.
 	ErrNoList = errors.New("portmapper: the gateway cannot list its mappings")
 )
 

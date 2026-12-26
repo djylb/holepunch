@@ -317,7 +317,7 @@ func (m *Mapper) runAttempt(ctx context.Context, a *phase, way route, to target,
 			}
 		case protocol.PortMapUPnP:
 			var p upnpProbe
-			if p, r.err = m.upnpProbe(actx, way, to); r.err == nil {
+			if p, _, r.err = m.upnpProbe(actx, way, to); r.err == nil {
 				r.create = p.create
 			}
 		}

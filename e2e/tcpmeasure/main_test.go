@@ -55,7 +55,7 @@ func TestRolePins(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		a, b := network.Pipe(nattest.PipeConfig{})
 		client := config{role: "a"}
-		rand.Read(client.key[:])
+		_, _ = rand.Read(client.key[:])
 		server := config{role: tc.server, key: client.key}
 		if tc.otherRun {
 			server.key[0] ^= 1

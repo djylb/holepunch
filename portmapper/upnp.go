@@ -29,36 +29,35 @@ const (
 )
 
 // upnpProbe is a discovered IGD with at least one service that can open the
-// target. Probing has no effect on the gateway. One that comes with an error
-// has at most the name of the device.
+// target. Probing has no effect on the gateway.
 type upnpProbe struct {
-	udn      string
 	services []*soapService // preference order, starting with the probed one
 	external netip.Addr     // external address reported by services[0]; IPv4 only
 }
 
 // upnpProbe discovers the gateway's IGD for to. An IPv6 opening is asked for
 // over IPv6 first, because gateways compare the client's address with the
-// one to open, and over IPv4 when no IGD answers there.
-func (m *Mapper) upnpProbe(ctx context.Context, way route, to target) (upnpProbe, error) {
+// one to open, and over IPv4 when no IGD answers there. The device's name
+// comes with an error too, if known.
+func (m *Mapper) upnpProbe(ctx context.Context, way route, to target) (p upnpProbe, udn string, err error) {
 	if !to.ipv6() {
 		return m.upnpDiscover(ctx, way, false)
 	}
 	half, cancel := context.WithTimeout(ctx, m.cfg.AttemptTimeout/2)
-	p, err := m.upnpDiscover(half, way, true)
+	p, udn, err = m.upnpDiscover(half, way, true)
 	cancel()
 	if err == nil {
-		return p, nil
+		return p, udn, nil
 	}
 	errs := append(make(multiError, 0, 2), err)
 	var way4 route
 	if way4.local, err = m.outbound(ctx, false); err == nil {
 		way4.gw, _ = m.lookupGateway(ctx, way4.local) // multicast may still find it
-		if p, err = m.upnpDiscover(ctx, way4, true); err == nil {
-			return p, nil
+		if p, udn, err = m.upnpDiscover(ctx, way4, true); err == nil {
+			return p, udn, nil
 		}
 	}
-	return p, append(errs, err)
+	return upnpProbe{}, udn, append(errs, err)
 }
 
 // upnpServices finds the IGD's services that open IPv4 ports, or those for an
@@ -91,16 +90,16 @@ func (m *Mapper) upnpServices(ctx context.Context, way route, ipv6 bool) (servic
 	return services, udn, nil
 }
 
-func (m *Mapper) upnpDiscover(ctx context.Context, way route, ipv6 bool) (upnpProbe, error) {
+func (m *Mapper) upnpDiscover(ctx context.Context, way route, ipv6 bool) (upnpProbe, string, error) {
 	services, udn, err := m.upnpServices(ctx, way, ipv6)
 	if err != nil {
-		return upnpProbe{udn: udn}, err
+		return upnpProbe{}, udn, err
 	}
 	if ipv6 {
 		if err := services[0].pinholesAllowed(ctx); err != nil {
-			return upnpProbe{udn: udn}, err
+			return upnpProbe{}, udn, err
 		}
-		return upnpProbe{udn: udn, services: services[:1]}, nil
+		return upnpProbe{services: services[:1]}, udn, nil
 	}
 	var errs multiError
 	for i, svc := range services {
@@ -112,9 +111,9 @@ func (m *Mapper) upnpDiscover(ctx context.Context, way route, ipv6 bool) (upnpPr
 			}
 			continue
 		}
-		return upnpProbe{udn: udn, services: services[i:], external: ext}, nil
+		return upnpProbe{services: services[i:], external: ext}, udn, nil
 	}
-	return upnpProbe{udn: udn}, fmt.Errorf("upnp: no service reports an external address: %w", errs)
+	return upnpProbe{}, udn, fmt.Errorf("upnp: no service reports an external address: %w", errs)
 }
 
 func upnpExternal(ctx context.Context, svc *soapService) (netip.Addr, error) {
@@ -275,7 +274,7 @@ func (um *upnpMapping) add(ctx context.Context, ext uint16, pick bool) error {
 
 func (um *upnpMapping) renew(ctx context.Context) (netip.AddrPort, time.Duration, error) {
 	held, other, err := um.holder(ctx, um.external)
-	if other {
+	if err == nil && other {
 		err = &PortTakenError{Port: um.external, Holder: held}
 	}
 	if err == nil {
@@ -301,7 +300,7 @@ func (um *upnpMapping) sign(c *Claim) {
 // place.
 func (um *upnpMapping) remove(ctx context.Context) error {
 	held, other, err := um.holder(ctx, um.external)
-	if other {
+	if err == nil && other {
 		err = fmt.Errorf("external port %d is now that of %s %q", um.external, held.Internal, held.Description)
 	}
 	if err == nil {

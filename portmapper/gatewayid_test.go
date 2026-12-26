@@ -73,8 +73,10 @@ func TestProbeID(t *testing.T) {
 	}
 	want := GatewayID{UDN: "uuid:fake", MAC: macA}
 	igd.set(func(f *fakeIGD) { f.external = "0.0.0.0" })
-	if g, err := m.Probe(t.Context(), loopback); err != nil || g.ID != want {
-		t.Errorf("without an uplink: %+v, %v", g.ID, err)
+	if g, err := m.Probe(t.Context(), loopback); err != nil {
+		t.Errorf("without an uplink: %v", err)
+	} else if g.ID != want {
+		t.Errorf("without an uplink: %+v", g.ID)
 	}
 	igd.set(func(f *fakeIGD) { f.external = "198.51.100.9" })
 	if c := crash(t, m, web(false, protocol.PortMapUPnP)); c.GatewayID != want {
@@ -82,8 +84,10 @@ func TestProbeID(t *testing.T) {
 	}
 	igd.set(func(f *fakeIGD) { f.ssdpSilent = true })
 	m.cfg.AttemptTimeout /= 20
-	if g, err := m.Probe(t.Context(), loopback); err != nil || g.ID != (GatewayID{MAC: macA}) {
-		t.Errorf("without UPnP: %+v, %v", g.ID, err)
+	if g, err := m.Probe(t.Context(), loopback); err != nil {
+		t.Errorf("without UPnP: %v", err)
+	} else if g.ID != (GatewayID{MAC: macA}) {
+		t.Errorf("without UPnP: %+v", g.ID)
 	}
 }
 

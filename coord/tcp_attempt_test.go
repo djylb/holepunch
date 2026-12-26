@@ -49,6 +49,8 @@ func TestTCPDecision(t *testing.T) {
 			opt.Signals[i] = tcppath.Signal{
 				Send: func(ctx context.Context, m tcppath.Message) error {
 					switch m.Kind {
+					case tcppath.KindProposal, tcppath.KindReady, tcppath.KindResult:
+						t.Errorf("the coordinator sent %+v", m)
 					case tcppath.KindStart:
 						if m.Round == 1 {
 							want := [2]tcppath.Mode{tcppath.Passive, tcppath.Active}
@@ -136,6 +138,8 @@ func TestTCPUnsupportedStopsRounds(t *testing.T) {
 						t.Error("unexpected deadline")
 					}
 					switch m.Kind {
+					case tcppath.KindProposal, tcppath.KindReady, tcppath.KindResult:
+						t.Errorf("the coordinator sent %+v", m)
 					case tcppath.KindStart:
 						starts[i]++
 						if m.Limits.Budget != -1 || m.Limits.Rounds != 3 || m.Limits.Samples != -1 {
@@ -151,6 +155,7 @@ func TestTCPUnsupportedStopsRounds(t *testing.T) {
 						if m.Retry || m.Commit || m.PeerFailure != failures[1-i] {
 							t.Error(m)
 						}
+					case tcppath.KindEcho, tcppath.KindActiveResult:
 					}
 					return nil
 				},

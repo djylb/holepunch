@@ -12,8 +12,6 @@ import (
 
 // Hot is a hot path guarded by an injection point.
 // TestPointCompilesAway inspects its compiled instructions without calling it.
-//
-//goland:noinspection GoUnusedExportedFunction
 func Hot(c io.Closer) error {
 	if err := faultinject.Point("readloop.packet"); err != nil {
 		if errors.Is(err, faultinject.ErrCloseConn) {
@@ -26,3 +24,5 @@ func Hot(c io.Closer) error {
 
 // Baseline is the same hot path with no injection point.
 func Baseline(_ io.Closer) error { return nil }
+
+var _ = [...]func(io.Closer) error{Hot, Baseline}

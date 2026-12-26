@@ -34,7 +34,7 @@ func (n *lan) set(fn func(*lan)) {
 	fn(n)
 }
 
-func (n *lan) OutboundAddr(context.Context, string) (netip.Addr, error) {
+func (n *lan) OutboundAddr(_ context.Context, _ string) (netip.Addr, error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	return n.host, nil

@@ -568,7 +568,7 @@ func TestSharedWriteDeadlineChanges(t *testing.T) {
 		defer func() { _ = raw.Close() }()
 		defer func() { _ = remote.Close() }()
 		sh := &portShare{conn: pipeWriter{pipe: raw}, turn: make(chan struct{}, 1)}
-		active, queued := sh.add(nil, false), sh.add(nil, false)
+		active, queued := addT(t, sh), addT(t, sh)
 		dest := netip.AddrPortFrom(netip.IPv4Unspecified(), 1)
 		write := func(c *sharedConn) <-chan error {
 			done := make(chan error, 1)
@@ -640,7 +640,7 @@ func TestSharedClassificationFairness(t *testing.T) {
 // Two peers behind the same address retain separate ownership by port.
 func TestSharedSameIPDistinctPorts(t *testing.T) {
 	sh := &portShare{sp: new(SharedPorts), owners: make(map[netip.AddrPort]*sharedConn)}
-	a, b := sh.add(nil, false), sh.add(nil, false)
+	a, b := addT(t, sh), addT(t, sh)
 	ip := netip.IPv6Loopback()
 	p, q := netip.AddrPortFrom(ip, 1), netip.AddrPortFrom(ip, 2)
 	if !a.claim([]netip.AddrPort{p}) || !b.claim([]netip.AddrPort{q}) || b.claim([]netip.AddrPort{q, p}) {
@@ -789,7 +789,7 @@ func TestSharedCloseDeadlinePanic(t *testing.T) {
 		}
 		return nil
 	}}}
-	c, other := sh.add(nil, false), sh.add(nil, false)
+	c, other := addT(t, sh), addT(t, sh)
 	if err := c.beginWrite(); err != nil {
 		t.Fatal(err)
 	}
@@ -878,10 +878,19 @@ func (c *immediateReplyConn) WriteToUDPAddrPort(p []byte, dst netip.AddrPort) (i
 	return len(p), nil
 }
 
+func addT(t testing.TB, sh *portShare) *sharedConn {
+	t.Helper()
+	c := sh.add(nil, false)
+	if c == nil {
+		t.Fatal("the shared port is closing")
+	}
+	return c
+}
+
 func TestSharedReplyDuringWrite(t *testing.T) {
 	pc := new(immediateReplyConn)
 	sh := &portShare{sp: new(SharedPorts), conn: pc, turn: make(chan struct{}, 1)}
-	a, b := sh.add(nil, false), sh.add(nil, false)
+	a, b := addT(t, sh), addT(t, sh)
 	from := netip.AddrPortFrom(netip.IPv6Loopback(), 1)
 	id := stun.NewTransactionID()
 	req := stun.AppendBindingRequest(nil, id)
@@ -901,7 +910,7 @@ func TestSharedReplyDuringWrite(t *testing.T) {
 
 func BenchmarkSharedClaimedWrite(b *testing.B) {
 	sh := &portShare{sp: new(SharedPorts), conn: new(immediateReplyConn), turn: make(chan struct{}, 1), owners: make(map[netip.AddrPort]*sharedConn)}
-	c := sh.add(nil, false)
+	c := addT(b, sh)
 	to := netip.AddrPortFrom(netip.IPv6Loopback(), 1)
 	if !c.claim([]netip.AddrPort{to}) {
 		b.Fatal("claim")
@@ -920,7 +929,7 @@ func TestSharedFailedWriteRouting(t *testing.T) {
 		for _, existing := range []bool{false, true} {
 			pc := new(immediateReplyConn)
 			sh := &portShare{sp: new(SharedPorts), conn: pc, turn: make(chan struct{}, 1)}
-			writer, other := sh.add(nil, false), sh.add(nil, false)
+			writer, other := addT(t, sh), addT(t, sh)
 			remote := netip.AddrPortFrom(netip.IPv6Loopback(), 1)
 			other.noteWrote(remote)
 			if existing {
@@ -962,7 +971,7 @@ func (fallbackWriter) WriteTo(p []byte, _ net.Addr) (int, error) { return len(p)
 
 func BenchmarkSharedWriteRouting(b *testing.B) {
 	sh := &portShare{sp: new(SharedPorts), conn: fallbackWriter{}, turn: make(chan struct{}, 1)}
-	c := sh.add(nil, false)
+	c := addT(b, sh)
 	to := netip.AddrPortFrom(netip.IPv6Loopback(), 1)
 	payload := []byte("request")
 	c.noteWrote(to)

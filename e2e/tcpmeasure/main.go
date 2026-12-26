@@ -112,7 +112,7 @@ func run() int {
 	limit := flag.Duration("limit", time.Hour, "hard process lifetime")
 	flag.Parse()
 	if *limit <= 0 || *count < 1 || *count > 30 || lowerPriority() != nil {
-		fmt.Fprintln(os.Stderr, "invalid limits or unable to lower priority")
+		_, _ = fmt.Fprintln(os.Stderr, "invalid limits or unable to lower priority")
 		return 2
 	}
 	timer := time.AfterFunc(*limit, func() { os.Exit(124) })
@@ -120,7 +120,7 @@ func run() int {
 	ctx, cancel := context.WithTimeout(context.Background(), *limit)
 	defer cancel()
 	if err := c.run(ctx, *file, *addr, *local, *suite, *count); err != nil {
-		fmt.Fprintln(os.Stderr, "measurement stopped:", category(err))
+		_, _ = fmt.Fprintln(os.Stderr, "measurement stopped:", category(err))
 		return 1
 	}
 	return 0
@@ -214,7 +214,7 @@ func schedule(suite string, count int) ([]trial, error) {
 			block[i], block[j] = block[j], block[i]
 		}
 		for _, v := range block {
-			rand.Read(v.ID[:])
+			_, _ = rand.Read(v.ID[:])
 			list = append(list, v)
 		}
 	}
@@ -292,12 +292,12 @@ func (c *config) secure(ctx context.Context, raw net.Conn, server bool, peer str
 	handshake, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 	if err = conn.HandshakeContext(handshake); err != nil {
-		_ = raw.Close()
+		_ = conn.Close()
 		return nil, "", err
 	}
 	end, _ := ctx.Deadline()
 	if err = conn.SetDeadline(end); err != nil {
-		_ = raw.Close()
+		_ = conn.Close()
 		return nil, "", err
 	}
 	return conn, id, nil
@@ -309,7 +309,11 @@ func (c *config) dial(ctx context.Context) (net.Conn, error) {
 		return nil, err
 	}
 	conn, _, err := c.secure(ctx, raw, false, "coord")
-	return conn, err
+	if err != nil {
+		_ = raw.Close()
+		return nil, err
+	}
+	return conn, nil
 }
 func (c *config) accept(ctx context.Context, ln *net.TCPListener) (net.Conn, string, error) {
 	end, _ := ctx.Deadline()
@@ -395,7 +399,7 @@ func (c *config) serve(ctx context.Context, list []trial) error {
 		}
 	}
 	var code [8]byte
-	rand.Read(code[:])
+	_, _ = rand.Read(code[:])
 	gap := 10 * time.Second
 	for i, v := range list {
 		if i != 0 {

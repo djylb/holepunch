@@ -112,8 +112,11 @@ func (m *Mapper) probeMethod(ctx context.Context, method protocol.PortMapMethod,
 	ctx, cancel := context.WithTimeout(ctx, m.cfg.AttemptTimeout)
 	defer cancel()
 	if method == protocol.PortMapUPnP {
-		p, err := m.upnpProbe(ctx, way, to)
-		return p.external, p.udn, err
+		p, udn, err := m.upnpProbe(ctx, way, to)
+		if err != nil {
+			return netip.Addr{}, udn, err
+		}
+		return p.external, udn, nil
 	}
 	if method == protocol.PortMapNATPMP && to.ipv6() {
 		return netip.Addr{}, "", because(ErrAddressFamily, errors.New("nat-pmp: IPv4 only"))

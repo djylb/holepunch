@@ -166,11 +166,11 @@ func (m *Mapper) removeUPnP(ctx context.Context, way route, to target, id Gatewa
 		return id.Same(GatewayID{UDN: udn, MAC: m.neighbor(way.local, way.gw)}) == protocol.TriFalse
 	}
 	if to.ipv6() {
-		p, err := m.upnpProbe(ctx, way, to)
+		p, udn, err := m.upnpProbe(ctx, way, to)
 		if err != nil {
 			return err
 		}
-		if other(p.udn) {
+		if other(udn) {
 			return errOtherGateway
 		}
 		return (&pinhole{svc: p.services[0], to: to}).remove(ctx)

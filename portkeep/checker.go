@@ -195,7 +195,7 @@ func (c *Checker) prober(ctx context.Context, proto byte, local netip.AddrPort) 
 // cannot reach anything. "Network unreachable" is mostly the checker's own
 // lack of a route, so it counts as the latter.
 func dialResult(err error) byte {
-	if e, ok := errors.AsType[syscall.Errno](err); ok && (e == syscall.ENETUNREACH || e == errWSAENETUNREACH) {
+	if errors.Is(err, syscall.ENETUNREACH) || errors.Is(err, errWSAENETUNREACH) {
 		return resultFailed
 	}
 	var ne net.Error
