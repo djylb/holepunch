@@ -3,7 +3,7 @@ module github.com/djylb/holepunch/standalone
 go 1.26.0
 
 require (
-	github.com/djylb/holepunch v0.0.0-20261226205644-de97af55cedf
+	github.com/djylb/holepunch v0.0.0-20261226214312-dc8119b88b03
 	github.com/djylb/lifecycle v0.0.0-20261226214225-b50d6c164721
 	github.com/djylb/timeshim v0.0.0-20261226205645-6311094b8b86
 	github.com/quic-go/quic-go v0.67.0
