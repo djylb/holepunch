@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -17,12 +18,16 @@ import (
 	"github.com/djylb/holepunch/natprobe"
 	"github.com/djylb/holepunch/protocol"
 	"github.com/djylb/holepunch/udpsock"
-	"github.com/djylb/timeshim"
 )
 
 // hostObserver owns every observer resource used by a pairing. The DNS worker
 // has the host's lifetime, while address discovery is per-pair.
 type hostObserver struct {
+	retry    time.Duration
+	clock    func() time.Time
+	mu       sync.Mutex
+	sweep    time.Time
+	missed   map[probeKey]time.Time
 	server   *natprobe.Server
 	reg      *natprobe.Registry
 	stun     *natprobe.STUNList
@@ -31,6 +36,7 @@ type hostObserver struct {
 	last     atomic.Pointer[[]netip.Addr]
 	announce func(context.Context, AnnounceInfo) []netip.Addr
 	dynamic  bool
+	only     bool
 }
 
 func validateNoObserver(cfg HostConfig) error {
@@ -43,33 +49,36 @@ func validateNoObserver(cfg HostConfig) error {
 // stunRefresh is how long a stunDirectory uses the addresses of its servers.
 const stunRefresh = 6 * time.Hour
 
-// stunDirectory resolves the STUN servers of a host without observers when a
-// pair needs them: nothing is looked up while nobody punches.
+// stunDirectory resolves only on demand. Retain just the current list.
 type stunDirectory struct {
-	list  *natprobe.STUNList
-	clock timeshim.Clock
-	until atomic.Pointer[time.Time]
+	env     hp.Env
+	current atomic.Pointer[stunServers]
 }
 
-func newSTUNDirectory(cfg HostConfig) *stunDirectory {
-	if !cfg.NoObserver || len(cfg.STUN) == 0 {
+type stunServers struct {
+	servers []string
+	list    *natprobe.STUNList
+	until   atomic.Pointer[time.Time]
+}
+
+func (d *stunDirectory) addrs(ctx context.Context, servers []string) []netip.AddrPort {
+	if len(servers) == 0 {
 		return nil
 	}
-	return &stunDirectory{clock: cfg.Env.Clock,
-		list: natprobe.NewSTUNList(natprobe.STUNListConfig{Servers: cfg.STUN, Lookup: cfg.Env.Net.LookupNetIP, Clock: cfg.Env.Clock, Logger: cfg.Env.Logger})}
-}
-
-// addrs is empty when no server resolves: the peers then report the global
-// addresses of their own hosts only.
-func (d *stunDirectory) addrs(ctx context.Context) []netip.AddrPort {
-	now := d.clock.Now()
-	if until := d.until.Load(); until == nil || !now.Before(*until) {
-		_ = d.list.Refresh(ctx) // it logs, and keeps what it had
-		if next := now.Add(stunRefresh); len(d.list.Addrs()) != 0 {
-			d.until.Store(&next)
+	entry := d.current.Load()
+	if entry == nil || !slices.Equal(entry.servers, servers) {
+		entry = &stunServers{servers: slices.Clone(servers), list: natprobe.NewSTUNList(natprobe.STUNListConfig{
+			Servers: servers, Lookup: d.env.Net.LookupNetIP, Clock: d.env.Clock, Logger: d.env.Logger})}
+		d.current.Store(entry)
+	}
+	now := d.env.Clock.Now()
+	if until := entry.until.Load(); until == nil || !now.Before(*until) {
+		_ = entry.list.Refresh(ctx)
+		if next := now.Add(stunRefresh); len(entry.list.Addrs()) != 0 {
+			entry.until.Store(&next)
 		}
 	}
-	return d.list.Addrs()
+	return entry.list.Addrs()
 }
 
 func startHostObserver(ctx context.Context, cfg HostConfig) (*hostObserver, error) {
@@ -77,14 +86,14 @@ func startHostObserver(ctx context.Context, cfg HostConfig) (*hostObserver, erro
 	if err != nil {
 		return nil, err
 	}
-	o := &hostObserver{net: cfg.Env.Net, announce: cfg.Announce}
+	o := &hostObserver{retry: cfg.ObserverRetry, clock: cfg.Env.Clock.Now, net: cfg.Env.Net, announce: cfg.Announce, only: cfg.AnnounceOnly}
 	if pe := life.Safe("observer.clock", func() { o.reg = natprobe.NewRegistry(natprobe.RegistryConfig{Clock: cfg.Env.Clock}) }); pe != nil {
 		return nil, pe
 	}
 	extraSlots := cfg.Announce != nil && len(cfg.Groups) == 0
 	o.server, err = natprobe.NewServer(natprobe.ServerConfig{
 		Registry: o.reg, Groups: groups, Base: cfg.Base,
-		BasePort: int(cfg.BasePort), PortCount: cfg.PortCount,
+		BasePort: int(cfg.BasePort), PortCount: cfg.PortCount, SharedPort: cfg.SharedPort,
 		WrapReplies: true, ExtraAddressSlots: extraSlots,
 		NoExtraReply: cfg.NoExtraReply, Logger: cfg.Env.Logger,
 		Listen: func(network string, ap netip.AddrPort) (net.PacketConn, error) {
@@ -185,7 +194,7 @@ func (o *hostObserver) spec(ctx context.Context) (protocol.ProbeSpec, []netip.Ad
 		return protocol.ProbeSpec{}, nil, err
 	}
 	var addrs []netip.Addr
-	if o.dynamic {
+	if o.dynamic && !o.only {
 		var ifs []net.Interface
 		var ps [][]netip.Prefix
 		var err error
@@ -225,6 +234,10 @@ func (o *hostObserver) spec(ctx context.Context) (protocol.ProbeSpec, []netip.Ad
 
 // peerSpec fills free slots with explicit addresses before dynamic ones.
 func (o *hostObserver) peerSpec(ctx context.Context, spec protocol.ProbeSpec, dynamic []netip.Addr, peer Peer, role protocol.Role) protocol.ProbeSpec {
+	if o.announce == nil {
+		spec.Observers = o.available(string(peer.ID), slices.Clone(spec.Observers), o.clock())
+		return spec
+	}
 	var shared []netip.Addr
 	for _, obs := range spec.Observers {
 		if a := obs.Addr.Addr(); !slices.Contains(shared, a) {
@@ -242,7 +255,71 @@ func (o *hostObserver) peerSpec(ctx context.Context, spec protocol.ProbeSpec, dy
 		}
 	}
 	spec.Observers = o.probeSpec(explicit, dynamic).Observers
+	if o.only {
+		spec.Observers = slices.DeleteFunc(spec.Observers, func(obs protocol.ObserverSpec) bool {
+			return !slices.Contains(explicit, obs.Addr.Addr())
+		})
+	}
+	if o.retry > 0 {
+		spec.Observers = o.available(string(peer.ID), spec.Observers, o.clock())
+	}
 	return spec
+}
+
+// A failed path belongs to one peer. In particular a peer's report must
+// never remove a working observer from another peer's offer.
+type probeKey struct {
+	peer string
+	addr netip.AddrPort
+}
+
+func (o *hostObserver) available(peer string, list []protocol.ObserverSpec, now time.Time) []protocol.ObserverSpec {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if !now.Before(o.sweep) {
+		for k, until := range o.missed {
+			if !now.Before(until) {
+				delete(o.missed, k)
+			}
+		}
+		o.sweep = now.Add(o.retry)
+	}
+	return slices.DeleteFunc(list, func(obs protocol.ObserverSpec) bool {
+		return now.Before(o.missed[probeKey{peer, obs.Addr}])
+	})
+}
+
+// Only final reports with another working mapping prove that an
+// unanswered observer can be bypassed. Do not infer loss from an
+// untried family, a canceled session or a warm start.
+func (o *hostObserver) learn(peer string, spec protocol.ProbeSpec, report *protocol.ProbeReport, now time.Time) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	for _, fr := range report.Families {
+		if len(fr.Sockets) == 0 {
+			continue
+		}
+		rows := fr.Sockets[0].Rows
+		if len(fr.STUN) == 0 && !slices.ContainsFunc(rows, func(r protocol.RowReport) bool { return r.Observed.IsValid() }) {
+			continue
+		}
+		for _, r := range rows {
+			for _, obs := range spec.Observers {
+				if obs.ID != r.Observer || obs.Alt || !fr.Family.Matches(obs.Addr.Addr()) {
+					continue
+				}
+				k := probeKey{peer, obs.Addr}
+				if r.Observed.IsValid() {
+					delete(o.missed, k)
+				} else {
+					if o.missed == nil {
+						o.missed = make(map[probeKey]time.Time)
+					}
+					o.missed[k] = now.Add(o.retry)
+				}
+			}
+		}
+	}
 }
 
 func (o *hostObserver) probeSpec(explicit, dynamic []netip.Addr) protocol.ProbeSpec {

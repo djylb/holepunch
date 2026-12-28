@@ -155,7 +155,7 @@ func (s *Server) Start() (err error) {
 		}
 	}
 	if s.cfg.Listen == nil {
-		s.checkWildcard()
+		s.checkWildcard(ls)
 	}
 	return nil
 }
@@ -164,9 +164,9 @@ func (s *Server) Start() (err error) {
 // address (no destination reports on this system) on a host with several
 // global addresses of their family; the server still starts, since virtual
 // container bridge interfaces trigger the check too.
-func (s *Server) checkWildcard() {
+func (s *Server) checkWildcard(ls []*listener) {
 	var blind []ObserverGroup
-	for _, l := range s.listeners {
+	for _, l := range ls {
 		if g := s.cfg.Groups[l.group]; g.Bind.IsUnspecified() && l.msg == nil {
 			blind = append(blind, g)
 		}
@@ -209,6 +209,44 @@ func (s *Server) Close() error {
 		s.closeErr = err
 	})
 	return s.closeErr
+}
+
+// AttachShared adds a demultiplexed socket to the first main group of f.
+// The server owns pc on success. Each family takes its own view of a
+// dual-stack listener. A closed view leaves the dedicated ports running.
+func (s *Server) AttachShared(f protocol.Family, pc net.PacketConn) bool {
+	local := netaddr.Unmap(netaddr.AddrPortOf(pc.LocalAddr()))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.cfg.SharedPort || s.state != stateStarted {
+		return false
+	}
+	var base *listener
+	for _, l := range s.listeners {
+		if l.fam != f || l.alt || l.dead.Load() {
+			continue
+		}
+		if l.pi == 0 || l.port == local.Port() {
+			return false
+		}
+		if base == nil {
+			base = l
+		}
+	}
+	if base == nil || local.Port() == 0 {
+		return false
+	}
+	l := &listener{local: local, raw: pc, conn: adaptConn(pc), fam: f, advs: base.advs, pool: base.pool,
+		port: local.Port(), id: base.og * portsPerGroup, og: base.og, slots: base.slots, group: base.group, flags: base.flags}
+	st := &readerStats{}
+	s.listeners = append(s.listeners, l)
+	s.readers = append(s.readers, st)
+	s.g.Own("natprobe/shared", pc)
+	s.g.Go("natprobe/shared", func(ctx context.Context) {
+		defer l.dead.Store(true)
+		s.readLoop(ctx, l, st)
+	})
+	return true
 }
 
 // Observers returns the observers of family f for punch_start.probe: one

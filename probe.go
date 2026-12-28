@@ -83,10 +83,9 @@ func (h sockHandle) WriteTo(b []byte, to netip.AddrPort) error {
 }
 
 // stunOnly reports a family that is probed by STUN servers alone: the
-// coordinator has no observer at all. Beside observers of the other family
-// they could only hold its report up.
+// coordinator has no observer in this family.
 func (rt *runtime) stunOnly(f protocol.Family) bool {
-	return len(rt.start.Probe.Observers) == 0 && slices.ContainsFunc(rt.start.Probe.STUN, func(a netip.AddrPort) bool { return f.Matches(a.Addr().Unmap()) })
+	return slices.ContainsFunc(rt.start.Probe.STUN, func(a netip.AddrPort) bool { return f.Matches(a.Addr().Unmap()) })
 }
 
 // probePhase binds the probing sockets of every family the server observes,

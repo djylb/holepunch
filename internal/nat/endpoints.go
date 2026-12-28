@@ -74,8 +74,8 @@ func AdmitSelfReported(src Source, a netip.AddrPort, verified []netip.Addr) bool
 // their IP: the server saw the client only at private addresses, so it
 // verifies no public IP the client could be reached at. They stay
 // unverified endpoints, which the coordinator and the peer aim Direct stages
-// at only (the unverified mode). It changes nothing for a table that is not
-// LAN-observed.
+// at only (the unverified mode). A server table without any observations
+// can use the same fallback for STUN answers alone.
 func (t *ObsTable) SetReportedFallback(on bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -97,7 +97,7 @@ func (t *ObsTable) admitReportedLocked(src Source, a netip.AddrPort, verified []
 	}
 	ip := a.Addr().Unmap()
 	return t.reportedFallback && (src == SourceSTUN || src == SourcePortMap) && a.Port() != 0 &&
-		netaddr.Public(ip) && t.family.Matches(ip) && t.lanObservedLocked()
+		netaddr.Public(ip) && t.family.Matches(ip) && (t.lanObservedLocked() || src == SourceSTUN && len(t.observers) == 0)
 }
 
 // NoteOverlay records the host's overlay addresses of the table's family

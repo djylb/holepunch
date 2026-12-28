@@ -56,6 +56,7 @@ type runState struct {
 	secondTried   bool
 	altPhase      altPhase
 	extraQuotaOut bool // QUOTA_EXHAUSTED on the ack of a WANT_EXTRA probe
+	noRoute       bool // a missing route says nothing about UDP on other paths
 	started       bool
 	budget        int // probes to the server left
 	stunBudget    int // STUN requests left
@@ -166,7 +167,7 @@ func (s *runState) endBatch() (Result, bool) {
 			s.failStreak = 0
 		}
 	}
-	if s.mainAcked() > 0 {
+	if s.mainAcked() > 0 || s.noRoute || s.counters.STUN > s.counters.STUNErrors {
 		return Result{}, false
 	}
 	if s.failStreak >= blockedStreaks {
@@ -527,21 +528,21 @@ func (s *runState) stunTraits(tr *protocol.Traits) {
 	}
 }
 
-// finish classifies the table and builds the result. Without any answer
-// from a main observer the family fails: udp_blocked when sends to the
-// server failed (or, next, ICMP answered them), probe_timeout otherwise. A
-// STUN server that failed, stayed silent or answered with ICMP changes
-// nothing.
+// A STUN answer can stand in for a silent observer, but cannot change
+// measurements made by one. Route failures are transient and local to a
+// destination. Only failed writes on every path can implicate UDP itself.
 func (s *runState) finish(failure protocol.Reason, detail protocol.Detail) Result {
 	tr := s.table.Classify()
-	if len(s.main) == 0 {
+	if tr.Samples == 0 {
 		s.stunTraits(&tr)
 	}
 	if failure == "" && s.mainAcked() == 0 && tr.Samples == 0 {
 		switch {
+		case s.noRoute:
+			failure, detail = protocol.ReasonProbeTimeout, "no_route"
 		case len(s.main) == 0 && s.counters.STUN > 0 && s.counters.STUNErrors == s.counters.STUN:
 			failure, detail = protocol.ReasonUDPBlocked, "send_failed"
-		case s.counters.SendErrors > 0:
+		case s.counters.SendErrors > 0 && s.counters.Primary == 0 && s.counters.STUN == s.counters.STUNErrors:
 			failure, detail = protocol.ReasonUDPBlocked, "send_failed"
 		case s.serverICMP():
 			failure, detail = protocol.ReasonUDPBlocked, "icmp_unreachable"

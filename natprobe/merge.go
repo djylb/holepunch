@@ -141,7 +141,7 @@ func (h *handle) mergeFamily(fr protocol.FamilyReport, obs []nat.Observation, me
 		m.socks = append(m.socks, nat.SocketMeta{ID: sr.ID, Kind: sr.Kind, Local: sr.Local})
 	}
 	m.t = nat.NewTable(m.f, m.socks, observers)
-	m.t.SetReportedFallback(!opts.VerifiedOnly)
+	m.t.SetReportedFallback(!opts.VerifiedOnly && (len(observers) > 0 || opts.STUNFallback))
 	m.socks = m.t.Sockets() // the sockets the table accepted
 	m.mergeRows(fr)
 	m.mergeFilters(fr)

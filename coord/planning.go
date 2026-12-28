@@ -183,7 +183,8 @@ func (s *session) mergeViews(in planIn, out *planOut) bool {
 	verifiedOnly := s.c.cfg.Targets == TargetsVerifiedOnly
 	for r := range in.reports {
 		m, err := s.handle.Merge(roleOf(r), in.reports[r], nat.MergeOptions{Memory: mem, ClientKey: s.keys[r], VerifiedOnly: verifiedOnly,
-			Warm: in.early[r] && s.starts[r].Probe.Warm})
+			STUNFallback: len(s.starts[r].Probe.STUN) != 0,
+			Warm:         in.early[r] && s.starts[r].Probe.Warm})
 		if err != nil {
 			out.term = &terminal{code: protocol.ReasonInternal, detail: trunc.String(protocol.Detail("merge: "+err.Error()), protocol.MaxDetail)}
 			return false
@@ -209,6 +210,20 @@ func (s *session) mergeViews(in planIn, out *planOut) bool {
 		out.views[r], out.raw[r] = m.View, m.Raw
 		out.stunConflicts += m.Diag.STUNConflicts
 		out.pviews[r] = out.views[r].Clone()
+		// A silent observer has no measured traits. Count admitted STUN
+		// answers only in the planner's copy so it can try Direct without
+		// teaching the memory or the admission policy a verified mapping.
+		for i := range out.pviews[r].Families {
+			f := &out.pviews[r].Families[i]
+			if f.Traits.Samples == 0 {
+				for _, e := range f.Endpoints {
+					if e.Source == protocol.EndpointSTUN {
+						f.Traits.Samples++
+						f.Traits.Observed, f.Traits.PublicIP = e.Addr, e.Addr.Addr()
+					}
+				}
+			}
+		}
 	}
 	// A family no observer covers has nothing verified: it runs on the
 	// clients' own reports in the restricted mode, or not at all. It never
@@ -350,11 +365,11 @@ func familyView(v protocol.PeerView, f protocol.Family) (protocol.FamilyView, bo
 	return protocol.FamilyView{}, false
 }
 
-// selfReportedOnly reports whether a LAN-observed view carries a global
+// selfReportedOnly reports whether a LAN-only or unobserved view carries a global
 // address the side reported itself (a STUN answer, a port mapping), which
 // natprobe admits as its reported fallback.
 func selfReportedOnly(v protocol.FamilyView) bool {
-	return v.Traits.LANObserved && slices.ContainsFunc(v.Endpoints, func(e protocol.Endpoint) bool {
+	return (v.Traits.LANObserved || v.Traits.Samples == 0) && slices.ContainsFunc(v.Endpoints, func(e protocol.Endpoint) bool {
 		return !e.Verified && (e.Source == protocol.EndpointSTUN || e.Source == protocol.EndpointPortmap) &&
 			netaddr.Public(e.Addr.Addr())
 	})

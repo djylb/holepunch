@@ -8,6 +8,7 @@ import (
 	"github.com/djylb/holepunch/internal/life"
 	"github.com/djylb/holepunch/internal/udpwire"
 	"github.com/djylb/holepunch/stun"
+	"github.com/djylb/holepunch/udpsock"
 )
 
 // pointSend is the fault injection point of every probe-class write.
@@ -31,7 +32,11 @@ func (s *runState) send(tg *target, now time.Duration) {
 	tg.last = now
 	if err != nil {
 		s.counters.SendErrors++
-		s.batchFail++
+		if udpsock.IsNoRoute(err) {
+			s.noRoute = true
+		} else {
+			s.batchFail++
+		}
 		return
 	}
 	s.batchOK++
@@ -66,6 +71,9 @@ func (s *runState) sendSTUN(st *stunTarget, now time.Duration) {
 	s.counters.STUN++
 	if err := writeProbe(s.p.primary, stun.AppendBindingRequest(s.buf[:0], st.txid), st.addr); err != nil {
 		s.counters.STUNErrors++
+		if len(s.main) == 0 && udpsock.IsNoRoute(err) {
+			s.noRoute = true
+		}
 		return
 	}
 	s.batchForeign = true

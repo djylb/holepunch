@@ -64,6 +64,19 @@ func newReader(s *Server, l *listener, st *readerStats) *reader {
 	return &reader{s: s, l: l, st: st, rng: rand.New(rand.NewChaCha8(seed))}
 }
 
+// IsProbe recognizes the envelope of an observer datagram on a shared
+// socket. The reader still authenticates the packet before answering.
+func IsProbe(pkt []byte) bool {
+	if udpwire.Wrapped(pkt) {
+		inner, e := udpwire.Unwrap(pkt)
+		if e != udpwire.OK {
+			return false
+		}
+		pkt = inner
+	}
+	return udpwire.Precheck(pkt, udpwire.MinProbePacket) == udpwire.OK
+}
+
 // readLoop is the body of a reader goroutine. A panic in the loop itself,
 // outside the per-packet boundary, stops this listener only.
 func (s *Server) readLoop(ctx context.Context, l *listener, st *readerStats) {

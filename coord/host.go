@@ -35,11 +35,12 @@ type HostConfig struct {
 	//holepunch:callback
 	Announce func(context.Context, AnnounceInfo) []netip.Addr
 	// PortMapping is the default policy sent to both peers of a pair.
-	PortMapping protocol.PortMappingPolicy
-	Base        net.PacketConn
-	PortCount   int
-	PublicAddrs []netip.Addr
-	Groups      []natprobe.ObserverGroup
+	PortMapping   protocol.PortMappingPolicy
+	Base          net.PacketConn
+	PortCount     int
+	ObserverRetry time.Duration // suppress unanswered probes per peer for this long; zero disables
+	PublicAddrs   []netip.Addr
+	Groups        []natprobe.ObserverGroup
 	// STUN lists optional servers resolved and refreshed in the background.
 	// With NoObserver they are what the peers learn their addresses from:
 	// the coordinator hands them out without showing an address of its own,
@@ -50,10 +51,14 @@ type HostConfig struct {
 	TTL            TTLConfig
 	MaxPeerIDBytes int
 	BasePort       uint16
-	NoExtraReply   bool
-	NoObserver     bool
-	Targets        TargetPolicy
-	Budget         BudgetConfig
+	SharedPort     bool // reserve the first observer per address for AttachShared
+	// AnnounceOnly restricts each peer to the addresses returned by
+	// Announce, including when a socket has a concrete bind address.
+	AnnounceOnly bool
+	NoExtraReply bool
+	NoObserver   bool
+	Targets      TargetPolicy
+	Budget       BudgetConfig
 }
 
 // Peer binds an authenticated identity to this attempt's exclusive channel.
@@ -86,6 +91,9 @@ type AnnounceInfo struct {
 
 // PairOptions sets the pairing mode, address families and mapping policy.
 type PairOptions struct {
+	// STUN overrides the host's STUN servers for this pair. Names are
+	// resolved on demand. An empty non-nil slice disables STUN.
+	STUN []string
 	// Families further restricts HostConfig.Families. Empty inherits the host restriction.
 	Families        []protocol.Family
 	Mode            protocol.SessionMode
@@ -124,19 +132,20 @@ type HostDiag struct {
 
 // Host owns a coordinator and its observation service.
 type Host struct {
-	engine    *coordinator
-	observer  *hostObserver
-	stun      *stunDirectory // NoObserver with STUN servers, else nil
-	families  []protocol.Family
-	group     *life.Group
-	policy    holepunch.Policy
-	maxID     int
-	occupied  map[holepunch.Signal]struct{}
-	mu        sync.Mutex
-	pairs     sync.WaitGroup
-	closed    bool
-	closeOnce sync.Once
-	closeErr  error
+	engine      *coordinator
+	observer    *hostObserver
+	stun        *stunDirectory // on-demand resolution for individual pairs
+	defaultSTUN []string       // NoObserver only
+	families    []protocol.Family
+	group       *life.Group
+	policy      holepunch.Policy
+	maxID       int
+	occupied    map[holepunch.Signal]struct{}
+	mu          sync.Mutex
+	pairs       sync.WaitGroup
+	closed      bool
+	closeOnce   sync.Once
+	closeErr    error
 }
 
 // NewHost starts a host. ctx bounds startup only. A successful host runs
@@ -199,10 +208,10 @@ func startHost(ctx context.Context, cfg HostConfig) (*Host, error) {
 	if logger := cfg.Env.Logger; logger != nil {
 		ec.Observer = func(e event) {
 			level := slog.LevelDebug
-			if e.Kind == evClosed {
+			if e.Kind == evClosed && e.Reason == "" {
 				level = slog.LevelInfo
 			}
-			if e.Reason != "" || e.Kind == evInternalError {
+			if e.Kind == evInternalError || e.Reason == protocol.ReasonInternal {
 				level = slog.LevelWarn
 			}
 			ctx := context.Background()
@@ -230,7 +239,17 @@ func startHost(ctx context.Context, cfg HostConfig) (*Host, error) {
 		return nil, life.Cause(ctx)
 	}
 	started = true
-	return &Host{group: life.New(context.Background()), engine: engine, observer: obs, stun: newSTUNDirectory(cfg), families: families, policy: cfg.Policy, maxID: cfg.MaxPeerIDBytes, occupied: make(map[holepunch.Signal]struct{})}, nil
+	var defaults []string
+	if cfg.NoObserver {
+		defaults = slices.Clone(cfg.STUN)
+	}
+	return &Host{group: life.New(context.Background()), engine: engine, observer: obs, stun: &stunDirectory{env: cfg.Env}, defaultSTUN: defaults, families: families, policy: cfg.Policy, maxID: cfg.MaxPeerIDBytes, occupied: make(map[holepunch.Signal]struct{})}, nil
+}
+
+// AttachShared gives the host a probe-only view of a shared UDP listener.
+// On success the host owns pc. Closing pc must leave the other users running.
+func (h *Host) AttachShared(f protocol.Family, pc net.PacketConn) bool {
+	return h.observer != nil && h.observer.server != nil && h.observer.server.AttachShared(f, pc)
 }
 
 // Diagnose takes a detached snapshot of the host's observers.
@@ -332,6 +351,14 @@ func (p *PendingPair) cleanup(run context.Context, stop func() bool, cancel cont
 	defer close(p.done)
 	<-p.s.Done()
 	stop()
+	if o := p.host.observer; o != nil && o.retry > 0 {
+		now := p.s.result.Load().Timing.Closed
+		for i, rep := range p.s.st.reports {
+			if rep != nil {
+				o.learn(p.s.keys[i], p.s.starts[i].Probe, rep, now)
+			}
+		}
+	}
 	p.host.releaseSignals(p.sigs)
 	p.cause = context.Cause(run)
 	cancel(nil)
@@ -396,7 +423,8 @@ func (p *PendingPair) Join(sig holepunch.Signal, opt JoinOptions) (PairResult, e
 	var bindErr error
 	if p.responderProbe != nil {
 		bindErr = life.Safe("coord.announce", func() {
-			spec := p.responderProbe(p.s.Context(), opt.Addresses)
+			// Use the same authorized pair context for both announcements.
+			spec := p.responderProbe(p.s.parent, opt.Addresses)
 			probe = &spec
 		})
 	}
@@ -475,13 +503,20 @@ func (h *Host) openSession(ctx context.Context, a Peer, responder holepunch.Peer
 		opts.Policy = &p
 	}
 	var responderProbe func(context.Context, PeerAddresses) protocol.ProbeSpec
+	servers := opt.STUN
+	if servers == nil {
+		servers = h.defaultSTUN
+	}
 	if h.observer != nil {
 		spec, addrs, err := h.observer.spec(ctx)
 		if err != nil {
 			return nil, nil, err
 		}
+		if servers != nil {
+			spec.STUN = h.stun.addrs(ctx, servers)
+		}
 		opts.InitiatorProbe, opts.ResponderProbe = &spec, &spec
-		if h.observer.announce != nil {
+		if h.observer.announce != nil || h.observer.retry > 0 {
 			initiator := h.observer.peerSpec(ctx, spec, addrs, a, protocol.RoleInitiator)
 			opts.InitiatorProbe = &initiator
 			responderProbe = func(ctx context.Context, addresses PeerAddresses) protocol.ProbeSpec {
@@ -489,8 +524,8 @@ func (h *Host) openSession(ctx context.Context, a Peer, responder holepunch.Peer
 			}
 		}
 	}
-	if h.stun != nil {
-		spec := protocol.ProbeSpec{V: protocol.ProbeSpecVersion, STUN: h.stun.addrs(ctx)}
+	if h.observer == nil && len(servers) != 0 {
+		spec := protocol.ProbeSpec{V: protocol.ProbeSpecVersion, STUN: h.stun.addrs(ctx, servers)}
 		opts.InitiatorProbe, opts.ResponderProbe = &spec, &spec
 	}
 	if ctx.Err() != nil {

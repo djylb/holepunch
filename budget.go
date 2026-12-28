@@ -700,8 +700,13 @@ func (s *sender) account(ctx context.Context, sock *udpSock, o *sendOpt, err err
 			return err
 		}
 		fc.drop(dropSendErr)
-		noRoute := udpsock.IsNoRoute(err)
-		if !noRoute && udpsock.IsICMPReport(err) {
+		if udpsock.IsNoRoute(err) {
+			if o.class == classProbe {
+				return err // keep the route error for the family prober
+			}
+			return errUnreachable
+		}
+		if udpsock.IsICMPReport(err) {
 			s.host.noteICMP(sock)
 			return err
 		}
@@ -711,9 +716,6 @@ func (s *sender) account(ctx context.Context, sock *udpSock, o *sendOpt, err err
 		}
 		s.everFailed = true
 		s.mu.Unlock()
-		if noRoute {
-			return errUnreachable
-		}
 		return err
 	}
 	stage := o.stage

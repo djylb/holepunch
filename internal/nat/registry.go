@@ -121,6 +121,8 @@ type MergeOptions struct {
 	ClientKey string
 	// VerifiedOnly keeps a LAN-observed family to verified endpoints.
 	VerifiedOnly bool
+	// STUNFallback permits bounded STUN targets when no probe arrived.
+	STUNFallback bool
 	// Warm completes a family the report measured too little to classify
 	// from Memory.Recall (MergeResult.Warm): an early probe_report.
 	Warm bool

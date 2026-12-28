@@ -90,6 +90,7 @@ type ServerConfig struct {
 	Groups             []ObserverGroup // at least one non-alt group (that starts: ObserverGroup.Optional); ≤ 32 addresses (slots) in all, ≤ 16 observers and ≤ 1 alt group per family
 	BasePort           int             // listeners on BasePort..BasePort+PortCount-1; 0 = ports chosen by the kernel
 	PortCount          int             // default 3, 2..8
+	SharedPort         bool            // reserve one additional port per main group for AttachShared
 	WrapReplies        bool            // wrap every reply, including replies to native retries
 	ExtraAddressSlots  bool            // reserve spare addresses in each ordinary group for per-session announcements
 	NoExtraReply       bool            // disables extra replies; the ack says so
@@ -147,9 +148,16 @@ func normalize(cfg ServerConfig) (ServerConfig, error) {
 	case len(cfg.Groups) == 0:
 		return cfg, errors.New("natprobe: config: no group")
 	}
-	groups, err := normalizeGroups(cfg.Groups, cfg.PortCount)
+	ports := cfg.PortCount
+	if cfg.SharedPort {
+		ports++
+		if ports > maxPortCount {
+			return cfg, errors.New("natprobe: no slot for a shared port")
+		}
+	}
+	groups, err := normalizeGroups(cfg.Groups, ports)
 	if err == nil && cfg.ExtraAddressSlots {
-		expandSlots(groups, cfg.PortCount)
+		expandSlots(groups, ports)
 	}
 	cfg.Groups = groups
 	return cfg, err

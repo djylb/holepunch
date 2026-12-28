@@ -915,3 +915,41 @@ func TestHostFamilyRestriction(t *testing.T) {
 	}
 	checkNoDisclosure(t, peers[1])
 }
+
+func TestObserverRetryPerPeer(t *testing.T) {
+	n := nattest.NewNetwork()
+	t.Cleanup(func() { _ = n.Close() })
+	server := n.PublicHost(netip.IPv4Unspecified())
+	h := testHost(t, HostConfig{Env: holepunch.Env{Net: server}, Policy: holepunchtest.AllowAll(), PublicAddrs: server.Addrs(), SharedPort: true, ObserverRetry: time.Minute})
+	pc, err := server.Listen("udp4", netip.AddrPortFrom(server.Addrs()[0], 443))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !h.AttachShared(protocol.FamilyUDP4, pc) {
+		t.Fatal("shared socket rejected")
+	}
+	o := h.observer
+	spec := o.server.ProbeSpec()
+	list := spec.Observers
+	if len(list) != 4 || list[0].Addr.Port() != 443 {
+		t.Fatalf("expected shared, then dedicated ports: %v", list)
+	}
+	now := time.Unix(1, 0)
+	var rows []protocol.RowReport
+	for _, obs := range list {
+		rows = append(rows, protocol.RowReport{Observer: obs.ID})
+	}
+	rows[0].Observed = list[0].Addr
+	report := &protocol.ProbeReport{Families: []protocol.FamilyReport{{Family: protocol.FamilyUDP4, Sockets: []protocol.SocketReport{{Rows: rows}}}}}
+	o.learn("a", spec, report, now)
+	selected := func(peer string, at time.Time) int { return len(o.available(peer, slices.Clone(list), at)) }
+	if selected("a", now) != 1 || selected("b", now) != 4 || selected("a", now.Add(time.Minute)) != 4 {
+		t.Fatal("observer cooldown did not isolate peer and expire")
+	}
+	rows[0].Observed = netip.AddrPort{}
+	report.Families[0].STUN = []protocol.RowReport{{Observed: list[0].Addr}}
+	o.learn("a", spec, report, now)
+	if selected("a", now) != 0 {
+		t.Fatal("failed observers should give way to STUN")
+	}
+}

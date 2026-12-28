@@ -143,7 +143,11 @@ func (s *Server) bindGroup(g *life.Group, gi, og int, grp ObserverGroup) (group 
 		if s.cfg.BasePort > 0 {
 			port = s.cfg.BasePort + pi
 		}
-		id := uint8(og*portsPerGroup + pi)
+		index := pi
+		if s.cfg.SharedPort && !grp.Alt {
+			index++
+		}
+		id := uint8(og*portsPerGroup + index)
 		ap := netip.AddrPortFrom(grp.Bind, uint16(port))
 		name := fmt.Sprintf("natprobe/listener[%d]", id)
 		borrow := gi == s.baseGroup && pi == 0 && s.cfg.Base != nil
@@ -163,7 +167,7 @@ func (s *Server) bindGroup(g *life.Group, gi, og int, grp ObserverGroup) (group 
 			lp = uint16(port)
 			local = ap
 		}
-		l := &listener{id: id, og: uint8(og), slots: uint8(grp.Slots), pi: uint8(pi), group: uint8(gi), fam: fam,
+		l := &listener{id: id, og: uint8(og), slots: uint8(grp.Slots), pi: uint8(index), group: uint8(gi), fam: fam,
 			alt: grp.Alt, flags: flags, local: local, raw: pc, conn: adaptConn(pc.PacketConn), port: lp, advs: grp.Advertise}
 		if wildcard {
 			if borrow {

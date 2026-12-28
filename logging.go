@@ -119,7 +119,7 @@ func (rt *runtime) logRoundPlan(rp protocol.RoundPlan, delay time.Duration) {
 	rt.log(slog.LevelDebug, "holepunch: round plan", args...)
 }
 
-// logFailure logs a failed Punch at Warn.
+// logFailure keeps expected probe failures during retries out of Warn.
 //
 //holepunch:callback
 func (rt *runtime) logFailure(e *Error) {
@@ -142,7 +142,11 @@ func (rt *runtime) logFailure(e *Error) {
 	if e.Err != nil {
 		args = append(args, "err", e.Err.Error())
 	}
-	rt.log(slog.LevelWarn, "holepunch: session failed", args...)
+	level := slog.LevelWarn
+	if rt.opts.Mode == protocol.ModeBackground || e.Reason == protocol.ReasonProbeTimeout || e.Reason == protocol.ReasonUDPBlocked {
+		level = slog.LevelDebug
+	}
+	rt.log(level, "holepunch: session failed", args...)
 }
 
 // logDone logs a Punch that connected: the primary path at Info.
@@ -159,6 +163,10 @@ func (rt *runtime) logDone(s *Session) {
 //
 //holepunch:callback
 func (rt *runtime) logStart(m protocol.PunchStart) {
-	rt.log(slog.LevelInfo, "holepunch: session started", "observers", len(m.Probe.Observers), "stun", len(m.Probe.STUN),
+	level := slog.LevelInfo
+	if m.Mode == protocol.ModeBackground {
+		level = slog.LevelDebug
+	}
+	rt.log(level, "holepunch: session started", "observers", len(m.Probe.Observers), "stun", len(m.Probe.STUN),
 		"mode", string(m.Mode))
 }

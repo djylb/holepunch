@@ -268,7 +268,7 @@ func TestSendFailures(t *testing.T) {
 	if r.Failure != "" || r.Traits.Samples != 2 || r.Traits.Mapping != protocol.MapEIM || r.Sent.SendErrors == 0 {
 		t.Fatalf("result %+v", r)
 	}
-	// failures that stop before the second round: udp_blocked at the deadline
+	// A lost route, followed by silence, is a transient probe failure.
 	o := defaultOpts()
 	o.ports = 1
 	s = newSim(t, o)
@@ -281,7 +281,7 @@ func TestSendFailures(t *testing.T) {
 		return nil
 	}
 	s.unreachable = true
-	if r := s.stepRun(); r.Failure != protocol.ReasonUDPBlocked || r.Detail != "send_failed" || s.now != defaultTimeout {
+	if r := s.stepRun(); r.Failure != protocol.ReasonProbeTimeout || r.Detail != "no_route" || s.now != defaultTimeout {
 		t.Fatalf("result %+v at %v", r, s.now)
 	}
 }
