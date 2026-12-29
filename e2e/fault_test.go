@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/djylb/holepunch/internal/ablation"
@@ -851,12 +852,14 @@ func TestFaultMatrix(t *testing.T) {
 					t.Parallel()
 					release := acquireSlot()
 					defer release()
-					for i := range runs {
-						seed := cellSeed("fault/"+name, i)
-						for _, p := range runFault(t, row, ph, exp, seed) {
-							t.Errorf("seed %d: %s", seed, p)
+					synctest.Test(t, func(t *testing.T) {
+						for i := range runs {
+							seed := cellSeed("fault/"+name, i)
+							for _, p := range runFault(t, row, ph, exp, seed) {
+								t.Errorf("seed %d: %s", seed, p)
+							}
 						}
-					}
+					})
 				})
 			}
 		}

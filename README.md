@@ -110,6 +110,9 @@ peer := net.UDPAddrFromAddrPort(sess.Result().Path.RemoteAddr)
 _, err = pc.WriteTo(payload, peer)
 ```
 
+The session owns its sockets and port mappings. `Close` releases them once.
+If you call `Detach`, your program takes over both cleanup tasks.
+
 **On the server**, keep one host and pair the two streams:
 
 ```go

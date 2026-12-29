@@ -47,7 +47,10 @@ type Error struct {
 	Err    error
 }
 
+// Error reports the reason and the underlying failure.
 func (e *Error) Error() string { return fmt.Sprintf("tcppath: %s: %v", e.Reason, e.Err) }
+
+// Unwrap returns the underlying failure.
 func (e *Error) Unwrap() error { return e.Err }
 
 // Keep a single classification even when joining cleanup and context errors.

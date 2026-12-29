@@ -52,6 +52,7 @@ type PortTakenError struct {
 	Offered uint16
 }
 
+// Error names the requested port and, when known, its holder or the alternative port.
 func (e *PortTakenError) Error() string {
 	s := fmt.Sprintf("portmapper: external port %d is taken", e.Port)
 	switch {

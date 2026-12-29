@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"slices"
 	"testing"
+	"testing/synctest"
 
 	"github.com/djylb/holepunch/internal/ablation"
 	"github.com/djylb/holepunch/internal/goroutines"
@@ -80,9 +81,11 @@ func TestShapeAcrossSessions(t *testing.T) {
 				t.Parallel()
 				release := acquireSlot()
 				defer release()
-				for _, e := range shapeAcross(t, p, cellSeed("shape/"+p.name, 0)) {
-					t.Error(e)
-				}
+				synctest.Test(t, func(t *testing.T) {
+					for _, e := range shapeAcross(t, p, cellSeed("shape/"+p.name, 0)) {
+						t.Error(e)
+					}
+				})
 			})
 		}
 	})

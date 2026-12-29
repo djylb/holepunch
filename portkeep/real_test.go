@@ -28,7 +28,7 @@ func TestRealSockets(t *testing.T) {
 		t.Fatal(err)
 	}
 	var lc net.ListenConfig
-	stunPC, err := lc.ListenPacket(t.Context(), "udp4", stunLn.LocalAddr().String())
+	stunPC, err := lc.ListenPacket(t.Context(), "udp4", netip.AddrPortFrom(loopback, 0).String())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,6 +119,8 @@ func TestRealSockets(t *testing.T) {
 		}
 	})
 	t.Run("udp", func(t *testing.T) {
+		cfg := cfg
+		cfg.Observers = []string{stunPC.LocalAddr().String()}
 		u, err := portkeep.ListenUDP(t.Context(), cfg)
 		if err != nil {
 			t.Fatal(err)

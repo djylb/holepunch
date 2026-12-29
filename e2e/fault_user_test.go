@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 
 	"github.com/djylb/holepunch"
 	"github.com/djylb/holepunch/internal/goroutines"
@@ -192,10 +193,12 @@ func TestFaultUserCode(t *testing.T) {
 				t.Parallel()
 				release := acquireSlot()
 				defer release()
-				seed := cellSeed("fault/"+name, 0)
-				for _, p := range runUserFault(t, uf, seed) {
-					t.Errorf("seed %d: %s", seed, p)
-				}
+				synctest.Test(t, func(t *testing.T) {
+					seed := cellSeed("fault/"+name, 0)
+					for _, p := range runUserFault(t, uf, seed) {
+						t.Errorf("seed %d: %s", seed, p)
+					}
+				})
 			})
 		}
 	})

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/djylb/holepunch"
@@ -139,12 +140,14 @@ func TestMultiPath(t *testing.T) {
 				t.Parallel()
 				release := acquireSlot()
 				defer release()
-				for i := range multipathRuns {
-					seed := cellSeed(c.name, i)
-					if _, v := runOnce(t, c, seed, ablation.Set{}, false); len(v) > 0 {
-						t.Errorf("seed %d: %v", seed, v)
+				synctest.Test(t, func(t *testing.T) {
+					for i := range multipathRuns {
+						seed := cellSeed(c.name, i)
+						if _, v := runOnce(t, c, seed, ablation.Set{}, false); len(v) > 0 {
+							t.Errorf("seed %d: %v", seed, v)
+						}
 					}
-				}
+				})
 			})
 		}
 	})
