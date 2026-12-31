@@ -14,7 +14,7 @@ They have no relay: if two NATs cannot be connected, there is no connection.
 
 ## Set it up
 
-Requires Go 1.26. The server needs TCP 4343 and UDP 3478 to 3480 open.
+Requires Go 1.26.2. The server needs TCP 4343 and UDP 3478 to 3480 open.
 
 ```sh
 git clone https://github.com/djylb/holepunch

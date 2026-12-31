@@ -1,6 +1,6 @@
 module github.com/djylb/holepunch/standalone
 
-go 1.26.0
+go 1.26.2
 
 require (
 	github.com/djylb/holepunch v0.0.0-20261226214312-dc8119b88b03

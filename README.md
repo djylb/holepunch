@@ -93,7 +93,7 @@ in the [guide to the programs](standalone/README.md).
 go get github.com/djylb/holepunch
 ```
 
-Requires Go 1.26.
+Requires Go 1.26.2.
 
 **On each peer**, hand over a protected stream to your server. `Punch` returns
 the direct path:
