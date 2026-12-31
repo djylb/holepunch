@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"runtime"
 	"syscall"
 	"testing"
 	"time"
@@ -41,6 +42,15 @@ func listenConfig(t *testing.T, cfg Config, local netip.AddrPort) *Endpoint {
 	return e
 }
 
+// Keep Windows IPv4 dial targets separate from ordinary loopback traffic,
+// including the TIME_WAIT connections intentionally left by TestWildcardRestart.
+func dialTarget(local netip.AddrPort) netip.AddrPort {
+	if runtime.GOOS == "windows" && local == loopback() {
+		return netip.AddrPortFrom(local.Addr().Next(), 0)
+	}
+	return local
+}
+
 func server(t *testing.T, local netip.AddrPort) *net.TCPListener {
 	t.Helper()
 	ln, err := net.ListenTCP(networkFor(local), net.TCPAddrFromAddrPort(local))
@@ -59,7 +69,16 @@ func keep(t *testing.T, c net.Conn, err error) net.Conn {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = c.Close() })
+	t.Cleanup(func() {
+		// Winsock can recycle both ports while the old tuple is in TIME_WAIT.
+		// Reset only at cleanup so explicit closes still exercise normal FINs.
+		if runtime.GOOS == "windows" {
+			if err := c.(*net.TCPConn).SetLinger(0); err != nil && !errors.Is(err, net.ErrClosed) {
+				t.Error(err)
+			}
+		}
+		_ = c.Close()
+	})
 	if err := c.SetDeadline(time.Now().Add(guard)); err != nil {
 		t.Fatal(err)
 	}
@@ -172,7 +191,7 @@ func TestSource(t *testing.T) {
 	cfg := Config{
 		Source: func(_ context.Context, remote netip.Addr) (netip.Addr, error) {
 			calls++
-			if remote != loopback().Addr() {
+			if remote != dialTarget(loopback()).Addr() {
 				t.Errorf("unexpected destination %v", remote)
 			}
 			if panicSource {
@@ -189,7 +208,7 @@ func TestSource(t *testing.T) {
 	if _, err := e.DialContext(t.Context(), netip.AddrPortFrom(netip.IPv6Loopback(), 1)); err == nil || calls != 0 {
 		t.Fatalf("IPv4 wildcard accepted IPv6 destination: %v, %d calls", err, calls)
 	}
-	remote := netaddr.Unmap(netaddr.AddrPortOf(server(t, loopback()).Addr()))
+	remote := netaddr.Unmap(netaddr.AddrPortOf(server(t, dialTarget(loopback())).Addr()))
 	for _, ip := range []netip.Addr{{}, netip.IPv4Unspecified(), netip.IPv6Loopback(), netip.IPv6LinkLocalAllNodes()} {
 		source = ip
 		if _, err := e.DialContext(t.Context(), remote); !errors.Is(err, syscall.EADDRNOTAVAIL) {
@@ -328,7 +347,7 @@ func openPairs(t *testing.T, ctx context.Context, e *Endpoint, local netip.AddrP
 	want := netip.AddrPortFrom(local.Addr(), e.LocalAddr().Port())
 	var pairs [3][2]net.Conn
 	for i := range 2 {
-		s := server(t, local)
+		s := server(t, dialTarget(local))
 		c, err := e.DialContext(ctx, netaddr.Unmap(netaddr.AddrPortOf(s.Addr())))
 		pairs[i][0] = keep(t, c, err)
 		peer, err := s.Accept()
@@ -362,7 +381,8 @@ func testDialer(t *testing.T, ip netip.AddrPort) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), guard)
 	defer cancel()
-	targets := []*net.TCPListener{server(t, ip), server(t, ip)}
+	target := dialTarget(ip)
+	targets := []*net.TCPListener{server(t, target), server(t, target)}
 	probe := server(t, ip)
 	local := netaddr.Unmap(netaddr.AddrPortOf(probe.Addr()))
 	if err := probe.Close(); err != nil {
@@ -402,7 +422,7 @@ func testDialer(t *testing.T, ip netip.AddrPort) {
 }
 
 func TestPinnedPort(t *testing.T) {
-	s := server(t, loopback())
+	s := server(t, dialTarget(loopback()))
 	dest := netaddr.Unmap(netaddr.AddrPortOf(s.Addr()))
 	if e, err := Listen(t.Context(), dest); err == nil {
 		_ = e.Close()

@@ -9,7 +9,28 @@ import (
 	"os/exec"
 	"syscall"
 	"testing"
+	"time"
 )
+
+// Model a later test getting the same ports in reverse order. Keep both
+// listeners open so the result does not depend on ephemeral port allocation.
+func TestReverseAfterCleanup(t *testing.T) {
+	a, b := listen(t, loopback()), listen(t, dialTarget(loopback()))
+	connect := func(t *testing.T, from, to *Endpoint) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), guard)
+		defer cancel()
+		if err := to.SetDeadline(time.Now().Add(guard)); err != nil {
+			t.Fatal(err)
+		}
+		c, err := from.DialContext(ctx, to.LocalAddr())
+		out := keep(t, c, err)
+		c, err = to.Accept()
+		exchange(t, out, keep(t, c, err))
+	}
+	t.Run("incoming", func(t *testing.T) { connect(t, a, b) })
+	connect(t, b, a)
+}
 
 // A socket without the reservation token must not be able to share
 // the listener, even when it explicitly requests Winsock address reuse.
