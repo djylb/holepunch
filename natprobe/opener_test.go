@@ -59,6 +59,31 @@ func TestOpenerProbe(t *testing.T) {
 	}
 }
 
+// IsProbe accepts plain and wrapped probes and leaves everything else to
+// the other user of the socket.
+func TestIsProbe(t *testing.T) {
+	c := newClient(t, tok(1), rt(1), udpwire.RoleInitiator)
+	probe := c.probe(probetest.Probe{Obs: 0})
+	wrapped := c.codec.Wrap(nil, probe)
+	broken := append([]byte(nil), wrapped...)
+	broken[len(broken)-1] ^= 1 // FINGERPRINT
+	for _, tc := range []struct {
+		name string
+		pkt  []byte
+		want bool
+	}{
+		{"plain", probe, true},
+		{"wrapped", wrapped, true},
+		{"broken wrapper", broken, false},
+		{"short", probe[:udpwire.MinProbePacket-1], false},
+		{"empty", nil, false},
+	} {
+		if got := IsProbe(tc.pkt); got != tc.want {
+			t.Errorf("%s: %v", tc.name, got)
+		}
+	}
+}
+
 // TestOpenerRejects checks that a malformed opener is counted as short or
 // foreign before any lookup and never answered.
 func TestOpenerRejects(t *testing.T) {
