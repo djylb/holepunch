@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/djylb/holepunch/internal/leak"
@@ -186,6 +187,73 @@ func TestProbeTimeout(t *testing.T) {
 		t.Fatalf("punch_result %+v", pr)
 	}
 	so.wantFailure(so.result(5*time.Second), protocol.ReasonProbeTimeout)
+}
+
+// stallNetwork holds one send of the sockets it opens for a while, as a
+// machine does that is suspended or too busy to run the process.
+type stallNetwork struct {
+	Network
+	after int32 // sends let through before the one that is held
+	hold  time.Duration
+	sent  atomic.Int32
+}
+
+func (n *stallNetwork) ListenPacket(ctx context.Context, network string, laddr netip.AddrPort, purpose string) (net.PacketConn, error) {
+	c, err := n.Network.ListenPacket(ctx, network, laddr, purpose)
+	if err != nil {
+		return nil, err
+	}
+	return stallConn{c, n}, nil
+}
+
+type stallConn struct {
+	net.PacketConn
+	n *stallNetwork
+}
+
+func (c stallConn) WriteTo(b []byte, to net.Addr) (int, error) {
+	if c.n.sent.Add(1) == c.n.after+1 {
+		time.Sleep(c.n.hold)
+	}
+	return c.PacketConn.WriteTo(b, to)
+}
+
+// A process that did not run past the end of probing is not a canceled
+// session: the answers that came meanwhile count, and without any the
+// reason is the timeout, which callers try again.
+func TestProbeStalled(t *testing.T) {
+	t.Parallel()
+	for _, answered := range []bool{true, false} {
+		t.Run(map[bool]string{true: "answered", false: "silent"}[answered], func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				w := newWorld(t)
+				to := testTimeouts()
+				so := newSolo(t, w, func(o *Options) {
+					o.Env.Net = &stallNetwork{Network: o.Env.Net, after: 2, hold: 2 * (time.Duration(to.ProbeTimeoutMs)*time.Millisecond + probeSlack)}
+				})
+				ps := w.startFor(so.s, so.role, to, nil)
+				if !answered {
+					for i := range ps.Probe.Observers {
+						ps.Probe.Observers[i].Addr = netipAP("192.0.2.200", 3478+i)
+					}
+				}
+				so.open().send(ps)
+				if answered {
+					rep, _ := so.report()
+					if n := rep.Families[0].Traits.Samples; n == 0 {
+						t.Fatal("the answers received during the stall are lost")
+					}
+					so.cancel()
+					so.wantFailure(so.result(5*time.Second), protocol.ReasonCanceled)
+					return
+				}
+				if pr := so.punchResult(); pr.Reason != protocol.ReasonProbeTimeout {
+					t.Fatalf("punch_result %+v", pr)
+				}
+				so.wantFailure(so.result(5*time.Second), protocol.ReasonProbeTimeout)
+			})
+		})
+	}
 }
 
 // Two hosts behind one NAT: same public IP, so LAN targets are admitted and

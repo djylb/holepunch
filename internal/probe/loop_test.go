@@ -154,6 +154,31 @@ func TestRunCanceled(t *testing.T) {
 	})
 }
 
+// stalledSock lets time pass its deadline within one send, as when the
+// process does not run.
+type stalledSock struct {
+	SocketHandle
+	stall func()
+	left  int // sends before the stalled one
+}
+
+func (s *stalledSock) WriteTo(b []byte, to netip.AddrPort) error {
+	if s.left--; s.left == -1 {
+		s.stall()
+	}
+	return s.SocketHandle.WriteTo(b, to)
+}
+
+// All answers received by the time the limit is noticed count, not just the
+// first one read.
+func TestRunStalled(t *testing.T) {
+	s := newSim(t, defaultOpts())
+	s.p = New(s.spec, &stalledSock{SocketHandle: s.socks[0], left: 2, stall: func() { s.advanceTo(2 * defaultTimeout) }}, nil, nil)
+	if r := s.p.Run(context.Background()); r.Failure != "" || r.Traits.Samples != 2 {
+		t.Fatalf("%d answers counted, want 2: %+v", r.Traits.Samples, r)
+	}
+}
+
 // The hairpin self-test.
 func TestHairpin(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {

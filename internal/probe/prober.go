@@ -338,10 +338,17 @@ func (p *Prober) run(ctx context.Context) Result {
 	timer := timeshim.NewTimer(p.clk, s.deadline)
 	defer timer.Stop()
 	for {
-		if p.stopped.Load() {
+		stopped, now := p.stopped.Load(), s.elapsed()
+		if stopped || now >= s.deadline {
+			// The answers that are here count, also when the end passed
+			// while this goroutine could not run.
+			for range len(p.inbox) {
+				s.handle(<-p.inbox)
+			}
+		}
+		if stopped {
 			return s.finish("", "")
 		}
-		now := s.elapsed()
 		if r, done := s.step(now); done {
 			return r
 		}

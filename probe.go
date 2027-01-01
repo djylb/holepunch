@@ -146,7 +146,13 @@ func (rt *runtime) probePhase() error {
 	}
 	rt.probes = life.New(ctx)
 	pctx, pcancel := context.WithCancel(rt.probes.Context())
-	probeEnd := rt.clk.AfterFunc(time.Duration(rt.timeouts.ProbeTimeoutMs)*time.Millisecond+probeSlack, pcancel)
+	// Reaching the limit is the end of probing, not a cancellation: the
+	// probers return what they measured.
+	probeEnd := rt.clk.AfterFunc(time.Duration(rt.timeouts.ProbeTimeoutMs)*time.Millisecond+probeSlack, func() {
+		for _, fs := range bound {
+			fs.prober.Load().Stop()
+		}
+	})
 	var live, acked, measured atomic.Int32
 	done := make(chan struct{})
 	wake := make(chan struct{}, 1)
@@ -203,7 +209,7 @@ func (rt *runtime) probePhase() error {
 			exited()
 		}
 	}
-	// The probers return at the latest when probeEnd cancels their ctx.
+	// The probers return at the latest when probeEnd stops them.
 	// Meanwhile the control link is watched: a failure, an abort or a fault
 	// ends the session now rather than after probing.
 	var reported int32
