@@ -5,6 +5,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/djylb/holepunch"
@@ -12,14 +13,17 @@ import (
 	"github.com/djylb/holepunch/nattest"
 	"github.com/djylb/holepunch/protocol"
 	"github.com/djylb/holepunch/standalone/client"
-	"github.com/djylb/holepunch/standalone/internal/testkit"
 	"github.com/djylb/holepunch/standalone/internal/testworld"
 )
 
 func TestMain(m *testing.M) { holepunchtest.VerifyTestMain(m) }
 
-// TestProbeEcho runs both sides of the diagnostic over a punched session.
-func TestProbeEcho(t *testing.T) {
+// TestProbeEcho runs both sides of the diagnostic over a punched session, on
+// virtual time: the protocol's timeouts do not run while the test waits for
+// a processor.
+func TestProbeEcho(t *testing.T) { synctest.Test(t, checkProbeEcho) }
+
+func checkProbeEcho(t *testing.T) {
 	w := testworld.New(t, testworld.Options{})
 	hostNet := w.NATHost(nattest.PortRestricted())
 	hostC := w.Client(hostNet, nil)
@@ -45,7 +49,9 @@ func TestProbeEcho(t *testing.T) {
 			t.Logf("serve returned: %v", err)
 		}
 	}()
-	testkit.WaitFor(t, "the echo host to register", func() bool { return len(w.Broker.Snapshot().Hosts) != 0 })
+	for len(w.Broker.Snapshot().Hosts) == 0 {
+		time.Sleep(time.Millisecond)
+	}
 	dialNet := w.NATHost(nattest.SymmetricSeq(1))
 	dialC := w.Client(dialNet, nil)
 	ch, err := dialC.Open(ctx, client.OpenRequest{HostID: "echo"})
