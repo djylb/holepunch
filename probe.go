@@ -173,9 +173,7 @@ func (rt *runtime) probePhase() error {
 		defer rt.ctl.warmWake(nil)
 	}
 	for _, fs := range bound {
-		// A shared socket gets no mapping: one session's release would
-		// remove it under the others.
-		if _, shared := fs.primary.conn.(*sharedConn); !shared && len(rt.portMapMethods()) > 0 {
+		if len(rt.portMapMethods()) > 0 {
 			fs.mapping = rt.startPortMap(fs.primary, rt.policy.PortMapping)
 		}
 		var onFirstAck func()

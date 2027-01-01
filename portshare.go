@@ -43,7 +43,10 @@ const (
 // port. Every session that names the same SharedPorts and the same Network
 // joins the socket the first one bound; the socket closes when the last
 // session using it ends, or when the last Session it was handed over to
-// closes.
+// closes. Use the same PortMapper for all members. The first eligible
+// member starts one mapping for the physical socket. Each session may
+// report it once, subject to its own policy. Retirement releases it.
+// A failed attempt can be retried by a later session.
 //
 // The shared socket's single reader gives each datagram to one session: to
 // the punching session whose key opens it, else to the session whose
@@ -142,6 +145,7 @@ type portShare struct {
 	panics atomic.Int64
 
 	mu      sync.Mutex
+	mapping *sharedMapping
 	members []*sharedConn // replaced, never modified in place
 	closing bool          // no member joins any more
 
@@ -320,7 +324,12 @@ func (sh *portShare) retire(fromReader bool) {
 	}
 	sh.mu.Lock()
 	sh.closing = true
+	m := sh.mapping
 	sh.mu.Unlock()
+	if m != nil {
+		sh.g.Fail(net.ErrClosed)
+		m.close()
+	}
 	// Only the retiring owner closes the physical socket. A reader
 	// retirement cannot join itself. The last member joins it in remove.
 	pe := life.Safe("socket.close", func() {

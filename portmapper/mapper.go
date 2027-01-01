@@ -149,6 +149,21 @@ func (m *Mapper) Map(ctx context.Context, conn net.PacketConn, policy protocol.P
 	return l.granted, l.Close, nil
 }
 
+// CurrentMapping looks up the live opening for an initial Map grant.
+// A lost opening has an empty External until renewal succeeds. After
+// release, including an owner-initiated revocation, ok is false.
+func (m *Mapper) CurrentMapping(grant protocol.PortMappingInfo) (info protocol.PortMappingInfo, ok bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for l := range m.leases {
+		if l.granted == grant && l.ctx.Err() == nil {
+			info, _ = l.Info()
+			return info, true
+		}
+	}
+	return protocol.PortMappingInfo{}, false
+}
+
 // Request describes an opening in the gateway.
 type Request struct {
 	// Network is the transport: "tcp" or "udp".

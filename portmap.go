@@ -31,7 +31,7 @@ const portMapBudget = 2500 * time.Millisecond
 const fiPortmapMap = "portmap.map"
 
 // portMapping is the mapping attempt of one family's primary socket. The
-// socket keeps no wrapper: the session group owns the release of
+// shared socket owns its lease. Otherwise the session group owns the release of
 // a losing socket's mapping, and the winning one moves to Session.Close.
 type portMapping struct {
 	sock *udpSock
@@ -89,6 +89,28 @@ func (r *releaseCloser) Close() error {
 	return r.err
 }
 
+func mapPort(ctx context.Context, mapper PortMapper, conn net.PacketConn, policy protocol.PortMappingPolicy, cnt *sessionCounters) (protocol.PortMappingInfo, *releaseCloser) {
+	var info protocol.PortMappingInfo
+	var release func() error
+	err := faultinject.Point(fiPortmapMap)
+	if err == nil {
+		if p := life.Safe("portmap.map", func() { info, release, err = mapper.Map(ctx, conn, policy) }); p != nil {
+			err = p
+			cnt.callbackPanics.Add(1)
+		}
+	}
+	if release == nil {
+		return info, nil
+	}
+	rc := &releaseCloser{release: release}
+	if err != nil {
+		// A partial mapping must be given back even on failure.
+		_ = rc.Close()
+		return info, nil
+	}
+	return info, rc
+}
+
 // startPortMap runs the mapping attempt of sock in a session goroutine.
 func (rt *runtime) startPortMap(sock *udpSock, policy protocol.PortMappingPolicy) *portMapping {
 	m := &portMapping{sock: sock}
@@ -98,27 +120,14 @@ func (rt *runtime) startPortMap(sock *udpSock, policy protocol.PortMappingPolicy
 		defer cancel()
 		t := rt.clk.AfterFunc(portMapBudget, cancel)
 		defer t.Stop()
-		var (
-			info    protocol.PortMappingInfo
-			release func() error
-			err     error
-		)
-		if err = faultinject.Point(fiPortmapMap); err == nil {
-			if p := life.Safe("portmap.map", func() { info, release, err = rt.mapper.Map(ctx, sock.conn, policy) }); p != nil {
-				err = p
-				rt.cnt.callbackPanics.Add(1)
-			}
-		}
-		ok := err == nil && release != nil
+		var info protocol.PortMappingInfo
+		var ok bool
 		var rc *releaseCloser
-		if release != nil {
-			rc = &releaseCloser{release: release}
-			if !ok {
-				// The mapper reported a partial mapping. Release it now.
-				_ = rc.Close()
-			} else if !rt.g.Own(name, rc) {
-				ok = false // the session is closing; Own released the mapping
-			}
+		if c, shared := sock.conn.(*sharedConn); shared {
+			info, ok = c.sh.borrowMapping(ctx, rt.mapper, policy, &rt.cnt)
+		} else {
+			info, rc = mapPort(ctx, rt.mapper, sock.conn, policy, &rt.cnt)
+			ok = rc != nil && rt.g.Own(name, rc)
 		}
 		m.mu.Lock()
 		m.done, m.ok, m.info, m.closer = true, ok, info, rc
@@ -133,4 +142,85 @@ func (rt *runtime) startPortMap(sock *udpSock, policy protocol.PortMappingPolicy
 		m.done = true
 	}
 	return m
+}
+
+// A mapper with renewable, revocable leases can expose its live grants.
+// A mapper implementing only Map keeps its grant valid until release.
+type currentMapper interface {
+	CurrentMapping(protocol.PortMappingInfo) (protocol.PortMappingInfo, bool) //holepunch:callback
+}
+
+// One attempt belongs to the physical socket. Closing an individual
+// session only stops that session waiting for the result.
+type sharedMapping struct {
+	ready  chan struct{}
+	mapper PortMapper
+	info   protocol.PortMappingInfo
+	closer *releaseCloser
+}
+
+func (m *sharedMapping) close() {
+	<-m.ready
+	if m.closer != nil {
+		_ = m.closer.Close()
+	}
+}
+
+func (sh *portShare) borrowMapping(ctx context.Context, mapper PortMapper, policy protocol.PortMappingPolicy, cnt *sessionCounters) (protocol.PortMappingInfo, bool) {
+	for ctx.Err() == nil {
+		sh.mu.Lock()
+		if sh.closing {
+			sh.mu.Unlock()
+			break
+		}
+		m := sh.mapping
+		created := m == nil
+		if created {
+			m = &sharedMapping{ready: make(chan struct{}), mapper: mapper}
+			sh.mapping = m
+			if !sh.g.Go("portmap:shared", func(parent context.Context) {
+				defer close(m.ready)
+				setup, cancel := context.WithCancel(parent)
+				defer cancel()
+				timer := sh.clock.AfterFunc(portMapBudget, cancel)
+				defer timer.Stop()
+				m.info, m.closer = mapPort(setup, mapper, sh.conn, policy, cnt)
+				if m.closer == nil {
+					sh.forgetMapping(m)
+				}
+			}) {
+				close(m.ready)
+			}
+		}
+		sh.mu.Unlock()
+		if !waitFor(ctx, m.ready) || m.closer == nil {
+			break
+		}
+		info := m.info
+		if source, ok := m.mapper.(currentMapper); ok {
+			var live bool
+			if p := life.Safe("portmap.current", func() { info, live = source.CurrentMapping(m.info) }); p != nil {
+				cnt.callbackPanics.Add(1)
+				break
+			}
+			if !live {
+				_ = m.closer.Close()
+				sh.forgetMapping(m)
+				if created {
+					break
+				}
+				continue
+			}
+		}
+		return info, info.External.IsValid() && policy.Enabled(info.Method)
+	}
+	return protocol.PortMappingInfo{}, false
+}
+
+func (sh *portShare) forgetMapping(m *sharedMapping) {
+	sh.mu.Lock()
+	if sh.mapping == m {
+		sh.mapping = nil
+	}
+	sh.mu.Unlock()
 }

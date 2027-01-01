@@ -65,7 +65,7 @@ type SocketOptions struct {
 	Families []protocol.Family
 	// LocalInterface selects the primary sockets' interface by name.
 	LocalInterface string
-	// PortMapper enables external mappings. Each successful session owns its releases.
+	// PortMapper enables external mappings. SharedPorts owns the lease on a shared socket.
 	PortMapper PortMapper
 	// Limits tightens the coordinator's protocol probing policy.
 	Limits *protocol.Policy

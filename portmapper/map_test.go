@@ -37,8 +37,14 @@ func TestMapPCP(t *testing.T) {
 	if r := info.Report(); r.LeaseSeconds != 3600 || r.Method != protocol.PortMapPCP || r.External != want.External {
 		t.Fatalf("Report() = %+v", r)
 	}
+	if got, ok := m.CurrentMapping(info); !ok || got != want {
+		t.Fatalf("live grant: %+v, %t", got, ok)
+	}
 	if err := release(); err != nil {
 		t.Fatalf("release() error = %v", err)
+	}
+	if _, ok := m.CurrentMapping(info); ok {
+		t.Fatal("released grant still present")
 	}
 	if got := m.net.purposeCounts(); got[purposePortmap] == 0 || len(got) != 1 {
 		t.Fatalf("socket purposes = %v, want only %q", got, purposePortmap)

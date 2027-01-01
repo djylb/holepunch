@@ -982,3 +982,135 @@ func BenchmarkSharedWriteRouting(b *testing.B) {
 		}
 	}
 }
+
+func TestPinnedMapping(t *testing.T) {
+	w := newWorld(t)
+	ps := &pairScript{w: w, timeouts: testTimeouts()}
+	var sp SharedPorts
+	var maps [2]*fakeMapper
+	pr := runPair(t, w, [2]*nattest.NATConfig{prc(), prc()}, ps, func(i int, o *Options) {
+		maps[i] = &fakeMapper{ext: netipAP("198.51.100.200", 30000)}
+		o.Sockets.PortMapper = maps[i]
+		o.Sockets.LocalPort = testPinnedPort
+		o.SharedPorts = &sp
+	})
+	defer pr.closeAll()
+	wantSuccess(t, pr)
+	for i, m := range maps {
+		if m.mapped.Load() != 1 || m.released.Load() != 0 || pr.res[i].sess.Result().Path.PortMapping == nil {
+			t.Fatalf("client %d: mapped %d, released %d", i, m.mapped.Load(), m.released.Load())
+		}
+	}
+	pr.closeAll()
+	for _, m := range maps {
+		if m.released.Load() != 1 {
+			t.Fatal("missing release")
+		}
+	}
+}
+
+func TestSharedMappingLifetime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h, _ := shareHosts(t)
+		var sp SharedPorts
+		mapper := &fakeMapper{ext: netipAP("198.51.100.200", 30000), delay: time.Second}
+		start := func() (*runtime, *sharedConn, *portMapping) {
+			rt := newTestRuntime(t, nil, h)
+			rt.mapper = mapper
+			c := joinT(t, &sp, h, nil)
+			t.Cleanup(func() { _ = c.Close() })
+			pm := rt.startPortMap(&udpSock{fam: protocol.FamilyUDP4, conn: c}, protocol.PortMappingPolicy{})
+			return rt, c, pm
+		}
+		a, one, _ := start()
+		b, two, second := start()
+		_, three, third := start()
+		synctest.Wait()
+		_ = a.g.Close(-1)
+		_ = one.Close()
+		<-time.After(time.Second)
+		synctest.Wait()
+		for _, m := range []*portMapping{second, third} {
+			if r := m.takeReport(); r == nil || r.External != mapper.ext || m.takeReport() != nil {
+				t.Fatal("mapping must be reported once per member")
+			}
+		}
+		_ = b.g.Close(-1)
+		_ = two.Close()
+		_ = two.Close()
+		if mapper.mapped.Load() != 1 || mapper.released.Load() != 0 {
+			t.Fatalf("mapped %d, released %d", mapper.mapped.Load(), mapper.released.Load())
+		}
+		_ = three.Close()
+		_, four, _ := start()
+		<-time.After(time.Second)
+		synctest.Wait()
+		_ = four.Close()
+		if mapper.mapped.Load() != 2 || mapper.released.Load() != 2 {
+			t.Fatal("rebind must start a new lease")
+		}
+	})
+}
+
+type changingMapper struct {
+	fakeMapper
+	live bool
+	fail bool
+}
+
+func (m *changingMapper) Map(ctx context.Context, conn net.PacketConn, policy protocol.PortMappingPolicy) (protocol.PortMappingInfo, func() error, error) {
+	info, release, err := m.fakeMapper.Map(ctx, conn, policy)
+	if m.fail {
+		return info, release, net.ErrClosed
+	}
+	m.live = true
+	return info, release, err
+}
+
+func (m *changingMapper) CurrentMapping(info protocol.PortMappingInfo) (protocol.PortMappingInfo, bool) {
+	info.External = m.ext
+	return info, m.live
+}
+
+func TestSharedMappingChanges(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h, _ := shareHosts(t)
+		var sp SharedPorts
+		m := &changingMapper{fail: true}
+		m.ext = netipAP("198.51.100.200", 30000)
+		first := joinT(t, &sp, h, nil)
+		defer func() { _ = first.Close() }()
+		rt := newTestRuntime(t, nil, h)
+		rt.mapper = m
+		check := func(p protocol.PortMappingPolicy, want netip.AddrPort) {
+			t.Helper()
+			c := joinT(t, &sp, h, nil)
+			defer func() { _ = c.Close() }()
+			pm := rt.startPortMap(&udpSock{fam: protocol.FamilyUDP4, conn: c}, p)
+			synctest.Wait()
+			r := pm.takeReport()
+			if (r != nil) != want.IsValid() || r != nil && r.External != want {
+				t.Fatalf("report %+v, want %v", r, want)
+			}
+		}
+		var policy protocol.PortMappingPolicy
+		check(policy, netip.AddrPort{})
+		m.fail = false
+		check(policy, m.ext)
+		m.ext = netipAP("198.51.100.201", 31000)
+		check(policy, m.ext)
+		check(protocol.PortMappingPolicy{EnablePCP: new(false)}, netip.AddrPort{})
+		m.ext = netip.AddrPort{}
+		check(policy, m.ext)
+		if m.mapped.Load() != 2 || m.released.Load() != 1 {
+			t.Fatal("failed or temporarily lost lease miscounted")
+		}
+		m.live = false
+		m.ext = netipAP("198.51.100.202", 32000)
+		check(policy, m.ext)
+		_ = first.Close()
+		if m.mapped.Load() != 3 || m.released.Load() != 3 {
+			t.Fatal("revoked lease reused or replacement leaked")
+		}
+	})
+}

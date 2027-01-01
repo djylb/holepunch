@@ -111,7 +111,9 @@ func (rt *runtime) disown(ho *handoff) *failure {
 		}
 		if fs := rt.fam(hs.sock.fam); fs.primary == hs.sock && fs.mapping != nil {
 			if info, rc, ok := fs.mapping.result(); ok {
-				rt.g.Disown(rc)
+				if rc != nil {
+					rt.g.Disown(rc)
+				}
 				hs.mapping, hs.info = rc, &info
 			}
 		}
