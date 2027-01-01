@@ -278,3 +278,30 @@ func TestExplicitAddressOnWrongInterface(t *testing.T) {
 		t.Fatal("socket opened with incompatible address and interface")
 	}
 }
+
+type noDefaultRoute struct{ Network }
+
+func (noDefaultRoute) OutboundAddr(context.Context, string) (netip.Addr, error) {
+	return netip.Addr{}, errors.New("no default route")
+}
+
+// A host can reach a directly connected observer without a default route.
+// Its primary must still have a usable local endpoint for the probe report.
+func TestOnLinkProbePrimary(t *testing.T) {
+	n := nattest.NewNetwork()
+	defer func() { _ = n.Close() }()
+	h := n.PublicHost(netip.IPv4Unspecified(), netip.IPv6Unspecified())
+	rt := newTestRuntime(t, fakeClock(t), noDefaultRoute{h})
+	if err := rt.readHosts(); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []protocol.Family{protocol.FamilyUDP4, protocol.FamilyUDP6} {
+		fs := rt.fam(f)
+		if !rt.bindProbePrimary(t.Context(), fs) {
+			t.Fatal(fs.bindErr)
+		}
+		if got := fs.primary.local; !protocol.UsableEndpoint(f, got) || !slices.Contains(h.Addrs(), got.Addr()) {
+			t.Errorf("%s primary %v missing from probe report", f, got)
+		}
+	}
+}

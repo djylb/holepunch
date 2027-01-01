@@ -347,6 +347,7 @@ type socketPool struct {
 	nextIndex [2]uint8
 	limit     int // MaxSockets of the merged policy, then of the session budget
 	outbound  [2]netip.Addr
+	sole      [2]netip.Addr // the host's only LAN address of a family
 }
 
 func famNetwork(f protocol.Family) string { return string(f) }
@@ -539,11 +540,21 @@ func (p *socketPool) concreteLocal(ctx context.Context, fam protocol.Family, con
 	return netip.AddrPortFrom(p.outboundAddr(ctx, fam), ap.Port())
 }
 
+// setSoleAddr names the address that stands for a wildcard socket when the
+// host has no default route: an on-link peer needs none, and with a single
+// address there is nothing to guess.
+func (p *socketPool) setSoleAddr(fam protocol.Family, a netip.Addr) {
+	p.mu.Lock()
+	p.sole[fam.Index()] = a
+	p.mu.Unlock()
+}
+
 // outboundAddr asks the Network once per family for the outbound address.
+// Without one it is the host's sole LAN address, if it has just one.
 func (p *socketPool) outboundAddr(ctx context.Context, fam protocol.Family) netip.Addr {
 	i := fam.Index()
 	p.mu.Lock()
-	a := p.outbound[i]
+	a, sole := p.outbound[i], p.sole[i]
 	p.mu.Unlock()
 	if a.IsValid() {
 		return a
@@ -553,7 +564,7 @@ func (p *socketPool) outboundAddr(ctx context.Context, fam protocol.Family) neti
 		if pe != nil {
 			p.panics.Add(1)
 		}
-		return netip.Addr{}
+		return sole
 	}
 	a = a.Unmap().WithZone("")
 	p.mu.Lock()

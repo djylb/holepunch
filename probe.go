@@ -314,6 +314,9 @@ func (rt *runtime) bindUnobserved(ctx context.Context) ([]*famState, error) {
 
 // bindProbePrimary reserves the family primary before siblings consume socket capacity.
 func (rt *runtime) bindProbePrimary(ctx context.Context, fs *famState) bool {
+	if local := localAddrs(fs.fam, rt.hosts); len(local) == 1 {
+		rt.socks.setSoleAddr(fs.fam, local[0])
+	}
 	s, err := rt.socks.openPrimary(ctx, fs.fam, rt.preferredAddr(fs.fam))
 	if err != nil {
 		fs.bindErr = err
