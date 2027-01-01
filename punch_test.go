@@ -193,8 +193,8 @@ func TestProbeTimeout(t *testing.T) {
 // machine does that is suspended or too busy to run the process.
 type stallNetwork struct {
 	Network
-	after int32 // sends let through before the one that is held
 	hold  time.Duration
+	after int32 // sends let through before the one that is held
 	sent  atomic.Int32
 }
 
@@ -225,6 +225,7 @@ func TestProbeStalled(t *testing.T) {
 	t.Parallel()
 	for _, answered := range []bool{true, false} {
 		t.Run(map[bool]string{true: "answered", false: "silent"}[answered], func(t *testing.T) {
+			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
 				w := newWorld(t)
 				to := testTimeouts()

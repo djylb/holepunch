@@ -163,7 +163,8 @@ type stalledSock struct {
 }
 
 func (s *stalledSock) WriteTo(b []byte, to netip.AddrPort) error {
-	if s.left--; s.left == -1 {
+	s.left--
+	if s.left == -1 {
 		s.stall()
 	}
 	return s.SocketHandle.WriteTo(b, to)
